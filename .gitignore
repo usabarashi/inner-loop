@@ -7,10 +7,6 @@ result-*
 dist-newstyle/
 cabal.project.local
 .ghc.environment.*
-.cabal/
-.cache/
-.config/
-.home/
 
 node_modules/
 mcp-adapter/dist/
@@ -20,3 +16,5 @@ elm-stuff/
 
 var/
 *.log
+
+/pr-description.md

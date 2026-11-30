@@ -105,16 +105,16 @@ const eventNames = {
 
 function eventFor(edge) {
   const eventName = eventNames[edge.label];
-  if (!eventName) return null;
+  if (!eventName) throw new Error('unsupported action label: ' + edge.label);
   const from = nodes.get(edge.from);
   const to = nodes.get(edge.to);
-  if (!from || !to) return null;
+  if (!from || !to) throw new Error('missing node for edge ' + edge.label);
 
   if (edge.label === 'StartTask' || edge.label === 'Resume') {
     const task = Object.keys(to.currents).find(
       (name) => to.currents[name] > from.currents[name],
     );
-    if (!task) return null;
+    if (!task) throw new Error('no started task for ' + edge.label);
     const attemptIndex = to.currents[task];
     return {
       task,
@@ -124,10 +124,28 @@ function eventFor(edge) {
     };
   }
 
+  if (edge.label === 'CancelAgain') {
+    const candidates = Object.keys(from.currents).filter(
+      (name) =>
+        from.currents[name] > 0 &&
+        from.states[name][from.currents[name] - 1] === 'cancelling',
+    );
+    if (candidates.length !== 1) {
+      throw new Error('ambiguous CancelAgain task');
+    }
+    const task = candidates[0];
+    return {
+      task,
+      attempt: from.currents[task],
+      event: eventName,
+      expected: 'cancelling',
+    };
+  }
+
   const task = Object.keys(from.states).find(
     (name) => from.states[name].join('|') !== to.states[name].join('|'),
   );
-  if (!task) return null;
+  if (!task) throw new Error('no state change for ' + edge.label);
   const attemptIndex = from.currents[task];
   return {
     task,
@@ -141,7 +159,6 @@ function pathEvents(path) {
   const events = [];
   for (const edge of path) {
     const event = eventFor(edge);
-    if (!event) return null;
     events.push({
       task_id: event.task,
       attempt_id: `${event.task}-a${event.attempt}`,
@@ -164,6 +181,8 @@ for (const edge of edges) {
   seen.add(key);
   traces.push({ trace_id: `tla-${traces.length + 1}`, events });
 }
+
+console.error(`edges=${edges.length} traces=${traces.length}`);
 
 for (const trace of traces) {
   for (const event of trace.events) {

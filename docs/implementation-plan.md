@@ -127,6 +127,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 - `InnerLoop.StateMachine`: a pure transition function using ADR-0001's `Proposed` states.
 - `InnerLoop.Store`: task registration, state updates, log append. Phase (a) uses memory plus a JSONL file per `task_id`. SQLite is phase (e).
 - Store the requesting client as a self-declared label, not an authenticated identity.
+- Log sequence numbers are reconstructed from JSONL when logs are loaded; an incomplete final JSONL line is ignored.
 - Unit tests: all transitions, terminal immutability, unknown stored state values, log append order.
 - Model checking: `specs/TaskStateMachine.tla` and `scripts/check-tla.sh`.
 
@@ -388,6 +389,8 @@ inner-loop/
 | State-machine model | Cancellation, resume, restart invariants and liveness | TLC via `scripts/check-tla.sh` | Mac | M1 |
 | Trace replay | TLC action edges replayed through the Haskell store | `scripts/check-tla-traces.sh` | Mac | M1 |
 | TLA+ mutation checks | Direct queued-to-interrupted and terminal-rewrite mutations are rejected | `scripts/check-tla-mutations.sh` | Mac | M1 |
+| Flake checks | Haskell test suite, small TLA+, mutation checks | `nix flake check` | Mac / Linux | M1 |
+| CI | Haskell tests, small TLA+, trace replay, mutation checks | GitHub Actions | GitHub | M1 |
 | Store unit tests | Append, read, ordering | `cabal test` | Mac / Linux | M1 |
 | Runner failure cases | Normal, delay, abnormal exit, cancel, timeout, zombies | Fake Pi + `cabal test` | Mac / Linux | M1 |
 | HTTP integration | `start_task` / `get_status` / 404 / errors | Fake runner + HTTP client | Mac | M1 |
@@ -474,7 +477,7 @@ inner-loop/
 | PR | Content | Phase | Main validation |
 | --- | --- | --- | --- |
 | PR 0 | README, flake, implementation plan, ADR-0001 to 0004, Cloudflare preparation | Pre-holiday | Document review, `nix flake show` |
-| PR 1 | TLA+ state-machine model, trace replay, mutation checks, types, state machine, store, unit tests | (a) | `cabal test`, `scripts/check-tla.sh`, `scripts/check-tla-traces.sh`, `scripts/check-tla-mutations.sh` |
+| PR 1 | TLA+ state-machine model, trace replay, mutation checks, types, state machine, store, unit tests | (a) | `cabal test`, `scripts/check-tla.sh`, `scripts/check-tla-traces.sh`, `scripts/check-tla-mutations.sh`, `nix flake check` |
 | PR 2 | Local Pi runner and fake-Pi tests | (a) | `cabal test` (including failures) |
 | PR 3 | Servant API, handlers, HTTP integration tests | (a) | `cabal test` |
 | PR 4 | TypeScript MCP adapter, tests, smoke procedure | (a) | `node --test`, MCP Inspector procedure |

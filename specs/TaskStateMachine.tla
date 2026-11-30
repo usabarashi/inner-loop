@@ -61,7 +61,7 @@ Complete(t) ==
 
 Fail(t) ==
   /\ current[t] > 0
-  /\ state[t][current[t]] \in {"queued", "starting", "running"}
+  /\ state[t][current[t]] \in {"queued", "starting", "running", "cancelling"}
   /\ state' = [state EXCEPT ![t] = [state[t] EXCEPT ![current[t]] = "failed"]]
   /\ finished' = [finished EXCEPT ![t] = [finished[t] EXCEPT ![current[t]] = TRUE]]
   /\ UNCHANGED <<current, started, cancelRequested>>

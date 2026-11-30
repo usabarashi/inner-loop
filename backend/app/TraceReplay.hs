@@ -137,7 +137,7 @@ eventFor eventName = case eventName of
   "dispatch" -> Just Dispatch
   "agent_ready" -> Just AgentReady
   "complete" -> Just Complete
-  "fail" -> Just (Fail "trace replay failure")
+  "fail" -> Just (Fail AgentError)
   "cancel" -> Just RequestCancel
   "cancel_again" -> Just RequestCancel
   "teardown_complete" -> Just TeardownComplete

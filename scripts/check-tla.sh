@@ -4,10 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 config="${1:-specs/TaskStateMachine.cfg}"
-metadir="${TMPDIR:-/tmp}/inner-loop-tlc"
+metadir="$(mktemp -d "${TMPDIR:-/tmp}/inner-loop-tlc.XXXXXXXX")"
+trap 'rm -rf "$metadir"' EXIT
 
-rm -rf "$metadir"
-exec tlc \
+tlc \
   -config "$config" \
   -metadir "$metadir" \
   -cleanup \

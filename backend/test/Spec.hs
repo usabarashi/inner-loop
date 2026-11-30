@@ -55,6 +55,10 @@ main = hspec $ do
     it "rejects empty client labels" $
       mkClientLabel "" `shouldSatisfy` isLeft
 
+    it "rejects non-ASCII IDs" $ do
+      mkTaskId "タスク" `shouldSatisfy` isLeft
+      mkAttemptId "試行" `shouldSatisfy` isLeft
+
   describe "store" $ do
     it "inserts and reads a task" $
       case insertTask sampleTask emptyStore of
@@ -115,8 +119,38 @@ main = hspec $ do
         Left (StoreResumeNotTerminal Starting) -> pure ()
         other -> expectationFailure (show other)
 
+    it "rejects metadata updates on a terminal attempt" $
+      case updateToSucceeded of
+        Left err -> expectationFailure (show err)
+        Right store -> do
+          setAttemptStep t2 sampleTaskId (Just "late") store
+            `shouldBe` Left (StoreTerminalAttempt Succeeded)
+          setAttemptExitCode t2 sampleTaskId (Just 1) store
+            `shouldBe` Left (StoreTerminalAttempt Succeeded)
+          setChangedFiles t2 sampleTaskId ["late"] store
+            `shouldBe` Left (StoreTerminalAttempt Succeeded)
+
     it "returns an error for an unknown task" $
       getTask sampleTaskId emptyStore `shouldBe` Left (StoreTaskNotFound sampleTaskId)
+
+    it "continues log sequence after loading persisted logs" $
+      withSystemTempDirectory "inner-loop" $ \directory -> do
+        let path = taskLogPath directory sampleTaskId
+            first = LogEntry 1 t0 AgentStream InfoLevel "first"
+            second = LogEntry 2 t1 RunnerStream InfoLevel "second"
+        mapM_ (appendLogEntry path) [first, second]
+        case insertTask sampleTask emptyStore of
+          Left err -> expectationFailure (show err)
+          Right store -> do
+            loaded <- loadTaskLogs directory sampleTaskId store
+            case loaded of
+              Left err -> expectationFailure (show err)
+              Right loadedStore ->
+                case appendLogMessage sampleTaskId t2 AgentStream InfoLevel "third" loadedStore of
+                  Left err -> expectationFailure (show err)
+                  Right (third, finalStore) -> do
+                    logSeq third `shouldBe` 3
+                    logsSince sampleTaskId (Just 2) finalStore `shouldBe` Right [third]
 
     it "round-trips JSONL log entries" $
       withSystemTempDirectory "inner-loop" $ \directory -> do
@@ -126,6 +160,17 @@ main = hspec $ do
               , LogEntry 2 t1 RunnerStream ErrorLevel "second"
               ]
         mapM_ (appendLogEntry path) entries
+        readLogEntries path `shouldReturn` Right entries
+
+    it "ignores a truncated final JSONL record" $
+      withSystemTempDirectory "inner-loop" $ \directory -> do
+        let path = taskLogPath directory sampleTaskId
+            entries =
+              [ LogEntry 1 t0 AgentStream InfoLevel "first"
+              , LogEntry 2 t1 RunnerStream InfoLevel "second"
+              ]
+        mapM_ (appendLogEntry path) entries
+        appendFile path "{\"seq\":3"
         readLogEntries path `shouldReturn` Right entries
 
     it "rejects malformed JSONL" $
@@ -140,14 +185,15 @@ validTransitions :: [(TaskState, TaskEvent, TaskState)]
 validTransitions =
   [ (Queued, Dispatch, Starting)
   , (Queued, RequestCancel, Cancelling)
-  , (Queued, Fail "error", Failed)
+  , (Queued, Fail AgentError, Failed)
   , (Starting, AgentReady, Running)
   , (Starting, RequestCancel, Cancelling)
-  , (Starting, Fail "error", Failed)
+  , (Starting, Fail AgentError, Failed)
   , (Starting, HostRestart, Interrupted)
   , (Running, Complete, Succeeded)
   , (Running, RequestCancel, Cancelling)
-  , (Running, Fail "error", Failed)
+  , (Running, Fail AgentError, Failed)
+  , (Cancelling, Fail AgentError, Failed)
   , (Running, HostRestart, Interrupted)
   , (Cancelling, RequestCancel, Cancelling)
   , (Cancelling, TeardownComplete, Cancelled)
@@ -172,7 +218,6 @@ invalidTransitions =
   , (Cancelling, Dispatch)
   , (Cancelling, AgentReady)
   , (Cancelling, Complete)
-  , (Cancelling, Fail "error")
   ]
 
 sampleTaskId :: TaskId

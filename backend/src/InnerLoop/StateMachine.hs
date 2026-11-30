@@ -6,14 +6,13 @@ module InnerLoop.StateMachine
   , transition
   ) where
 
-import Data.Text (Text)
-import InnerLoop.Types (TaskState (..), isTerminal)
+import InnerLoop.Types (FailureReason, TaskState (..), isTerminal)
 
 data TaskEvent
   = Dispatch
   | AgentReady
   | Complete
-  | Fail Text
+  | Fail FailureReason
   | RequestCancel
   | TeardownComplete
   | HostRestart
@@ -40,6 +39,7 @@ transition state event
       (Running, Fail _) -> Right Failed
       (Running, HostRestart) -> Right Interrupted
       (Cancelling, RequestCancel) -> Right Cancelling
+      (Cancelling, Fail _) -> Right Failed
       (Cancelling, TeardownComplete) -> Right Cancelled
       (Cancelling, HostRestart) -> Right Interrupted
       _ -> Left (InvalidTransition state event)

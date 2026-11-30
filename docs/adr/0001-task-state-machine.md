@@ -66,8 +66,10 @@ Everything below is a proposal, not a decision.
                   │           │           └──(error/timeout)──> failed
                   │           │
                   └───────────┴──(cancel)──> cancelling ──(teardown done)──> cancelled
+                                     │
+                                     └──(teardown failure)──> failed
 
-  queued/starting/running/cancelling ──(host restart detected)──> interrupted
+  starting/running/cancelling ──(host restart detected)──> interrupted
 ```
 
 | Transition | Trigger | Guard / note |
@@ -76,10 +78,10 @@ Everything below is a proposal, not a decision.
 | `queued` → `starting` | Runner starts the environment | When a concurrency slot is acquired |
 | `starting` → `running` | Agent is ready | Readiness detection is verified in M1-0 |
 | `running` → `succeeded` | Normal completion | Exit code 0 and a final result. See below |
-| `queued` / `starting` / `running` → `failed` | Startup failure, abnormal exit, timeout | Whether queue timeout is included is undecided |
+| `queued` / `starting` / `running` / `cancelling` → `failed` | Startup failure, abnormal exit, timeout, teardown failure | Whether queue timeout is included is undecided |
 | `queued` / `starting` / `running` → `cancelling` | `cancel_task` | If already terminal, 409 (ADR-0002) |
 | `cancelling` → `cancelled` | Teardown complete | Includes reaping child processes and containers |
-| `queued` / `starting` / `running` / `cancelling` → `interrupted` | Host restart detected | Detected by reconciliation at boot. No automatic resume (alternative B) |
+| `starting` / `running` / `cancelling` → `interrupted` | Host restart detected | Detected by reconciliation at boot. No automatic resume (alternative B) |
 | Terminal → anything | None | A terminal attempt is immutable. Resume creates a new attempt |
 
 - Cancelling a `queued` attempt can go directly to `cancelled` because no environment exists. Going through `cancelling` keeps the API shape uniform. Not confirmed.
@@ -132,7 +134,8 @@ pi-optchat allows only one Pi to open a profile at a time. If it is adopted, par
 - Haskell uses a closed sum type (`TaskState`). Elm types are generated from the Servant API type (M6).
 - Persist state as a string. Keep a mapping when names change. An unknown stored value is a data-integrity error; do not silently map it to `failed` or another state.
 - Timestamps are UTC RFC 3339. Proposed fields: `created_at`, `updated_at`, `started_at`, `finished_at`.
-- Failure reasons should be an enum plus details rather than free text. Candidate values: `startup_error`, `agent_error`, `timeout`, `cancelled_by_user`, `internal_error`. A host restart is represented by `interrupted`; `host_restart` becomes a reason only if `interrupted` is folded into `failed`. Not confirmed.
+- Log sequence numbers are owned by the store and reconstructed from JSONL when logs are loaded. An incomplete final JSONL line is ignored on read.
+- Failure reasons are a closed `FailureReason` type with `startup_error`, `agent_error`, `timeout`, `cancelled_by_user`, and `internal_error`. Free text and separate details are not part of the stored reason. A host restart is represented by `interrupted`; `host_restart` becomes a reason only if `interrupted` is folded into `failed`.
 
 ### 8. Model checking
 
@@ -148,7 +151,7 @@ pi-optchat allows only one Pi to open a profile at a time. If it is adopted, par
 - `CancellingImpliesCancelRequested` and `CancelledImpliesCancelRequested`: cancellation states require a request.
 - `Live`: a `cancelling` attempt eventually reaches a terminal state under weak fairness of teardown.
 
-The default configuration uses two tasks and three attempts; the small configuration uses one task and two attempts. Run `scripts/check-tla.sh` or `scripts/check-tla.sh specs/TaskStateMachine.small.cfg`.
+The default configuration uses two tasks and three attempts; the small configuration uses one task and two attempts. Run `scripts/check-tla.sh` or `scripts/check-tla.sh specs/TaskStateMachine.small.cfg`. `nix flake check` runs the Haskell test suite, the small model, and mutation checks; CI runs those plus trace replay.
 
 `scripts/check-tla-traces.sh` dumps the small state graph, converts each labeled action edge into a JSONL trace, and replays those traces through the Haskell store and `applyTaskEvent`. This checks sampled TLC transitions against the implementation; it is not a full refinement proof. Trace replay also verifies that a resume leaves the previous attempt's state unchanged.
 

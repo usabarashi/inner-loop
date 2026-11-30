@@ -59,9 +59,10 @@ scripts/check-tla.sh
 scripts/check-tla.sh specs/TaskStateMachine.small.cfg
 scripts/check-tla-traces.sh
 scripts/check-tla-mutations.sh
+nix flake check
 ```
 
-The default configuration uses two tasks and three attempts. The small configuration uses one task and two attempts for quick iteration. The trace replay script dumps the small state graph, converts labeled action edges into JSONL, and replays them through the Haskell store and transition API. The mutation script injects a direct queued-to-interrupted transition and a terminal rewrite, and verifies that TLC rejects both.
+The default configuration uses two tasks and three attempts. The small configuration uses one task and two attempts for quick iteration. The trace replay script dumps the small state graph, converts labeled action edges into JSONL, and replays them through the Haskell store and transition API; unsupported action edges are an error. The mutation script injects a direct queued-to-interrupted transition and a terminal rewrite, and verifies that TLC rejects both. `nix flake check` runs the Haskell test suite and TLA+ checks, and `.github/workflows/ci.yml` runs the Haskell tests, trace replay, and mutation checks.
 
 ## Open decisions
 

@@ -3,8 +3,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-tmp="${TMPDIR:-/tmp}/inner-loop-tla-traces"
-rm -rf "$tmp"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/inner-loop-tla-traces.XXXXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp"
 
 tlc \

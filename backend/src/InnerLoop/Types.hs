@@ -16,6 +16,9 @@ module InnerLoop.Types
   , isTerminal
   , stateToText
   , parseState
+  , FailureReason (..)
+  , failureReasonToText
+  , parseFailureReason
   , TaskSpec (..)
   , Resources (..)
   , LogStream (..)
@@ -33,7 +36,7 @@ module InnerLoop.Types
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (String), object, withObject, withText, (.:), (.=))
-import Data.Char (isAlphaNum, isControl)
+import Data.Char (isControl)
 import Data.List (find)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
@@ -65,7 +68,13 @@ mkTaskId t
   | T.all valid t = Right (TaskId t)
   | otherwise = Left (InvalidTaskId t)
   where
-    valid c = isAlphaNum c || c == '-' || c == '_' || c == '.'
+    valid c =
+      (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '-'
+        || c == '_'
+        || c == '.'
 
 mkAttemptId :: Text -> Either TaskError AttemptId
 mkAttemptId t
@@ -73,7 +82,13 @@ mkAttemptId t
   | T.all valid t = Right (AttemptId t)
   | otherwise = Left (InvalidAttemptId t)
   where
-    valid c = isAlphaNum c || c == '-' || c == '_' || c == '.'
+    valid c =
+      (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '-'
+        || c == '_'
+        || c == '.'
 
 isReserved :: Text -> Bool
 isReserved t = t == "." || t == ".."
@@ -129,6 +144,31 @@ parseState text = case text of
   "failed" -> Just Failed
   "cancelled" -> Just Cancelled
   "interrupted" -> Just Interrupted
+  _ -> Nothing
+
+data FailureReason
+  = StartupError
+  | AgentError
+  | Timeout
+  | CancelledByUser
+  | InternalError
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
+
+failureReasonToText :: FailureReason -> Text
+failureReasonToText reason = case reason of
+  StartupError -> "startup_error"
+  AgentError -> "agent_error"
+  Timeout -> "timeout"
+  CancelledByUser -> "cancelled_by_user"
+  InternalError -> "internal_error"
+
+parseFailureReason :: Text -> Maybe FailureReason
+parseFailureReason text = case text of
+  "startup_error" -> Just StartupError
+  "agent_error" -> Just AgentError
+  "timeout" -> Just Timeout
+  "cancelled_by_user" -> Just CancelledByUser
+  "internal_error" -> Just InternalError
   _ -> Nothing
 
 data Resources = Resources
@@ -204,7 +244,7 @@ data Attempt = Attempt
   , attemptUpdatedAt :: UTCTime
   , attemptStartedAt :: Maybe UTCTime
   , attemptFinishedAt :: Maybe UTCTime
-  , attemptReason :: Maybe Text
+  , attemptReason :: Maybe FailureReason
   , attemptExitCode :: Maybe Int
   , attemptChangedFiles :: [Text]
   }
@@ -261,7 +301,7 @@ data TaskStatus = TaskStatus
   , statusRecentLogs :: [LogEntry]
   , statusChangedFiles :: [Text]
   , statusExitCode :: Maybe Int
-  , statusReason :: Maybe Text
+  , statusReason :: Maybe FailureReason
   , statusClient :: ClientLabel
   }
   deriving stock (Eq, Show)
@@ -325,6 +365,13 @@ instance ToJSON TaskState where
 instance FromJSON TaskState where
   parseJSON = withText "TaskState" $ \text ->
     maybe (fail ("unknown task state: " <> T.unpack text)) pure (parseState text)
+
+instance ToJSON FailureReason where
+  toJSON = String . failureReasonToText
+
+instance FromJSON FailureReason where
+  parseJSON = withText "FailureReason" $ \text ->
+    maybe (fail ("unknown failure reason: " <> T.unpack text)) pure (parseFailureReason text)
 
 instance ToJSON LogStream where
   toJSON = String . logStreamToText

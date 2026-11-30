@@ -20,6 +20,7 @@ module InnerLoop.Store
   , taskLogPath
   , appendLogEntry
   , readLogEntries
+  , loadTaskLogs
   ) where
 
 import Data.Aeson (eitherDecodeStrict', encode)
@@ -29,7 +30,7 @@ import Data.Foldable (toList)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
-import Data.Sequence (Seq, (|>))
+import Data.Sequence (Seq, fromList, (|>))
 import qualified Data.Sequence as Seq
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -53,7 +54,9 @@ data StoreError
   | StoreTaskAlreadyExists TaskId
   | StoreTransitionError TransitionError
   | StoreResumeNotTerminal TaskState
+  | StoreTerminalAttempt TaskState
   | StoreAttemptAlreadyExists AttemptId
+  | StoreLogOrderError TaskId
   | StoreLogParseError FilePath Int String
   deriving stock (Eq, Show)
 
@@ -63,7 +66,9 @@ storeErrorText err = case err of
   StoreTaskAlreadyExists tid -> "task already exists: " <> taskIdText tid
   StoreTransitionError transitionError -> "invalid transition: " <> T.pack (show transitionError)
   StoreResumeNotTerminal taskState -> "cannot resume from state: " <> stateToText taskState
+  StoreTerminalAttempt taskState -> "cannot update terminal attempt: " <> stateToText taskState
   StoreAttemptAlreadyExists aid -> "attempt already exists: " <> attemptIdText aid
+  StoreLogOrderError tid -> "log sequence is not strictly increasing for task: " <> taskIdText tid
   StoreLogParseError path lineNo message ->
     "cannot parse " <> T.pack path <> ":" <> T.pack (show lineNo) <> ": " <> T.pack message
 
@@ -120,7 +125,7 @@ updateCurrentAttempt now tid updateFn store = do
           (taskAttempts task)
   pure store {storeTasks = Map.insert tid (task {taskAttempts = attempts}) (storeTasks store)}
 
-updateAttemptStateUnchecked :: UTCTime -> TaskId -> TaskState -> Maybe Text -> Store -> Either StoreError Store
+updateAttemptStateUnchecked :: UTCTime -> TaskId -> TaskState -> Maybe FailureReason -> Store -> Either StoreError Store
 updateAttemptStateUnchecked now tid newState reason =
   updateCurrentAttempt now tid $ \attempt ->
     attempt
@@ -139,7 +144,7 @@ updateAttemptStateUnchecked now tid newState reason =
       | isTerminal newState = maybe (Just now) Just (attemptFinishedAt attempt)
       | otherwise = attemptFinishedAt attempt
 
-eventReason :: TaskEvent -> Maybe Text
+eventReason :: TaskEvent -> Maybe FailureReason
 eventReason event = case event of
   Fail reason -> Just reason
   _ -> Nothing
@@ -170,17 +175,26 @@ resumeTask now tid newAttemptId store = do
               attempts = taskAttempts task <> (attempt :| [])
           in pure store {storeTasks = Map.insert tid (task {taskAttempts = attempts}) (storeTasks store)}
 
+ensureMutableAttempt :: Store -> TaskId -> Either StoreError ()
+ensureMutableAttempt store tid = do
+  task <- getTask tid store
+  let state = attemptState (currentAttempt task)
+  if isTerminal state then Left (StoreTerminalAttempt state) else Right ()
+
 setAttemptStep :: UTCTime -> TaskId -> Maybe Text -> Store -> Either StoreError Store
-setAttemptStep now tid step =
-  updateCurrentAttempt now tid $ \attempt -> attempt {attemptStep = step}
+setAttemptStep now tid step store = do
+  _ <- ensureMutableAttempt store tid
+  updateCurrentAttempt now tid (\attempt -> attempt {attemptStep = step}) store
 
 setAttemptExitCode :: UTCTime -> TaskId -> Maybe Int -> Store -> Either StoreError Store
-setAttemptExitCode now tid exitCode =
-  updateCurrentAttempt now tid $ \attempt -> attempt {attemptExitCode = exitCode}
+setAttemptExitCode now tid exitCode store = do
+  _ <- ensureMutableAttempt store tid
+  updateCurrentAttempt now tid (\attempt -> attempt {attemptExitCode = exitCode}) store
 
 setChangedFiles :: UTCTime -> TaskId -> [Text] -> Store -> Either StoreError Store
-setChangedFiles now tid files =
-  updateCurrentAttempt now tid $ \attempt -> attempt {attemptChangedFiles = files}
+setChangedFiles now tid files store = do
+  _ <- ensureMutableAttempt store tid
+  updateCurrentAttempt now tid (\attempt -> attempt {attemptChangedFiles = files}) store
 
 taskLogPath :: FilePath -> TaskId -> FilePath
 taskLogPath root tid = root </> "tasks" </> T.unpack (taskIdText tid) </> "events.jsonl"
@@ -197,13 +211,39 @@ readLogEntries path = do
     then pure (Right [])
     else do
       content <- BL.readFile path
-      let linesToParse = filter (not . BL.null) (BL8.lines content)
-      pure (traverse parseLine (zip [1 ..] linesToParse))
+      let endsWithNewline = not (BL.null content) && BL.last content == 10
+          linesToParse = filter (not . BL.null) (BL8.lines content)
+      pure (parseAll endsWithNewline linesToParse)
   where
+    parseAll endsWithNewline linesToParse =
+      case traverse parseLine (zip [1 :: Int ..] linesToParse) of
+        Right entries -> Right entries
+        Left err
+          | not endsWithNewline && not (null linesToParse) ->
+              case traverse parseLine (zip [1 :: Int ..] (init linesToParse)) of
+                Right entries -> Right entries
+                Left err' -> Left err'
+          | otherwise -> Left err
+
     parseLine (lineNo, line) =
       case eitherDecodeStrict' (BL.toStrict line) of
         Left message -> Left (StoreLogParseError path lineNo message)
         Right entry -> Right entry
+
+loadTaskLogs :: FilePath -> TaskId -> Store -> IO (Either StoreError Store)
+loadTaskLogs root tid store = do
+  entries <- readLogEntries (taskLogPath root tid)
+  pure $ do
+    _ <- getTask tid store
+    parsed <- entries
+    validateLogOrder tid parsed
+    pure store {storeLogs = Map.insert tid (fromList parsed) (storeLogs store)}
+
+validateLogOrder :: TaskId -> [LogEntry] -> Either StoreError ()
+validateLogOrder tid entries =
+  if and (zipWith (<) (map logSeq entries) (drop 1 (map logSeq entries)))
+    then Right ()
+    else Left (StoreLogOrderError tid)
 
 updateLast :: (a -> a) -> NonEmpty a -> NonEmpty a
 updateLast updateFn (x :| []) = updateFn x :| []

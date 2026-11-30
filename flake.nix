@@ -28,6 +28,32 @@
         };
       });
 
+      checks = forAllSystems (pkgs: {
+        haskell =
+          pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callCabal2nix "inner-loop-api" ./backend { })
+            (drv: {
+              doCheck = true;
+              testTargets = [ "spec" ];
+            });
+
+        tla =
+          pkgs.runCommand "inner-loop-tla"
+            {
+              nativeBuildInputs = [
+                pkgs.nodejs_22
+                pkgs.tlaplus
+              ];
+            }
+            ''
+              cp -r ${self} source
+              cd source
+              export HOME=$TMPDIR
+              scripts/check-tla.sh specs/TaskStateMachine.small.cfg
+              scripts/check-tla-mutations.sh
+              touch $out
+            '';
+      });
+
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };
 }
