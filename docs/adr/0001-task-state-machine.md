@@ -1,0 +1,165 @@
+# ADR-0001: Task state machine
+
+- Status: **Proposed (unconfirmed)**
+- Date: 2026-11-30
+- Source: Implementation brief sections 5.1, 8.1.1, and 9 (pre-holiday and phase e)
+- Deciders: User (on acceptance)
+
+> This is a draft. State names, transitions, restart behavior, and the relationship between parallel tasks and pi-optchat profiles are all unconfirmed. Even if the implementation uses this draft, keep it `Proposed` and do not mark it `Accepted` until the user confirms it.
+
+## Context
+
+`start_task` returns a task ID immediately. `get_status` is polled for progress and results. `cancel_task` stops a running task. Each task runs in a disposable environment (nspawn by default), and only the session is persisted outside.
+
+The state machine is the shared vocabulary for the HTTP API, MCP, the web UI, persistence, and the runner. If it is ambiguous, the meaning of `get_status`, the completion of cancellation, and post-restart consistency are all ambiguous.
+
+## Confirmed constraints
+
+Settled by the implementation brief and source memo:
+
+- `start_task` returns a task ID without waiting for the environment to start.
+- Completion is checked by polling (`start_task` plus `get_status`), not by a blocking MCP tool.
+- `cancel_task` stops a running task.
+- Containers are disposable. The session (conversation, intermediate state, artifacts) is persisted outside.
+- Resuming much later starts a new container with the same `task_id` and loads the branch and conversation history.
+- Whether running tasks resume or fail after a host restart is undecided. Do not settle it unilaterally.
+- The relationship between parallel tasks and pi-optchat profiles is undecided. Whether to adopt pi-optchat is also undecided.
+- Encoding state transitions in types is one reason for choosing Haskell and Elm.
+
+## Proposal
+
+Everything below is a proposal, not a decision.
+
+### 1. Terms
+
+- **task**: A unit of work requested by the user. Identified by `task_id`. The persistence unit.
+- **attempt**: One launch of an execution environment. A task can have multiple attempts over time (for example, on resume).
+- **step**: A short string describing the current activity inside an attempt (for example, the running tool). Separate from state.
+
+`attempt` does not appear in the source memo. It is proposed to distinguish resume (same `task_id`, new container) from host restart. Whether to adopt it is up to the user.
+
+**State means the state of an attempt.** The API reports the current attempt's state as the task state. Without this distinction, the immutability of terminal states conflicts with "resume with the same `task_id`".
+
+### 2. States (of an attempt)
+
+| State | Meaning | Terminal | Basis |
+| --- | --- | --- | --- |
+| `queued` | Request accepted; the environment has not started | No | Proposal (models waiting for `max_concurrency`) |
+| `starting` | The environment and agent are starting | No | Proposal |
+| `running` | The agent is working | No | Proposal |
+| `cancelling` | Cancellation accepted; teardown in progress | No | Proposal (represents completion of `cancel_task`) |
+| `succeeded` | Completed normally | Yes | Proposal (success detection below) |
+| `failed` | Startup failure, abnormal exit, timeout, or other failure | Yes | Proposal |
+| `cancelled` | Cancellation completed | Yes | Proposal (`cancel_task` itself is settled) |
+| `interrupted` | The environment was lost, for example after a host restart | Yes | Proposal (restart behavior is undecided) |
+
+- These names are shared by the API, logs, and Elm types.
+- `failed` and `interrupted` are separate so that a user or code failure is not confused with an infrastructure interruption. An alternative folds `interrupted` into `failed` plus a `reason` (alternative A).
+- Timeout is proposed as `failed` plus `reason = "timeout"` rather than its own state, to keep the state set small. Not confirmed.
+
+### 3. Transitions
+
+```text
+                 dispatch              ready
+  (accept) ──> queued ──> starting ──> running ──(normal)──> succeeded
+                  │           │           │
+                  │           │           └──(error/timeout)──> failed
+                  │           │
+                  └───────────┴──(cancel)──> cancelling ──(teardown done)──> cancelled
+
+  queued/starting/running/cancelling ──(host restart detected)──> interrupted
+```
+
+| Transition | Trigger | Guard / note |
+| --- | --- | --- |
+| (none) → `queued` | `start_task` accepted | May move directly to `starting` when a concurrency slot is free |
+| `queued` → `starting` | Runner starts the environment | When a concurrency slot is acquired |
+| `starting` → `running` | Agent is ready | Readiness detection is verified in M1-0 |
+| `running` → `succeeded` | Normal completion | Exit code 0 and a final result. See below |
+| `queued` / `starting` / `running` → `failed` | Startup failure, abnormal exit, timeout | Whether queue timeout is included is undecided |
+| `queued` / `starting` / `running` → `cancelling` | `cancel_task` | If already terminal, 409 (ADR-0002) |
+| `cancelling` → `cancelled` | Teardown complete | Includes reaping child processes and containers |
+| `queued` / `starting` / `running` / `cancelling` → `interrupted` | Host restart detected | Detected by reconciliation at boot. No automatic resume (alternative B) |
+| Terminal → anything | None | A terminal attempt is immutable. Resume creates a new attempt |
+
+- Cancelling a `queued` attempt can go directly to `cancelled` because no environment exists. Going through `cancelling` keeps the API shape uniform. Not confirmed.
+- Cancellation targets the task's current attempt at the time the request is processed. The response identifies that attempt. A retry targets the then-current attempt; pinning a specific attempt would require an optional `attempt_id` request field (proposal, ADR-0002).
+- **Resuming a task**: When the user resumes a task whose current attempt is terminal, create a new `queued` attempt. Only the task's current attempt changes; the previous attempt's terminal state is not rewritten. This is a task-level operation outside the attempt state machine.
+- Every transition is written to JSONL as an event containing `task_id`, `attempt_id`, `from`, `to`, `reason`, `at`, and the requesting client label.
+
+### 4. Success detection (`succeeded`)
+
+Pi's exit code alone may not prove success (model error, tool failure, truncated run). The M1-0 spike must establish the terminal events and exit behavior of the target Pi version in `--mode json` and `--mode rpc`. Candidate rules:
+
+1. Exit code 0 and a final assistant message exists.
+2. Exit code 0 and an `agent_settled`-equivalent event was received. `agent_settled` only means "Pi will not continue automatically"; it is not proof of success.
+3. Prefer an explicit terminal record if the wrapper provides one.
+
+- Under every rule, a non-zero exit code means `failed`.
+- If output is truncated, or the runner cannot observe a terminal event before the child disappears, use `failed` or `interrupted`, never `succeeded`.
+- Do not infer success from the presence of JSONL logs alone.
+
+### 5. Host restart behavior (undecided)
+
+| Option | Behavior | Pros | Cons |
+| --- | --- | --- | --- |
+| A (recommended candidate) | Mark attempts that were live at boot as `interrupted`. Do not resume automatically. A user-initiated resume creates a new attempt | No duplicate side effects. Conversation and artifacts remain | The task appears stopped until the user resumes it |
+| B | Resume automatically at boot | No user action required | The same tool calls may run twice. Requires idempotency guarantees |
+| C | Treat them as `failed` and resume as a new task | Fewer states | Infrastructure interruption is mixed with task failure. `task_id` continuity is lost |
+
+- A is the recommended candidate, not a decision.
+- Detection candidate: at host boot, reconcile only attempts in states that expect a live environment (`starting`, `running`, `cancelling`). For each, check whether the attempt's runner is alive, either as a host process or inside its container (for example by an exec or health probe). Container status alone is not sufficient unless its lifecycle is guaranteed to match the runner's. Do not mark `queued` attempts as interrupted merely because no environment exists, and do not treat a stopped or retained container/rootfs as live. Mark the attempt `interrupted` only if the runner is confirmed absent or exited. If the probe is inconclusive (timeout or transient error), leave the attempt unchanged and retry reconciliation. Do not infer liveness from a heartbeat or last-updated timestamp alone.
+- Queued attempts at boot are outside the interruption rule. Whether to leave them queued, re-dispatch them, or fail them is undecided. Cleanup of stopped or retained containers is a separate policy.
+- Resume follows the settled direction: start a new container with the same `task_id` and load the branch and conversation history. Record it as a new attempt.
+- A crash of only the runner or Pi process, without a host restart, is proposed as `failed`. Whether to distinguish it from a host restart is undecided.
+
+### 6. Parallel tasks and pi-optchat profiles (undecided)
+
+pi-optchat allows only one Pi to open a profile at a time. If it is adopted, parallel tasks need a profile policy.
+
+| Option | Behavior | Pros | Cons |
+| --- | --- | --- | --- |
+| P1 | Fresh profile per attempt (`attempt_id`); no reuse across resume | Parallel-safe. No stale context from a prior attempt | Resume does not continue the profile conversation. Many profiles |
+| P2 | Share a main profile and use subagents | One continuous conversation | Requires write exclusion. Implementation is complex |
+| P3 | Reuse one profile per task (`task_id`) across attempts | Conversation continues on resume. Parallel tasks stay separate | The profile is locked while an attempt runs; resume and parallel attempts need explicit exclusion |
+
+- P1 or P3 is the recommended candidate. The choice is fresh context per attempt versus continuity per task. However, adopting pi-optchat is itself undecided, so do not make a profile a required field of the state machine.
+- If adopted, an optional internal `profile_key` on an attempt is one option. Do not expose it in the API. Not confirmed.
+- `max_concurrency` limits parallelism (ADR-0004). If pi-optchat is adopted, profile exclusion is designed separately.
+
+### 7. Representation and persistence
+
+- Haskell uses a closed sum type (`TaskState`). Elm types are generated from the Servant API type (M6).
+- Persist state as a string. Keep a mapping when names change. An unknown stored value is a data-integrity error; do not silently map it to `failed` or another state.
+- Timestamps are UTC RFC 3339. Proposed fields: `created_at`, `updated_at`, `started_at`, `finished_at`.
+- Failure reasons should be an enum plus details rather than free text. Candidate values: `startup_error`, `agent_error`, `timeout`, `cancelled_by_user`, `internal_error`. A host restart is represented by `interrupted`; `host_restart` becomes a reason only if `interrupted` is folded into `failed`. Not confirmed.
+
+## Alternatives
+
+- A minimal state set (`queued` / `running` / `done` / `error`). Simpler API, but cancellation completion, interruption, and timeout become indistinguishable.
+- Fold `interrupted` into `failed` plus `reason`. Fewer states, but infrastructure interruption looks like task failure.
+- Drop attempts and make `task_id` one-to-one with an execution environment. Resume would require a new `task_id`, which conflicts with the settled "resume with the same `task_id`" direction.
+
+## Consequences
+
+- Under this proposal, `get_status` reports the current attempt's state. Whether to include `attempt_id` in the response is an ADR-0002 question.
+- If automatic resume is not adopted, users need an explicit resume path in the web UI and MCP. That is M5/M6 work.
+- State names become part of the API. Confirm them while this ADR is still `Proposed`.
+
+## Open questions
+
+1. Are these eight state names right? Should `interrupted` be separate, or folded into `failed` plus `reason`?
+2. Which restart option (A, B, or C)? If automatic resume is allowed, how is side-effect idempotency guaranteed?
+3. Is "exit code plus final message" the right success rule? Which Pi events are authoritative? (Pending M1-0.)
+4. Should timeout be `failed` plus `reason`, or a separate state?
+5. Should attempts be adopted? If so, should the API expose the relationship between `task_id` and `attempt_id`?
+6. If pi-optchat is adopted, which profile option (P1, P2, or P3)? Should `profile_key` live in the state machine?
+7. Should cancelling a `queued` attempt go through `cancelling`, or directly to `cancelled`?
+8. Should queued time have a limit? The brief does not define one; adding it would be a new requirement and needs discussion.
+9. At boot, should `queued` attempts remain queued, be re-dispatched, or fail? What cleanup applies to stopped or retained containers?
+
+## References
+
+- Implementation brief sections 5.1, 5.5, 8.1.1, and 9
+- `docs/implementation-plan.md`, M1 and M5
+- ADR-0002 (API contract), ADR-0004 (concurrency and resources)

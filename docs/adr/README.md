@@ -1,0 +1,56 @@
+# Architecture Decision Records
+
+This directory records design decisions for inner-loop. Per the implementation brief, proposals and decisions must not be mixed.
+
+## Status
+
+| Status | Meaning |
+| --- | --- |
+| `Proposed` | A proposal. Not confirmed by the user. Implementation may depend on it, but it is still not a decision |
+| `Accepted` | Confirmed by the user |
+| `Rejected` | Not adopted |
+| `Superseded` | Replaced by another ADR. The replacement is named |
+
+- Items the source memo marks as undecided, under consideration, or needing confirmation must not become `Accepted` here.
+- If temporary implementation is necessary, state "temporary" and "not a decision" in the ADR and in code comments.
+- To change a decision, do not rewrite the old ADR. Add a new ADR or mark the old one `Superseded`.
+
+## Index
+
+| Number | Title | Status | Phase |
+| --- | --- | --- | --- |
+| [0001](./0001-task-state-machine.md) | Task state machine | Proposed | Pre-holiday / (e) |
+| [0002](./0002-http-mcp-contract.md) | HTTP API and MCP contract | Proposed | Pre-holiday / (a) |
+| [0003](./0003-build-toolchain.md) | Build and toolchain | Proposed | Pre-holiday / (a) |
+| [0004](./0004-github-token-and-resource-defaults.md) | GitHub token and resource defaults | Proposed | Pre-holiday / (b)(d) |
+
+Add 0005 and later when a phase needs them.
+
+## Template
+
+```markdown
+# ADR-NNNN: Title
+
+- Status: Proposed
+- Date: YYYY-MM-DD
+- Source: Section in the implementation brief or source memo
+- Deciders: User (on acceptance)
+
+## Context
+
+## Confirmed constraints
+
+Only facts settled by the brief or source memo. Do not infer.
+
+## Proposal
+
+State clearly that this is not a decision.
+
+## Alternatives
+
+## Consequences
+
+## Open questions
+
+## References
+```
