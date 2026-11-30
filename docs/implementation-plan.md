@@ -127,7 +127,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 - `InnerLoop.StateMachine`: a pure transition function using ADR-0001's `Proposed` states.
 - `InnerLoop.Store`: task registration, state updates, log append. Phase (a) uses memory plus a JSONL file per `task_id`. SQLite is phase (e).
 - Store the requesting client as a self-declared label, not an authenticated identity.
-- Log sequence numbers are reconstructed from JSONL when logs are loaded; an incomplete final JSONL line is ignored.
+- Log sequence numbers are reconstructed from JSONL when logs are loaded; an incomplete final JSONL line is ignored and truncated before appending.
 - Unit tests: all transitions, terminal immutability, unknown stored state values, log append order.
 - Model checking: `specs/TaskStateMachine.tla` and `scripts/check-tla.sh`.
 

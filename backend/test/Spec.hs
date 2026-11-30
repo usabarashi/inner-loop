@@ -59,6 +59,12 @@ main = hspec $ do
       mkTaskId "タスク" `shouldSatisfy` isLeft
       mkAttemptId "試行" `shouldSatisfy` isLeft
 
+    it "rejects IDs with a leading hyphen or dot" $ do
+      mkTaskId "-task" `shouldSatisfy` isLeft
+      mkTaskId ".task" `shouldSatisfy` isLeft
+      mkAttemptId "-attempt" `shouldSatisfy` isLeft
+      mkAttemptId ".attempt" `shouldSatisfy` isLeft
+
   describe "store" $ do
     it "inserts and reads a task" $
       case insertTask sampleTask emptyStore of
@@ -139,6 +145,7 @@ main = hspec $ do
             first = LogEntry 1 t0 AgentStream InfoLevel "first"
             second = LogEntry 2 t1 RunnerStream InfoLevel "second"
         mapM_ (appendLogEntry path) [first, second]
+        appendFile path "{\"seq\":3"
         case insertTask sampleTask emptyStore of
           Left err -> expectationFailure (show err)
           Right store -> do
@@ -151,6 +158,8 @@ main = hspec $ do
                   Right (third, finalStore) -> do
                     logSeq third `shouldBe` 3
                     logsSince sampleTaskId (Just 2) finalStore `shouldBe` Right [third]
+                    appendLogEntry path third
+                    readLogEntries path `shouldReturn` Right [first, second, third]
 
     it "round-trips JSONL log entries" $
       withSystemTempDirectory "inner-loop" $ \directory -> do
@@ -193,7 +202,7 @@ validTransitions =
   , (Running, Complete, Succeeded)
   , (Running, RequestCancel, Cancelling)
   , (Running, Fail AgentError, Failed)
-  , (Cancelling, Fail AgentError, Failed)
+  , (Cancelling, Fail TeardownError, Failed)
   , (Running, HostRestart, Interrupted)
   , (Cancelling, RequestCancel, Cancelling)
   , (Cancelling, TeardownComplete, Cancelled)

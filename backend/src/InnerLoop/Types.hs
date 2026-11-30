@@ -64,7 +64,7 @@ clientLabelText (ClientLabel t) = t
 
 mkTaskId :: Text -> Either TaskError TaskId
 mkTaskId t
-  | T.null t || T.length t > 128 || isReserved t = Left (InvalidTaskId t)
+  | T.null t || T.length t > 128 || isReserved t || not (validFirst (T.head t)) = Left (InvalidTaskId t)
   | T.all valid t = Right (TaskId t)
   | otherwise = Left (InvalidTaskId t)
   where
@@ -78,7 +78,7 @@ mkTaskId t
 
 mkAttemptId :: Text -> Either TaskError AttemptId
 mkAttemptId t
-  | T.null t || T.length t > 128 || isReserved t = Left (InvalidAttemptId t)
+  | T.null t || T.length t > 128 || isReserved t || not (validFirst (T.head t)) = Left (InvalidAttemptId t)
   | T.all valid t = Right (AttemptId t)
   | otherwise = Left (InvalidAttemptId t)
   where
@@ -89,6 +89,13 @@ mkAttemptId t
         || c == '-'
         || c == '_'
         || c == '.'
+
+validFirst :: Char -> Bool
+validFirst c =
+  (c >= 'a' && c <= 'z')
+    || (c >= 'A' && c <= 'Z')
+    || (c >= '0' && c <= '9')
+    || c == '_'
 
 isReserved :: Text -> Bool
 isReserved t = t == "." || t == ".."
@@ -150,7 +157,7 @@ data FailureReason
   = StartupError
   | AgentError
   | Timeout
-  | CancelledByUser
+  | TeardownError
   | InternalError
   deriving stock (Eq, Ord, Show, Enum, Bounded)
 
@@ -159,7 +166,7 @@ failureReasonToText reason = case reason of
   StartupError -> "startup_error"
   AgentError -> "agent_error"
   Timeout -> "timeout"
-  CancelledByUser -> "cancelled_by_user"
+  TeardownError -> "teardown_error"
   InternalError -> "internal_error"
 
 parseFailureReason :: Text -> Maybe FailureReason
@@ -167,7 +174,7 @@ parseFailureReason text = case text of
   "startup_error" -> Just StartupError
   "agent_error" -> Just AgentError
   "timeout" -> Just Timeout
-  "cancelled_by_user" -> Just CancelledByUser
+  "teardown_error" -> Just TeardownError
   "internal_error" -> Just InternalError
   _ -> Nothing
 

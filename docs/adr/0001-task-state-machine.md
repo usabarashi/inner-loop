@@ -134,8 +134,8 @@ pi-optchat allows only one Pi to open a profile at a time. If it is adopted, par
 - Haskell uses a closed sum type (`TaskState`). Elm types are generated from the Servant API type (M6).
 - Persist state as a string. Keep a mapping when names change. An unknown stored value is a data-integrity error; do not silently map it to `failed` or another state.
 - Timestamps are UTC RFC 3339. Proposed fields: `created_at`, `updated_at`, `started_at`, `finished_at`.
-- Log sequence numbers are owned by the store and reconstructed from JSONL when logs are loaded. An incomplete final JSONL line is ignored on read.
-- Failure reasons are a closed `FailureReason` type with `startup_error`, `agent_error`, `timeout`, `cancelled_by_user`, and `internal_error`. Free text and separate details are not part of the stored reason. A host restart is represented by `interrupted`; `host_restart` becomes a reason only if `interrupted` is folded into `failed`.
+- Log sequence numbers are owned by the store and reconstructed from JSONL when logs are loaded. An incomplete final JSONL line is ignored and truncated before appending.
+- Failure reasons are a closed `FailureReason` type with `startup_error`, `agent_error`, `timeout`, `teardown_error`, and `internal_error`. User cancellation is represented by the `cancelled` state, not a failure reason. Additional details are not modeled yet. A host restart is represented by `interrupted`; `host_restart` becomes a reason only if `interrupted` is folded into `failed`. Not confirmed.
 
 ### 8. Model checking
 

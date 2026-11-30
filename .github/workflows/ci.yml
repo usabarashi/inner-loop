@@ -2,6 +2,7 @@ name: ci
 
 on:
   push:
+    branches: [ main ]
   pull_request:
 
 jobs:
@@ -17,4 +18,4 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cabal"
           printf 'repository hackage.haskell.org\n  url: https://hackage.haskell.org/\n' > "$RUNNER_TEMP/cabal/config"
           export CABAL_DIR="$RUNNER_TEMP/cabal"
-          nix develop .#default --command bash -c 'cabal update && cabal test all && scripts/check-tla.sh specs/TaskStateMachine.small.cfg && scripts/check-tla-traces.sh && scripts/check-tla-mutations.sh'
+          nix develop .#default --command bash -c 'cabal update && cabal test all && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-tla-mutations.sh'

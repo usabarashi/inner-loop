@@ -48,8 +48,8 @@
               cp -r ${self} source
               cd source
               export HOME=$TMPDIR
-              scripts/check-tla.sh specs/TaskStateMachine.small.cfg
-              scripts/check-tla-mutations.sh
+              bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg
+              bash scripts/check-tla-mutations.sh
               touch $out
             '';
       });

@@ -230,9 +230,32 @@ readLogEntries path = do
         Left message -> Left (StoreLogParseError path lineNo message)
         Right entry -> Right entry
 
+repairLogTail :: FilePath -> IO (Either StoreError ())
+repairLogTail path = do
+  exists <- doesFileExist path
+  if not exists
+    then pure (Right ())
+    else do
+      content <- BL.readFile path
+      if BL.null content || BL.last content == 10
+        then pure (Right ())
+        else do
+          let (prefix, lastLine) =
+                case BL.elemIndexEnd 10 content of
+                  Nothing -> (BL.empty, content)
+                  Just index -> (BL.take (index + 1) content, BL.drop (index + 1) content)
+          case eitherDecodeStrict' (BL.toStrict lastLine) :: Either String LogEntry of
+            Right _ -> BL.appendFile path "\n" >> pure (Right ())
+            Left _ -> BL.writeFile path prefix >> pure (Right ())
+
 loadTaskLogs :: FilePath -> TaskId -> Store -> IO (Either StoreError Store)
 loadTaskLogs root tid store = do
-  entries <- readLogEntries (taskLogPath root tid)
+  let path = taskLogPath root tid
+  repaired <- repairLogTail path
+  entries <-
+    case repaired of
+      Left err -> pure (Left err)
+      Right () -> readLogEntries path
   pure $ do
     _ <- getTask tid store
     parsed <- entries
