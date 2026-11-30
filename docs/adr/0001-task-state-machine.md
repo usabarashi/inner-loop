@@ -134,6 +134,28 @@ pi-optchat allows only one Pi to open a profile at a time. If it is adopted, par
 - Timestamps are UTC RFC 3339. Proposed fields: `created_at`, `updated_at`, `started_at`, `finished_at`.
 - Failure reasons should be an enum plus details rather than free text. Candidate values: `startup_error`, `agent_error`, `timeout`, `cancelled_by_user`, `internal_error`. A host restart is represented by `interrupted`; `host_restart` becomes a reason only if `interrupted` is folded into `failed`. Not confirmed.
 
+### 8. Model checking
+
+`specs/TaskStateMachine.tla` models attempts per task, the current attempt, started and finished flags, cancellation requests, resume, and host restart. TLC checks the following:
+
+- `TypeOK` and `CurrentExists`.
+- `PastAttemptsTerminal`: an attempt becomes non-current only after reaching a terminal state.
+- `NoOtherActive`: no non-current attempt remains active.
+- `FinishedOnlyTerminal` and `TerminalFinished`: finish flags match terminal states.
+- `StartedOnlyAfterDispatch`: started flags appear only after dispatch.
+- `InterruptedImpliesStartedOrCancel` and `NoQueuedInterruptStable`: interruption requires a started attempt or a cancellation request, and a direct `queued`-to-`interrupted` transition is rejected.
+- `TerminalStable`: a terminal attempt state never changes on a later step, including resume.
+- `CancellingImpliesCancelRequested` and `CancelledImpliesCancelRequested`: cancellation states require a request.
+- `Live`: a `cancelling` attempt eventually reaches a terminal state under weak fairness of teardown.
+
+The default configuration uses two tasks and three attempts; the small configuration uses one task and two attempts. Run `scripts/check-tla.sh` or `scripts/check-tla.sh specs/TaskStateMachine.small.cfg`.
+
+`scripts/check-tla-traces.sh` dumps the small state graph, converts each labeled action edge into a JSONL trace, and replays those traces through the Haskell store and `applyTaskEvent`. This checks sampled TLC transitions against the implementation; it is not a full refinement proof. Trace replay also verifies that a resume leaves the previous attempt's state unchanged.
+
+`scripts/check-tla-mutations.sh` injects a direct `queued`-to-`interrupted` transition and a resume that rewrites a terminal attempt, and verifies that TLC rejects both. This confirms that `NoQueuedInterruptStable` and `TerminalStable` are not vacuous.
+
+The model is design-level. It does not prove that the Haskell store or runner conforms; Haskell tests and trace replay remain necessary. Timeouts, process behavior, and log storage are outside the model.
+
 ## Alternatives
 
 - A minimal state set (`queued` / `running` / `done` / `error`). Simpler API, but cancellation completion, interruption, and timeout become indistinguishable.

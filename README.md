@@ -42,7 +42,26 @@ A Nix flake provides the toolchain. Toolchain selection is a proposal in [`ADR-0
 nix develop
 ```
 
-This provides `cabal`, `ghc`, `nodejs_22`, `sqlite`, and related tools. Concrete run commands will be added in phase a.
+This provides `cabal`, `ghc`, `nodejs_22`, `sqlite`, `tlaplus`, and related tools. The Haskell core is in `backend/`.
+
+```sh
+nix develop
+cabal update
+cabal test all
+```
+
+## Model checking
+
+`specs/TaskStateMachine.tla` models attempt states, cancellation, resume, and host-restart reconciliation. TLC runs from the devShell.
+
+```sh
+scripts/check-tla.sh
+scripts/check-tla.sh specs/TaskStateMachine.small.cfg
+scripts/check-tla-traces.sh
+scripts/check-tla-mutations.sh
+```
+
+The default configuration uses two tasks and three attempts. The small configuration uses one task and two attempts for quick iteration. The trace replay script dumps the small state graph, converts labeled action edges into JSONL, and replays them through the Haskell store and transition API. The mutation script injects a direct queued-to-interrupted transition and a terminal rewrite, and verifies that TLC rejects both.
 
 ## Open decisions
 

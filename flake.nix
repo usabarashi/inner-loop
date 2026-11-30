@@ -23,6 +23,7 @@
             jq
             nodejs_22
             sqlite
+            tlaplus
           ];
         };
       });

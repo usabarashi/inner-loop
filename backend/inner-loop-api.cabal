@@ -1,0 +1,54 @@
+cabal-version: 3.0
+name: inner-loop-api
+version: 0.1.0.0
+synopsis: HTTP API core for inner-loop
+build-type: Simple
+
+library
+  hs-source-dirs: src
+  exposed-modules:
+      InnerLoop.Types
+      InnerLoop.StateMachine
+      InnerLoop.Store
+  build-depends:
+      base >=4.18 && <5
+    , aeson >=2.2
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , text
+    , time
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat
+
+test-suite spec
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: Spec.hs
+  build-depends:
+      base
+    , aeson
+    , bytestring
+    , containers
+    , hspec
+    , inner-loop-api
+    , temporary
+    , text
+    , time
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable trace-replay
+  hs-source-dirs: app
+  main-is: TraceReplay.hs
+  build-depends:
+      base
+    , aeson
+    , bytestring
+    , containers
+    , inner-loop-api
+    , text
+    , time
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
