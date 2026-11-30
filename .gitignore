@@ -16,3 +16,5 @@ elm-stuff/
 
 var/
 *.log
+
+/pr-description.md

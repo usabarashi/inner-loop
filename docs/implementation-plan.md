@@ -22,22 +22,12 @@
 - The repository is a Nix flake. The NixOS module must build for both aarch64 and x86_64.
 - Do not settle undecided items unilaterally. Record temporary choices in ADRs as proposals.
 
-### 1.2 Constraints of this work environment (as of 2026-11-30)
+### 1.2 Assumptions
 
-Facts established before planning:
-
-| Item | State | Impact |
-| --- | --- | --- |
-| OS / CPU | macOS 27.2.1 / arm64 | Phase (a) local development is possible |
-| GHC / cabal | Not installed directly. Provided by the Nix flake devShell | The first build downloads GHC |
-| Nix | 2.34.9 through an agent shim. Requires `AGENT_TARGET_DIR` and a flake root | `nix develop` and `nix flake update` work. Arbitrary `nix` expressions do not |
-| Node.js | 22.23.4 | MCP adapter development and tests are possible |
-| Pi CLI | 1.7.0. Normal launch is denied by sandbox-exec in this environment; `--no-sandbox` works | Real-Pi smoke tests run in the user's environment. Automated tests use a fake Pi |
-| NixOS server | Not reachable from this environment | Phase (b)/(c) validation happens with the user |
-| Git | Agents cannot commit or create branches (guard) | Changes remain in the working tree. The user commits |
-| GitHub remote | Not configured | The user creates PRs |
-
-Each PR report states which checks ran, which checks are environment-blocked, and what is deferred.
+- The Nix flake devShell provides GHC, cabal, Node.js 22, and TLA+.
+- Phase (a) runs on the local Mac. Real Pi, NixOS, and Cloudflare validation happens in the user's environment.
+- Automated tests replace unavailable external services with fakes.
+- The implementation agent cannot commit; the user commits and opens pull requests.
 
 ### 1.3 Working principles
 
@@ -46,6 +36,7 @@ Each PR report states which checks ran, which checks are environment-blocked, an
 3. When an undecided item blocks implementation, write a proposal in an ADR and implement while it is `Proposed`. Accept breaking changes after confirmation.
 4. Distinguish "temporary to make it run" from "settled specification" in code, docs, and commits.
 5. Build tests so external dependencies (Pi, nspawn, Cloudflare) can be replaced with fakes.
+6. Each PR report states which checks ran, which checks were environment-blocked, and what is deferred.
 
 ---
 
@@ -116,6 +107,8 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 
 **Goal**: Without containers, run "MCP → HTTP API → Pi launch → result via `get_status`". Make the isolation environment replaceable.
 
+**First step**: model-check ADR-0001's state machine before runner work. `specs/TaskStateMachine.tla` covers attempts, cancellation, resume, and restart reconciliation; TLC checks state and transition invariants plus cancellation liveness. This validates the design, not Haskell conformance; `scripts/check-tla-traces.sh` replays TLC action edges through the Haskell store.
+
 **Sub-milestones**
 
 #### M1-0 Spike: confirm Pi's execution contract
@@ -134,9 +127,11 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 - `InnerLoop.StateMachine`: a pure transition function using ADR-0001's `Proposed` states.
 - `InnerLoop.Store`: task registration, state updates, log append. Phase (a) uses memory plus a JSONL file per `task_id`. SQLite is phase (e).
 - Store the requesting client as a self-declared label, not an authenticated identity.
+- Log sequence numbers are reconstructed from JSONL when logs are loaded; an incomplete final JSONL line is ignored and truncated before appending.
 - Unit tests: all transitions, terminal immutability, unknown stored state values, log append order.
+- Model checking: `specs/TaskStateMachine.tla` and `scripts/check-tla.sh`.
 
-**Completion condition**: Pure-logic tests pass with `cabal test`.
+**Completion condition**: Pure-logic tests pass with `cabal test`, and the TLA+ model passes TLC.
 
 #### M1-2 Local Pi runner
 
@@ -391,6 +386,11 @@ inner-loop/
 | Check | Target | Method | Where | Phase |
 | --- | --- | --- | --- | --- |
 | State-machine unit tests | Transitions, terminal states, restart | `cabal test` | Mac / Linux | M1 |
+| State-machine model | Cancellation, resume, restart invariants and liveness | TLC via `scripts/check-tla.sh` | Mac | M1 |
+| Trace replay | TLC action edges replayed through the Haskell store | `scripts/check-tla-traces.sh` | Mac | M1 |
+| TLA+ mutation checks | Direct queued-to-interrupted and terminal-rewrite mutations are rejected | `scripts/check-tla-mutations.sh` | Mac | M1 |
+| Flake checks | Haskell test suite, small TLA+, mutation checks | `nix flake check` | Mac / Linux | M1 |
+| CI | Haskell tests, small TLA+, trace replay, mutation checks | GitHub Actions | GitHub | M1 |
 | Store unit tests | Append, read, ordering | `cabal test` | Mac / Linux | M1 |
 | Runner failure cases | Normal, delay, abnormal exit, cancel, timeout, zombies | Fake Pi + `cabal test` | Mac / Linux | M1 |
 | HTTP integration | `start_task` / `get_status` / 404 / errors | Fake runner + HTTP client | Mac | M1 |
@@ -477,7 +477,7 @@ inner-loop/
 | PR | Content | Phase | Main validation |
 | --- | --- | --- | --- |
 | PR 0 | README, flake, implementation plan, ADR-0001 to 0004, Cloudflare preparation | Pre-holiday | Document review, `nix flake show` |
-| PR 1 | Types, state machine, store, unit tests | (a) | `cabal test` |
+| PR 1 | TLA+ state-machine model, trace replay, mutation checks, types, state machine, store, unit tests | (a) | `cabal test`, `scripts/check-tla.sh`, `scripts/check-tla-traces.sh`, `scripts/check-tla-mutations.sh`, `nix flake check` |
 | PR 2 | Local Pi runner and fake-Pi tests | (a) | `cabal test` (including failures) |
 | PR 3 | Servant API, handlers, HTTP integration tests | (a) | `cabal test` |
 | PR 4 | TypeScript MCP adapter, tests, smoke procedure | (a) | `node --test`, MCP Inspector procedure |
