@@ -13,9 +13,9 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API
 import InnerLoop.Runner
-import InnerLoop.Store (appendLogMessage, emptyStore, logsFor)
+import InnerLoop.Store (appendLogMessage, emptyStore, getTasks, logsFor)
 import InnerLoop.Types
-import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, status503, statusMessage)
+import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, status500, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
 import System.Directory (createDirectoryIfMissing, doesFileExist)
@@ -151,6 +151,14 @@ spec = describe "HTTP API" $ do
     logs <- getLogs env tid
     simpleStatus logs `shouldBe` ok200
 
+  it "fails the task when the client log cannot be written" $ withApiAtLogRoot $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    simpleStatus response `shouldBe` status500
+    tasks <- getTasks <$> readTVarIO (envStore env)
+    case tasks of
+      [task] -> attemptState (currentAttempt task) `shouldBe` Failed
+      _ -> expectationFailure "expected exactly one task"
+
   it "rejects an out-of-range log limit" $ withApi $ \env -> do
     started <- startTask env (object ["prompt" .= ("hello" :: Text)])
     StartTaskResponse tid <- decodeBody started
@@ -262,6 +270,21 @@ withApi action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
+    env <- newAppEnv store runner workspace (ApiConfig testPort [])
+    action env
+
+withApiAtLogRoot :: (AppEnv -> IO a) -> IO a
+withApiAtLogRoot action =
+  withSystemTempDirectory "inner-loop-api-broken-log" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+        blocker = directory </> "blocker"
+    createDirectoryIfMissing True workspace
+    writeFile blocker "not a directory"
+    writeFile piPath "#!/bin/sh\ncat >/dev/null\nexit 0\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
     env <- newAppEnv store runner workspace (ApiConfig testPort [])
     action env
 

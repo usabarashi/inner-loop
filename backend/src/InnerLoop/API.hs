@@ -197,7 +197,9 @@ allowedHost :: ApiConfig -> Maybe BS.ByteString -> Bool
 allowedHost config host =
   case host of
     Nothing -> False
-    Just value -> T.toLower (TE.decodeUtf8With lenientDecode value) `elem` configured
+    Just value -> case TE.decodeUtf8' value of
+      Left _ -> False
+      Right decoded -> T.toLower decoded `elem` configured
   where
     port = T.pack (show (apiPort config))
     configured =
@@ -361,10 +363,10 @@ cancelHandler env rawTaskId = do
         Right taskValue -> do
           let state = attemptState (currentAttempt taskValue)
               response = CancelTaskResponse tid (attemptId (currentAttempt taskValue)) state
-          pure $
-            if state == Cancelled
-              then inject (I (WithStatus response :: WithStatus 200 CancelTaskResponse))
-              else inject (I (WithStatus response :: WithStatus 202 CancelTaskResponse))
+          case state of
+            Cancelled -> pure (inject (I (WithStatus response :: WithStatus 200 CancelTaskResponse)))
+            Cancelling -> pure (inject (I (WithStatus response :: WithStatus 202 CancelTaskResponse)))
+            _ -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
 
 logsHandler :: AppEnv -> Text -> Maybe Int -> Maybe Int -> Handler LogsResponse
 logsHandler env rawTaskId since limit = do
