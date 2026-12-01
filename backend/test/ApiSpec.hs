@@ -64,6 +64,18 @@ spec = describe "HTTP API" $ do
     logs <- getLogs env tid
     simpleStatus logs `shouldBe` ok200
 
+  it "paginates logs without gaps or duplicates" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForTerminal env tid
+    referencePage <- getLogsPage env tid 0 1000
+    reference <- decodeBody referencePage
+    let expected = logsEntries reference
+    length expected `shouldSatisfy` (>= 2)
+    logsNextCursor reference `shouldBe` Nothing
+    paginated <- collectLogPages env tid 0 1 []
+    map logSeq paginated `shouldBe` map logSeq expected
+
   it "cancels a running task" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("slow" :: Text)])
     StartTaskResponse tid <- decodeBody response
@@ -163,8 +175,37 @@ getTaskStatus env tid = do
   response <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid))
   decodeBody response
 
+getLogsPage :: AppEnv -> TaskId -> Int -> Int -> IO SResponse
+getLogsPage env tid since limit =
+  runSession
+    ( request
+        defaultRequest
+          { requestMethod = methodGet
+          , rawPathInfo = "/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/logs"
+          , pathInfo = ["v1", "tasks", taskIdText tid, "logs"]
+          , queryString =
+              [ ("since", Just (TE.encodeUtf8 (T.pack (show since))))
+              , ("limit", Just (TE.encodeUtf8 (T.pack (show limit))))
+              ]
+          }
+    )
+    (apiApp env)
+
 getLogs :: AppEnv -> TaskId -> IO SResponse
 getLogs env tid = getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/logs")
+
+collectLogPages :: AppEnv -> TaskId -> Int -> Int -> [LogEntry] -> IO [LogEntry]
+collectLogPages env tid since limit accumulated = go (100 :: Int) since accumulated
+  where
+    go 0 _ _ = expectationFailure "log pagination did not terminate" >> pure []
+    go attempts cursor entries = do
+      response <- getLogsPage env tid cursor limit
+      page <- decodeBody response
+      length (logsEntries page) `shouldBe` 1
+      let nextEntries = entries <> logsEntries page
+      case logsNextCursor page of
+        Just nextCursor -> go (attempts - 1) nextCursor nextEntries
+        Nothing -> pure nextEntries
 
 stateOf :: BL.ByteString -> Maybe Text
 stateOf body =

@@ -43,14 +43,12 @@ test-suite spec
     , containers
     , directory
     , filepath
-    , http-types
     , hspec
     , inner-loop-api
     , process
     , stm
     , temporary
     , text
-    , unix
     , time
     , unix
   default-language: GHC2021
@@ -80,12 +78,9 @@ test-suite api-spec
     , bytestring
     , directory
     , filepath
-    , http-types
     , hspec
     , http-types
     , inner-loop-api
-    , process
-    , servant-server
     , stm
     , temporary
     , text

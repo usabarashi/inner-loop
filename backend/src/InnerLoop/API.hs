@@ -96,6 +96,12 @@ instance ToJSON LogsResponse where
       , "next_cursor" .= logsNextCursor response
       ]
 
+instance FromJSON LogsResponse where
+  parseJSON = withObject "LogsResponse" $ \objectValue ->
+    LogsResponse
+      <$> objectValue .: "entries"
+      <*> objectValue .:? "next_cursor"
+
 newtype Health = Health
   { healthStatus :: Text
   }

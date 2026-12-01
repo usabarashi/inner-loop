@@ -70,7 +70,7 @@ INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
 - `POST /v1/tasks/{task_id}/cancel`
 - `GET /v1/tasks/{task_id}/logs?since=<seq>&limit=<n>`
 
-`POST /v1/tasks` returns `202 Accepted` with a task ID. Tasks run in `INNER_LOOP_WORKSPACE`; the `repository` field is recorded but repository checkout and workspace preparation are not implemented yet.
+`POST /v1/tasks` returns `202 Accepted` with a task ID. Tasks run in `INNER_LOOP_WORKSPACE`; the `repository` field is recorded but repository checkout and workspace preparation are not implemented yet. Application errors use the JSON `ErrorResponse` body; malformed JSON and invalid query or header values rejected by Servant use Servant's default error body.
 
 ## Model checking
 
