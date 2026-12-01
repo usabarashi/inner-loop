@@ -108,6 +108,12 @@ spec = describe "HTTP API" $ do
     errorBody <- decodeBody response
     errorCode errorBody `shouldBe` "invalid_host"
 
+  it "rejects a Host header with invalid UTF-8" $ withApi $ \env -> do
+    response <- getPathWithHost env "/healthz" (BS.pack [0xff, 0xfe])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "invalid_host"
+
   it "returns 200 when cancelling a queued task" $ withApi $ \env -> do
     first <- startTask env (object ["prompt" .= ("slow" :: Text)])
     StartTaskResponse firstId <- decodeBody first
@@ -163,7 +169,7 @@ spec = describe "HTTP API" $ do
              Right (_, updated) -> updated
              Left err -> error (show err))
         store
-        [1 .. 10001 :: Int] of
+        [1 .. 10003 :: Int] of
         updated -> updated
     entries <- atomically $ logsFor tid <$> readTVar (envStore env)
     first <- case entries of
@@ -175,6 +181,12 @@ spec = describe "HTTP API" $ do
     case logsEntries oldestPage of
       entry : _ -> logSeq entry `shouldBe` first
       [] -> expectationFailure "oldest retained cursor returned no entries"
+    zeroPage <- getLogsPage env tid 0 10
+    simpleStatus zeroPage `shouldBe` ok200
+    zeroBody <- decodeBody zeroPage
+    case logsEntries zeroBody of
+      entry : _ -> logSeq entry `shouldBe` first
+      [] -> expectationFailure "since=0 returned no retained entries"
     tooOld <- getLogsPage env tid (first - 2) 10
     simpleStatus tooOld `shouldBe` badRequest400
     errorBody <- decodeBody tooOld

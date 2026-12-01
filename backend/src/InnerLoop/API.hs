@@ -33,6 +33,7 @@ import Data.SOP.BasicFunctors (I (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import InnerLoop.Runner
@@ -196,7 +197,7 @@ allowedHost :: ApiConfig -> Maybe BS.ByteString -> Bool
 allowedHost config host =
   case host of
     Nothing -> False
-    Just value -> T.toLower (TE.decodeUtf8 value) `elem` configured
+    Just value -> T.toLower (TE.decodeUtf8With lenientDecode value) `elem` configured
   where
     port = T.pack (show (apiPort config))
     configured =
@@ -204,11 +205,11 @@ allowedHost config host =
       , "localhost:" <> port
       , "[::1]:" <> port
       ]
-        <> map (T.toLower . TE.decodeUtf8) (apiAllowedHosts config)
+        <> map (T.toLower . TE.decodeUtf8With lenientDecode) (apiAllowedHosts config)
 
 bodyLimitGuard :: Application -> Application
 bodyLimitGuard app requestValue sendResponse =
-  case lookup hContentLength (requestHeaders requestValue) >>= readMaybe . T.unpack . TE.decodeUtf8 of
+  case lookup hContentLength (requestHeaders requestValue) >>= readMaybe . T.unpack . TE.decodeUtf8With lenientDecode of
     Just lengthValue
       | lengthValue > maxRequestBodyBytes -> reject
     _ -> do
@@ -309,7 +310,13 @@ startHandler env request clientHeader = do
   logged <- liftIO $ appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client)
   case logged of
     Right () -> pure ()
-    Left _ -> throwApiError status500 "internal_error" "internal server error"
+    Left _ -> do
+      failedAt <- liftIO getCurrentTime
+      liftIO $
+        atomically $
+          modifyTVar' (envStore env) $ \store ->
+            either (const store) id (applyTaskEvent failedAt tid (Fail StartupError) store)
+      throwApiError status500 "internal_error" "internal server error"
 
   launched <- liftIO $ launchTask (envRunner env) tid aid (envWorkspaceRoot env) spec
   case launched of
@@ -340,28 +347,24 @@ statusHandler env rawTaskId = do
 cancelHandler :: AppEnv -> Text -> Handler (Union CancelResponses)
 cancelHandler env rawTaskId = do
   tid <- parseTaskId rawTaskId
-  before <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
-  case before of
-    Left _ -> throwApiError status404 "task_not_found" "task not found"
-    Right beforeTask -> do
-      let wasQueued = attemptState (currentAttempt beforeTask) == Queued
-      result <- liftIO $ cancelTask (envRunner env) tid
-      case result of
-        Left (RunnerTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
-        Left (RunnerStoreFailure (StoreTaskNotFound _)) -> throwApiError status404 "task_not_found" "task not found"
-        Left (RunnerTaskNotCancellable _) -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
-        Left (RunnerStoreFailure (StoreTransitionError _)) -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
+  result <- liftIO $ cancelTask (envRunner env) tid
+  case result of
+    Left (RunnerTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
+    Left (RunnerStoreFailure (StoreTaskNotFound _)) -> throwApiError status404 "task_not_found" "task not found"
+    Left (RunnerTaskNotCancellable _) -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
+    Left (RunnerStoreFailure (StoreTransitionError _)) -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
+    Left _ -> throwApiError status500 "internal_error" "internal server error"
+    Right () -> do
+      task <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
+      case task of
         Left _ -> throwApiError status500 "internal_error" "internal server error"
-        Right () -> do
-          task <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
-          case task of
-            Left _ -> throwApiError status500 "internal_error" "internal server error"
-            Right taskValue -> do
-              let response = CancelTaskResponse tid (attemptId (currentAttempt taskValue)) (attemptState (currentAttempt taskValue))
-              pure $
-                if wasQueued
-                  then inject (I (WithStatus response :: WithStatus 200 CancelTaskResponse))
-                  else inject (I (WithStatus response :: WithStatus 202 CancelTaskResponse))
+        Right taskValue -> do
+          let state = attemptState (currentAttempt taskValue)
+              response = CancelTaskResponse tid (attemptId (currentAttempt taskValue)) state
+          pure $
+            if state == Cancelled
+              then inject (I (WithStatus response :: WithStatus 200 CancelTaskResponse))
+              else inject (I (WithStatus response :: WithStatus 202 CancelTaskResponse))
 
 logsHandler :: AppEnv -> Text -> Maybe Int -> Maybe Int -> Handler LogsResponse
 logsHandler env rawTaskId since limit = do
@@ -379,7 +382,7 @@ logsHandler env rawTaskId since limit = do
             [] -> Nothing
             entry : _ -> Just (logSeq entry)
       case (since, firstSeq) of
-        (Just cursor, Just first) | cursor < first - 1 ->
+        (Just cursor, Just first) | cursor > 0 && cursor < first - 1 ->
           throwApiError status400 "log_cursor_too_old" "log cursor is too old"
         _ -> pure ()
       case boundedLogsResponse (maybe 100 id limit) since allEntries of
