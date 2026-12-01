@@ -4,7 +4,7 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createApiClient } from "../src/apiClient.js";
-import { createAdapterApp } from "../src/app.js";
+import { createAdapterApp, failTransportResponse } from "../src/app.js";
 import type { AdapterConfig } from "../src/config.js";
 
 const config: AdapterConfig = {
@@ -42,4 +42,34 @@ test("serves MCP over Streamable HTTP", async () => {
     await transport.close();
     await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   }
+});
+
+test("fails transport responses before and after headers", () => {
+  let status = 0;
+  let destroyed = false;
+  const response = {
+    headersSent: false,
+    writableEnded: false,
+    destroyed: false,
+    status(code: number) {
+      status = code;
+      return { json: () => undefined };
+    },
+    destroy() {
+      destroyed = true;
+    },
+  };
+  failTransportResponse(response);
+  assert.equal(status, 500);
+  assert.equal(destroyed, false);
+
+  response.headersSent = true;
+  failTransportResponse(response);
+  assert.equal(destroyed, true);
+
+  response.writableEnded = true;
+  response.destroyed = false;
+  destroyed = false;
+  failTransportResponse(response);
+  assert.equal(destroyed, false);
 });

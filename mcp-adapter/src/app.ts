@@ -24,7 +24,11 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
     const sessionId = sessionIdOf(request);
     const existing = sessionId === undefined ? undefined : transports.get(sessionId);
     if (existing !== undefined) {
-      await existing.handleRequest(request, response, request.body);
+      try {
+        await existing.handleRequest(request, response, request.body);
+      } catch {
+        failTransportResponse(response);
+      }
       return;
     }
     if (sessionId !== undefined || !isInitializeRequest(request.body)) {
@@ -33,18 +37,24 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
     }
 
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID });
+    const server = createMcpServer(api);
     transport.onclose = () => {
       if (transport.sessionId !== undefined) transports.delete(transport.sessionId);
     };
-    const server = createMcpServer(api);
-    await server.connect(transport);
     try {
+      await server.connect(transport);
       await transport.handleRequest(request, response, request.body);
       if (transport.sessionId !== undefined) transports.set(transport.sessionId, transport);
     } catch {
-      await transport.close();
-      await server.close();
-      if (!response.headersSent) response.status(500).json({ error: "mcp_request_failed" });
+      try {
+        failTransportResponse(response);
+      } finally {
+        try {
+          await server.close();
+        } catch {
+          // Preserve the original failure while still responding.
+        }
+      }
     }
   });
 
@@ -55,7 +65,11 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
       response.status(400).json({ error: "invalid_mcp_session" });
       return;
     }
-    await transport.handleRequest(request, response);
+    try {
+      await transport.handleRequest(request, response);
+    } catch {
+      failTransportResponse(response);
+    }
   });
 
   app.delete("/mcp", async (request, response) => {
@@ -65,8 +79,21 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
       response.status(400).json({ error: "invalid_mcp_session" });
       return;
     }
-    await transport.handleRequest(request, response);
+    try {
+      await transport.handleRequest(request, response);
+    } catch {
+      failTransportResponse(response);
+    }
   });
 
   return app;
+}
+
+export function failTransportResponse(response: { headersSent: boolean; writableEnded: boolean; destroyed: boolean; status: (code: number) => { json: (body: unknown) => void }; destroy: () => void }): void {
+  if (response.writableEnded || response.destroyed) return;
+  if (response.headersSent) {
+    response.destroy();
+  } else {
+    response.status(500).json({ error: "mcp_request_failed" });
+  }
 }
