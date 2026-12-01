@@ -9,6 +9,7 @@ import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO
 import Control.Monad (forM_, void)
 import Data.Aeson (eitherDecode, encode)
 import Data.Either (isLeft)
+import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import GHC.Conc (ThreadStatus (..), threadStatus)
@@ -17,6 +18,7 @@ import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
 import System.Directory (doesFileExist)
+import System.Environment (setEnv, unsetEnv)
 import System.FilePath ((</>))
 import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
@@ -203,6 +205,29 @@ main = hspec $ do
         entries `shouldSatisfy` isLeft
 
   describe "runner" $ do
+    it "does not pass host secrets to the fake Pi" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let secret = "inner-loop-secret-value"
+        fake <- writeFakePi directory $ unlines
+          [ "if [ -n \"$INNER_LOOP_TEST_SECRET\" ]; then echo LEAK; else echo SAFE; fi"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        setEnv "INNER_LOOP_TEST_SECRET" secret
+        (do
+           launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+             `shouldReturn` Right ()
+           state <- waitForTerminal store sampleTaskId
+           state `shouldBe` Succeeded
+           stored <- readTVarIO store
+           case logsFor sampleTaskId stored of
+             Left err -> expectationFailure (show err)
+             Right entries ->
+               entries `shouldSatisfy` all (not . T.isInfixOf "LEAK" . logMessage)
+          )
+          `finally` unsetEnv "INNER_LOOP_TEST_SECRET"
+
     it "runs a fake Pi process to success" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
@@ -210,7 +235,7 @@ main = hspec $ do
           , "exit 0"
           ]
         store <- newTaskStore
-        runner <- newRunner (testRunnerConfig fake 5) store
+        runner <- newRunner (testRunnerConfig directory fake 5) store
         launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
           `shouldReturn` Right ()
         state <- waitForTerminal store sampleTaskId
@@ -219,6 +244,10 @@ main = hspec $ do
         attemptExitCode attempt `shouldBe` Just 0
         stored <- readTVarIO store
         case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right entries -> entries `shouldSatisfy` (not . null)
+        persisted <- readLogEntries (taskLogPath (directory </> "logs") sampleTaskId)
+        case persisted of
           Left err -> expectationFailure (show err)
           Right entries -> entries `shouldSatisfy` (not . null)
 
@@ -230,7 +259,7 @@ main = hspec $ do
           , "exit 0"
           ]
         store <- newTaskStore
-        runner <- newRunner (testRunnerConfig fake 5) store
+        runner <- newRunner (testRunnerConfig directory fake 5) store
         launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
           `shouldReturn` Right ()
         state <- waitForTerminal store sampleTaskId
@@ -240,7 +269,7 @@ main = hspec $ do
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory "exit 7"
         store <- newTaskStore
-        runner <- newRunner (testRunnerConfig fake 5) store
+        runner <- newRunner (testRunnerConfig directory fake 5) store
         launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
           `shouldReturn` Right ()
         state <- waitForTerminal store sampleTaskId
@@ -259,7 +288,7 @@ main = hspec $ do
           , "wait"
           ]
         store <- newTaskStore
-        runner <- newRunner (testRunnerConfig fake 5) store
+        runner <- newRunner (testRunnerConfig directory fake 5) store
         launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
           `shouldReturn` Right ()
         _ <- waitForRunning store sampleTaskId
@@ -278,7 +307,7 @@ main = hspec $ do
           , "touch " ++ marker
           ]
         store <- newTaskStore
-        runner <- newRunner (testRunnerConfig fake 1) store
+        runner <- newRunner (testRunnerConfig directory fake 1) store
         launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
           `shouldReturn` Right ()
         state <- waitForTerminal store sampleTaskId
@@ -295,7 +324,7 @@ main = hspec $ do
           , "exit 0"
           ]
         store <- newTaskStore
-        runner <- newRunner ((testRunnerConfig fake 5) { runnerMaxConcurrency = 1 }) store
+        runner <- newRunner ((testRunnerConfig directory fake 5) { runnerMaxConcurrency = 1 }) store
         launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
           `shouldReturn` Right ()
         firstState <- waitForTerminal store sampleTaskId
@@ -315,7 +344,7 @@ main = hspec $ do
           , "exit 0"
           ]
         store <- newTaskStore
-        runner <- newRunner (testRunnerConfig fake 5) store
+        runner <- newRunner (testRunnerConfig directory fake 5) store
         launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
           `shouldReturn` Right ()
         state <- waitForTerminal store sampleTaskId
@@ -348,7 +377,7 @@ main = hspec $ do
           , "exit 0"
           ]
         store <- newTaskStore
-        runner <- newRunner (testRunnerConfig fake 5) store
+        runner <- newRunner (testRunnerConfig directory fake 5) store
         launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
           `shouldReturn` Right ()
         state <- waitForTerminal store sampleTaskId
@@ -432,14 +461,15 @@ sampleSpec = TaskSpec "fix the tests" Nothing Nothing Nothing
 sampleTask :: Task
 sampleTask = newTask sampleTaskId sampleAttemptId sampleClient t0 sampleSpec
 
-testRunnerConfig :: FilePath -> Int -> RunnerConfig
-testRunnerConfig executable timeoutSeconds =
+testRunnerConfig :: FilePath -> FilePath -> Int -> RunnerConfig
+testRunnerConfig directory executable timeoutSeconds =
   RunnerConfig
     { runnerExecutable = executable
     , runnerArguments = const []
     , runnerMaxConcurrency = 2
     , runnerDefaultTimeoutSeconds = timeoutSeconds
     , runnerTermGraceSeconds = 0
+    , runnerLogRoot = directory </> "logs"
     }
 
 newTaskStore :: IO (TVar Store)

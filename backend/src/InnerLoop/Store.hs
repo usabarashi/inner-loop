@@ -19,10 +19,14 @@ module InnerLoop.Store
   , setChangedFiles
   , taskLogPath
   , appendLogEntry
+  , appendLogMessageToFile
   , readLogEntries
   , loadTaskLogs
   ) where
 
+import Control.Concurrent.MVar (MVar, withMVar)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVarIO)
+import Control.Exception (SomeException, try)
 import Data.Aeson (eitherDecodeStrict', encode)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
@@ -57,6 +61,7 @@ data StoreError
   | StoreTerminalAttempt TaskState
   | StoreAttemptAlreadyExists AttemptId
   | StoreLogOrderError TaskId
+  | StoreLogWriteError FilePath String
   | StoreLogParseError FilePath Int String
   deriving stock (Eq, Show)
 
@@ -69,6 +74,7 @@ storeErrorText err = case err of
   StoreTerminalAttempt taskState -> "cannot update terminal attempt: " <> stateToText taskState
   StoreAttemptAlreadyExists aid -> "attempt already exists: " <> attemptIdText aid
   StoreLogOrderError tid -> "log sequence is not strictly increasing for task: " <> taskIdText tid
+  StoreLogWriteError path message -> "cannot write " <> T.pack path <> ": " <> T.pack message
   StoreLogParseError path lineNo message ->
     "cannot parse " <> T.pack path <> ":" <> T.pack (show lineNo) <> ": " <> T.pack message
 
@@ -95,7 +101,15 @@ appendLogMessage tid timestamp stream level message store = do
           then 1
           else logSeq (Seq.index logs (Seq.length logs - 1)) + 1
       entry = LogEntry nextSeq timestamp stream level message
-  pure (entry, store {storeLogs = Map.insert tid (logs |> entry) (storeLogs store)})
+      appended = logs |> entry
+      trimmed =
+        if Seq.length appended > maxLogEntriesPerTask
+          then Seq.drop (Seq.length appended - maxLogEntriesPerTask) appended
+          else appended
+  pure (entry, store {storeLogs = Map.insert tid trimmed (storeLogs store)})
+
+maxLogEntriesPerTask :: Int
+maxLogEntriesPerTask = 10000
 
 logsFor :: TaskId -> Store -> Either StoreError [LogEntry]
 logsFor tid store = do
@@ -198,6 +212,24 @@ setChangedFiles now tid files store = do
 
 taskLogPath :: FilePath -> TaskId -> FilePath
 taskLogPath root tid = root </> "tasks" </> T.unpack (taskIdText tid) </> "events.jsonl"
+
+appendLogMessageToFile :: FilePath -> TaskId -> UTCTime -> LogStream -> LogLevel -> Text -> TVar Store -> MVar () -> IO (Either StoreError LogEntry)
+appendLogMessageToFile path tid timestamp stream level message storeVar lock =
+  withMVar lock $ \_ -> do
+    store <- readTVarIO storeVar
+    case appendLogMessage tid timestamp stream level message store of
+      Left err -> pure (Left err)
+      Right (entry, _) -> do
+        written <- try (appendLogEntry path entry) :: IO (Either SomeException ())
+        case written of
+          Left exception -> pure (Left (StoreLogWriteError path (show exception)))
+          Right () -> do
+            atomically $ modifyTVar' storeVar (insertLogEntry tid entry)
+            pure (Right entry)
+
+insertLogEntry :: TaskId -> LogEntry -> Store -> Store
+insertLogEntry tid entry store =
+  store {storeLogs = Map.insert tid (Map.findWithDefault Seq.empty tid (storeLogs store) |> entry) (storeLogs store)}
 
 appendLogEntry :: FilePath -> LogEntry -> IO ()
 appendLogEntry path entry = do

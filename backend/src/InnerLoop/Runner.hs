@@ -15,7 +15,7 @@ module InnerLoop.Runner
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDelay)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, readMVar, tryPutMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, readMVar, tryPutMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM
 import Control.Exception (IOException, SomeException, bracket_, catch, finally, try)
@@ -28,8 +28,9 @@ import Data.Time.Clock (UTCTime, getCurrentTime)
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
+import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.IO (Handle, hClose, hGetLine, hIsEOF)
+import System.IO (Handle, hClose, hGetLine, hIsEOF, hSetEncoding, utf8)
 import System.IO.Error (isEOFError)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CPid)
@@ -42,6 +43,7 @@ data RunnerConfig = RunnerConfig
   , runnerMaxConcurrency :: Int
   , runnerDefaultTimeoutSeconds :: Int
   , runnerTermGraceSeconds :: Int
+  , runnerLogRoot :: FilePath
   }
 
 data Runner = Runner
@@ -50,6 +52,7 @@ data Runner = Runner
   , runnerProcesses :: TVar (Map TaskId ProcessHandle)
   , runnerCancels :: TVar (Map TaskId (TMVar ()))
   , runnerSlots :: QSem
+  , runnerLogLock :: MVar ()
   }
 
 data TaskOutcome
@@ -77,17 +80,26 @@ runnerErrorText err = case err of
   RunnerStoreFailure storeError -> storeErrorText storeError
   RunnerSpawnFailure tid message -> "cannot spawn " <> taskIdText tid <> ": " <> T.pack message
 
+defaultPiModel :: String
+defaultPiModel = "opencode-go/deepseek-v4.1-flash"
+
+allowedEnvironmentKeys :: [String]
+allowedEnvironmentKeys = ["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"]
+
+safeEnvironment :: IO [(String, String)]
+safeEnvironment = filter (\(key, _) -> key `elem` allowedEnvironmentKeys) <$> getEnvironment
+
 defaultRunnerConfig :: FilePath -> RunnerConfig
 defaultRunnerConfig executable =
   RunnerConfig
     { runnerExecutable = executable
     , runnerArguments = \spec ->
-        ["--mode", "json", "--no-session"]
-          <> maybe [] (\model -> ["--model", T.unpack model]) (taskModel spec)
-          <> ["--", T.unpack (taskPrompt spec)]
+        let model = maybe defaultPiModel T.unpack (taskModel spec)
+         in ["--mode", "json", "--model", model, "--", T.unpack (taskPrompt spec)]
     , runnerMaxConcurrency = 2
     , runnerDefaultTimeoutSeconds = 1800
     , runnerTermGraceSeconds = 2
+    , runnerLogRoot = "var/inner-loop"
     }
 
 newRunner :: RunnerConfig -> TVar Store -> IO Runner
@@ -95,6 +107,7 @@ newRunner config store = do
   processes <- newTVarIO Map.empty
   cancels <- newTVarIO Map.empty
   slots <- newQSem (max 1 (runnerMaxConcurrency config))
+  logLock <- newMVar ()
   pure
     Runner
       { runnerConfig = config
@@ -102,6 +115,7 @@ newRunner config store = do
       , runnerProcesses = processes
       , runnerCancels = cancels
       , runnerSlots = slots
+      , runnerLogLock = logLock
       }
 
 launchTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
@@ -113,14 +127,20 @@ launchTask runner tid aid cwd spec = do
       | attemptId current /= aid -> pure (Left (RunnerAttemptMismatch tid))
       | attemptState current /= Queued -> pure (Left (RunnerTaskNotQueued (attemptState current)))
       | otherwise -> do
-          alreadyLaunched <- atomically $ Map.member tid <$> readTVar (runnerCancels runner)
-          if alreadyLaunched
-            then pure (Left (RunnerAlreadyLaunched tid))
-            else do
-              cancelVar <- newEmptyTMVarIO
-              atomically $ modifyTVar' (runnerCancels runner) (Map.insert tid cancelVar)
+          cancelVar <- newEmptyTMVarIO
+          registered <-
+            atomically $ do
+              cancels <- readTVar (runnerCancels runner)
+              if Map.member tid cancels
+                then pure False
+                else do
+                  writeTVar (runnerCancels runner) (Map.insert tid cancelVar cancels)
+                  pure True
+          if registered
+            then do
               void $ forkFinally (runQueued runner tid aid cwd spec cancelVar) (\_ -> cleanup runner tid)
               pure (Right ())
+            else pure (Left (RunnerAlreadyLaunched tid))
 
 cancelTask :: Runner -> TaskId -> IO (Either RunnerError ())
 cancelTask runner tid = do
@@ -159,6 +179,7 @@ runStarted runner tid cwd spec cancelVar = do
   case dispatched of
     Left _ -> pure ()
     Right () -> do
+      environment <- safeEnvironment
       let processSpec =
             (proc (runnerExecutable (runnerConfig runner)) (runnerArguments (runnerConfig runner) spec))
               { cwd = Just cwd
@@ -166,6 +187,7 @@ runStarted runner tid cwd spec cancelVar = do
               , std_out = CreatePipe
               , std_err = CreatePipe
               , create_group = True
+              , env = Just environment
               }
       spawned <- try (createProcess processSpec) :: IO (Either SomeException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
       case spawned of
@@ -174,6 +196,8 @@ runStarted runner tid cwd spec cancelVar = do
           void $ applyEvent runner failureTime tid (Fail StartupError)
         Right (_, Just outHandle, Just errHandle, processHandle) -> do
           groupId <- getPid processHandle
+          hSetEncoding outHandle utf8
+          hSetEncoding errHandle utf8
           atomically $ modifyTVar' (runnerProcesses runner) (Map.insert tid processHandle)
           outDone <- newEmptyMVar
           errDone <- newEmptyMVar
@@ -226,6 +250,7 @@ runStarted runner tid cwd spec cancelVar = do
                   failureTime <- getCurrentTime
                   void $ applyEvent runner failureTime tid (Fail InternalError)
                 Just (ProcessExited ExitSuccess) -> do
+                  killProcessGroupImmediate groupId processHandle
                   readers <- waitReaders runner groupId processHandle outThread errThread outHandle errHandle outDone errDone
                   recordExitCode runner tid 0
                   finishTime <- getCurrentTime
@@ -233,6 +258,7 @@ runStarted runner tid cwd spec cancelVar = do
                     Right () -> finishSuccess runner tid finishTime
                     Left _ -> void $ applyEvent runner finishTime tid (Fail InternalError)
                 Just (ProcessExited (ExitFailure code)) -> do
+                  killProcessGroupImmediate groupId processHandle
                   _ <- waitReaders runner groupId processHandle outThread errThread outHandle errHandle outDone errDone
                   recordExitCode runner tid code
                   finishTime <- getCurrentTime
@@ -329,12 +355,21 @@ readLogs runner tid stream handle =
       | otherwise = pure (Left (show exception))
 
 appendLog :: Runner -> TaskId -> UTCTime -> LogStream -> Text -> IO (Either String ())
-appendLog runner tid now stream message =
-  atomically $ do
-    store <- readTVar (runnerStore runner)
-    case appendLogMessage tid now stream InfoLevel message store of
-      Left err -> pure (Left (T.unpack (storeErrorText err)))
-      Right (_, updated) -> writeTVar (runnerStore runner) updated >> pure (Right ())
+appendLog runner tid now stream message = do
+  result <-
+    appendLogMessageToFile
+      (taskLogPath (runnerLogRoot (runnerConfig runner)) tid)
+      tid
+      now
+      stream
+      InfoLevel
+      (T.take maxLogLineChars message)
+      (runnerStore runner)
+      (runnerLogLock runner)
+  pure (either (Left . T.unpack . storeErrorText) (const (Right ())) result)
+
+maxLogLineChars :: Int
+maxLogLineChars = 65536
 
 cleanup :: Runner -> TaskId -> IO ()
 cleanup runner tid =
@@ -350,6 +385,12 @@ killProcessGroup runner groupId processHandle =
       ignoreException (signalProcess sigTERM (negate pid))
       threadDelay (max 0 (runnerTermGraceSeconds (runnerConfig runner)) * 1000000)
       ignoreException (signalProcess sigKILL (negate pid))
+
+killProcessGroupImmediate :: Maybe CPid -> ProcessHandle -> IO ()
+killProcessGroupImmediate groupId processHandle =
+  case groupId of
+    Nothing -> ignoreException (terminateProcess processHandle)
+    Just pid -> ignoreException (signalProcess sigKILL (negate pid))
 
 ignoreException :: IO () -> IO ()
 ignoreException action = action `catch` \(_ :: SomeException) -> pure ()
@@ -410,6 +451,11 @@ readerCleanupMicros = 1000000
 
 taskTimeout :: Runner -> TaskSpec -> Int
 taskTimeout runner spec =
-  case taskResources spec >>= resourceTimeoutSeconds of
-    Just seconds -> seconds
-    Nothing -> runnerDefaultTimeoutSeconds (runnerConfig runner)
+  max 1 $
+    min maxTaskTimeoutSeconds $
+      case taskResources spec >>= resourceTimeoutSeconds of
+        Just seconds -> seconds
+        Nothing -> runnerDefaultTimeoutSeconds (runnerConfig runner)
+
+maxTaskTimeoutSeconds :: Int
+maxTaskTimeoutSeconds = 86400
