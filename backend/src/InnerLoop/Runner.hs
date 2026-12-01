@@ -19,6 +19,7 @@ module InnerLoop.Runner
   , launchTask
   , cancelTask
   , cancelAllTasks
+  , runnerTasks
   , appendRunnerLog
   , reapReader
   ) where
@@ -538,6 +539,9 @@ appendRunnerLog runner tid now stream message = do
       (T.take maxLogLineChars message)
       (runnerStore runner)
   pure (either (Left . RunnerStoreFailure) (const (Right ())) result)
+
+runnerTasks :: Runner -> IO [Task]
+runnerTasks runner = getTasks <$> readTVarIO (runnerStore runner)
 
 cancelAllTasks :: Runner -> IO ()
 cancelAllTasks runner = do

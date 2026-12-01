@@ -6,8 +6,8 @@ import Control.Monad (void)
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import InnerLoop.API (ApiConfig (..), apiApp, newAppEnv)
-import InnerLoop.Runner (Runner, RunnerConfig (..), cancelAllTasks, defaultRunnerConfig, newRunner)
+import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnv, shutdownApp)
+import InnerLoop.Runner (RunnerConfig (..), defaultRunnerConfig, newRunner)
 import InnerLoop.Store (emptyStore)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
 import System.Environment (lookupEnv)
@@ -26,8 +26,8 @@ main = do
   store <- newTVarIO emptyStore
   let runnerConfig = (defaultRunnerConfig piPath workspace) {runnerLogRoot = logRoot}
   runner <- newRunner runnerConfig store
-  installShutdown runner
   env <- newAppEnv store runner workspace (ApiConfig port extraHosts)
+  installShutdown env
   runSettings (setHost "127.0.0.1" (setPort port defaultSettings)) (apiApp env)
 
 requireWorkspace :: IO FilePath
@@ -37,9 +37,9 @@ requireWorkspace = do
     Just workspace | not (null workspace) -> pure workspace
     _ -> ioError (userError "INNER_LOOP_WORKSPACE is required")
 
-installShutdown :: Runner -> IO ()
-installShutdown runner = do
-  let shutdown = cancelAllTasks runner >> exitImmediately ExitSuccess
+installShutdown :: AppEnv -> IO ()
+installShutdown env = do
+  let shutdown = shutdownApp env >> exitImmediately ExitSuccess
   void $ installHandler sigTERM (Catch shutdown) Nothing
   void $ installHandler sigINT (Catch shutdown) Nothing
 

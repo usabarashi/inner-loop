@@ -17,9 +17,11 @@ module InnerLoop.API
   , Health (..)
   , ErrorResponse (..)
   , maxRequestBodyBytes
+  , shutdownApp
   ) where
 
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVar, writeTVar)
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
 import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), ToJSON (..), encode, object, withObject, (.:), (.:?), (.=))
@@ -37,7 +39,7 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
-import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status404, status409, status413, status500, statusCode, statusMessage)
+import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status404, status409, status413, status500, status503, statusCode, statusMessage)
 import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, responseLBS, setRequestBodyChunks)
 import Servant
 import Text.Read (readMaybe)
@@ -167,12 +169,15 @@ data AppEnv = AppEnv
   , envRunner :: Runner
   , envWorkspaceRoot :: FilePath
   , envApiConfig :: ApiConfig
+  , envAccepting :: TVar Bool
   , envIdCounter :: IORef Int
   }
 
 newAppEnv :: TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
-newAppEnv store runner workspaceRoot config =
-  AppEnv store runner workspaceRoot config <$> newIORef 0
+newAppEnv store runner workspaceRoot config = do
+  counter <- newIORef 0
+  accepting <- newTVarIO True
+  pure (AppEnv store runner workspaceRoot config accepting counter)
 
 apiApp :: AppEnv -> Application
 apiApp env = hostGuard env (bodyLimitGuard (serve (Proxy @API) (apiServer env)))
@@ -288,13 +293,18 @@ startHandler env request clientHeader = do
   inserted <-
     liftIO $
       atomically $ do
-        store <- readTVar (envStore env)
-        case insertTask task store of
-          Left err -> pure (Left err)
-          Right newStore -> writeTVar (envStore env) newStore >> pure (Right ())
+        accepting <- readTVar (envAccepting env)
+        if not accepting
+          then pure Nothing
+          else do
+            store <- readTVar (envStore env)
+            case insertTask task store of
+              Left err -> pure (Just (Left err))
+              Right newStore -> writeTVar (envStore env) newStore >> pure (Just (Right ()))
   case inserted of
-    Left _ -> throwApiError status500 "internal_error" "internal server error"
-    Right () -> pure ()
+    Nothing -> throwApiError status503 "unavailable" "server is shutting down"
+    Just (Left _) -> throwApiError status500 "internal_error" "internal server error"
+    Just (Right ()) -> pure ()
 
   logged <- liftIO $ appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client)
   case logged of
@@ -365,16 +375,16 @@ logsHandler env rawTaskId since limit = do
     Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
     Left _ -> throwApiError status500 "internal_error" "internal server error"
     Right allEntries -> do
-      let firstSeq = logSeq <$> lastMay (take 1 allEntries)
+      let firstSeq = case allEntries of
+            [] -> Nothing
+            entry : _ -> Just (logSeq entry)
       case (since, firstSeq) of
         (Just cursor, Just first) | cursor < first - 1 ->
           throwApiError status400 "log_cursor_too_old" "log cursor is too old"
         _ -> pure ()
-      let capped = maybe 100 id limit
-          countPage = take capped (filter (\entry -> maybe True (logSeq entry >) since) allEntries)
-          page = limitEntriesByBytes maxResponseBytes countPage
-          cursor = maybe (maybe 0 id since) logSeq (lastMay page)
-      pure (LogsResponse page cursor)
+      case boundedLogsResponse (maybe 100 id limit) since allEntries of
+        Left () -> throwApiError status500 "response_too_large" "log response is too large"
+        Right response -> pure response
 
 parseTaskId :: Text -> Handler TaskId
 parseTaskId raw =
@@ -390,6 +400,23 @@ newIds env = do
   case (mkTaskId ("task-" <> T.pack suffix), mkAttemptId ("attempt-" <> T.pack suffix)) of
     (Right tid, Right aid) -> pure (tid, aid)
     _ -> ioError (userError "generated invalid task identifier")
+
+boundedLogsResponse :: Int -> Maybe Int -> [LogEntry] -> Either () LogsResponse
+boundedLogsResponse count since entries =
+  let page = take count (filter (\entry -> maybe True (logSeq entry >) since) entries)
+      initialCursor = maybe 0 id since
+   in if null page
+        then Right (LogsResponse [] initialCursor)
+        else shrink page
+  where
+    shrink page =
+      let cursor = maybe (maybe 0 id since) logSeq (lastMay page)
+          response = LogsResponse page cursor
+       in if BL.length (encode response) <= fromIntegral maxResponseBytes
+            then Right response
+            else case page of
+              [] -> Left ()
+              _ -> shrink (init page)
 
 recentLogs :: [LogEntry] -> [LogEntry]
 recentLogs entries = limitEntriesByBytes maxResponseBytes (drop (max 0 (length entries - 50)) entries)
@@ -418,6 +445,19 @@ invalidResources resources =
 lastMay :: [a] -> Maybe a
 lastMay [] = Nothing
 lastMay values = Just (last values)
+
+shutdownApp :: AppEnv -> IO ()
+shutdownApp env = do
+  atomically $ writeTVar (envAccepting env) False
+  cancelAllTasks (envRunner env)
+  waitForTasks (envRunner env) 100
+
+waitForTasks :: Runner -> Int -> IO ()
+waitForTasks runner attempts = do
+  tasks <- runnerTasks runner
+  if all (isTerminal . attemptState . currentAttempt) tasks || attempts <= 0
+    then pure ()
+    else threadDelay 100000 >> waitForTasks runner (attempts - 1)
 
 throwApiError :: Status -> Text -> Text -> Handler a
 throwApiError status code message =

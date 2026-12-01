@@ -3,7 +3,7 @@
 module Main (main) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO)
+import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
@@ -13,12 +13,12 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API
 import InnerLoop.Runner
-import InnerLoop.Store (appendLogMessage, emptyStore)
+import InnerLoop.Store (appendLogMessage, emptyStore, logsFor)
 import InnerLoop.Types
-import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, statusMessage)
+import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (setFileMode)
@@ -111,15 +111,26 @@ spec = describe "HTTP API" $ do
   it "returns 200 when cancelling a queued task" $ withApi $ \env -> do
     first <- startTask env (object ["prompt" .= ("slow" :: Text)])
     StartTaskResponse firstId <- decodeBody first
-    _ <- waitForState env firstId "running"
+    waitForFile (envWorkspaceRoot env </> ".ready")
     second <- startTask env (object ["prompt" .= ("slow" :: Text)])
     StartTaskResponse secondId <- decodeBody second
     cancelResponse <- postPath env ("/v1/tasks/" <> taskIdText secondId <> "/cancel") (object [])
     simpleStatus cancelResponse `shouldBe` ok200
     state <- waitForTerminal env secondId
     state `shouldBe` "cancelled"
+    writeFile (envWorkspaceRoot env </> ".release") ""
     _ <- postPath env ("/v1/tasks/" <> taskIdText firstId <> "/cancel") (object [])
     pure ()
+
+  it "stops accepting tasks after shutdown" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("slow" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForState env tid "running"
+    shutdownApp env
+    rejected <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    simpleStatus rejected `shouldBe` status503
+    errorBody <- decodeBody rejected
+    errorCode errorBody `shouldBe` "unavailable"
 
   it "rejects an oversized request body" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= T.replicate 300000 "x"])
@@ -140,25 +151,33 @@ spec = describe "HTTP API" $ do
     response <- getLogsPage env tid 0 0
     simpleStatus response `shouldBe` badRequest400
 
-  it "rejects a cursor older than retained logs" $ withApi $ \env -> do
+  it "accepts the oldest retained cursor and rejects older cursors" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])
     StartTaskResponse tid <- decodeBody response
+    _ <- waitForTerminal env tid
     now <- getCurrentTime
     atomically $ modifyTVar' (envStore env) $ \store ->
-      case appendLogMessage tid now RunnerStream InfoLevel "retained" store of
-        Right (_, updated) -> updated
-        Left _ -> store
-    atomically $ modifyTVar' (envStore env) $ \store ->
-      foldl
+      case foldl
         (\current _ ->
            case appendLogMessage tid now RunnerStream InfoLevel "entry" current of
              Right (_, updated) -> updated
-             Left _ -> current)
+             Left err -> error (show err))
         store
-        [1 .. 10000 :: Int]
-    oldPage <- getLogsPage env tid 0 10
-    simpleStatus oldPage `shouldBe` badRequest400
-    errorBody <- decodeBody oldPage
+        [1 .. 10001 :: Int] of
+        updated -> updated
+    entries <- atomically $ logsFor tid <$> readTVar (envStore env)
+    first <- case entries of
+      Right (entry : _) -> pure (logSeq entry)
+      _ -> expectationFailure "missing retained logs" >> pure 0
+    atOldest <- getLogsPage env tid (first - 1) 10
+    simpleStatus atOldest `shouldBe` ok200
+    oldestPage <- decodeBody atOldest
+    case logsEntries oldestPage of
+      entry : _ -> logSeq entry `shouldBe` first
+      [] -> expectationFailure "oldest retained cursor returned no entries"
+    tooOld <- getLogsPage env tid (first - 2) 10
+    simpleStatus tooOld `shouldBe` badRequest400
+    errorBody <- decodeBody tooOld
     errorCode errorBody `shouldBe` "log_cursor_too_old"
 
   it "paginates logs without gaps or duplicates" $ withApi $ \env -> do
@@ -172,6 +191,45 @@ spec = describe "HTTP API" $ do
     logsNextCursor reference `shouldBe` logSeq (last expected)
     paginated <- collectLogPages env tid 0 1 []
     map logSeq paginated `shouldBe` map logSeq expected
+
+  it "caps log response bytes and continues from the cursor" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForTerminal env tid
+    now <- getCurrentTime
+    let message = T.replicate 2000 "x"
+    atomically $ modifyTVar' (envStore env) $ \store ->
+      case foldl
+        (\current _ ->
+           case appendLogMessage tid now RunnerStream InfoLevel message current of
+             Right (_, updated) -> updated
+             Left err -> error (show err))
+        store
+        [1 .. 1000 :: Int] of
+        updated -> updated
+    pageResponse <- getLogsPage env tid 0 1000
+    simpleStatus pageResponse `shouldBe` ok200
+    BL.length (simpleBody pageResponse) `shouldSatisfy` (<= 1024 * 1024)
+    page <- decodeBody pageResponse
+    retained <- logsFor tid <$> readTVarIO (envStore env)
+    let firstPage = logsEntries page
+    firstPage `shouldSatisfy` (not . null)
+    logsNextCursor page `shouldBe` logSeq (last firstPage)
+    case retained of
+      Left err -> expectationFailure (show err)
+      Right entries ->
+        case firstPage of
+          [] -> expectationFailure "first log page is empty"
+          _ ->
+            let eligible = take 1000 (filter ((> 0) . logSeq) entries)
+                expectedPrefix = take (length firstPage) (map logSeq eligible)
+             in map logSeq firstPage `shouldBe` expectedPrefix
+    nextResponse <- getLogsPage env tid (logsNextCursor page) 1000
+    simpleStatus nextResponse `shouldBe` ok200
+    next <- decodeBody nextResponse
+    case logsEntries next of
+      [] -> expectationFailure "byte-capped page was not followed by retained entries"
+      entry : _ -> logSeq entry `shouldBe` logSeq (last firstPage) + 1
 
   it "cancels a running task" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("slow" :: Text)])
@@ -188,7 +246,7 @@ withApi action =
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
     createDirectoryIfMissing True workspace
-    writeFile piPath "#!/bin/sh\ncat >/dev/null\ncase \"$*\" in\n  *slow*) exec sleep 30 ;;\n  *) exit 0 ;;\nesac\n"
+    writeFile piPath "#!/bin/sh\ncat >/dev/null\ncase \"$*\" in\n  *slow*) touch .ready; while [ ! -f .release ]; do sleep 0.1; done ;;\n  *) exit 0 ;;\nesac\n"
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
@@ -316,6 +374,14 @@ collectLogPages env tid since limit accumulated = go (100 :: Int) since accumula
         [] -> pure entries
         [entry] -> go (attempts - 1) (logsNextCursor page) (entries <> [entry])
         _ -> expectationFailure "expected one log entry per page" >> pure entries
+
+waitForFile :: FilePath -> IO ()
+waitForFile path = go (100 :: Int)
+  where
+    go 0 = expectationFailure ("timed out waiting for " <> path)
+    go attempts = do
+      exists <- doesFileExist path
+      if exists then pure () else threadDelay 50000 >> go (attempts - 1)
 
 stateOf :: BL.ByteString -> Maybe Text
 stateOf body =
