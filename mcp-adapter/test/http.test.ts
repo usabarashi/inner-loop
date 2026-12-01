@@ -1,0 +1,45 @@
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import test from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { createApiClient } from "../src/apiClient.js";
+import { createAdapterApp } from "../src/app.js";
+import type { AdapterConfig } from "../src/config.js";
+
+const config: AdapterConfig = {
+  apiUrl: "http://127.0.0.1:8080",
+  apiTimeoutMs: 1000,
+  clientLabel: "test-client",
+  host: "127.0.0.1",
+  port: 8090,
+};
+
+test("serves MCP over Streamable HTTP", async () => {
+  const api = createApiClient(config, (async () =>
+    new Response(JSON.stringify({ task_id: "task-1" }), {
+      status: 202,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch);
+  const app = createAdapterApp(config, api);
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`));
+  const client = new Client({ name: "http-test", version: "0.1.0" });
+
+  try {
+    await client.connect(transport);
+    const result = await client.callTool({
+      name: "start_task",
+      arguments: { prompt: "hello" },
+    });
+    assert.equal(result.isError, undefined);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.deepEqual(JSON.parse(content[0].text), { task_id: "task-1" });
+  } finally {
+    await client.close();
+    await transport.close();
+    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  }
+});

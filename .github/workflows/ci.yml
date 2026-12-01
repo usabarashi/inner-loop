@@ -10,6 +10,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mcp-adapter/package-lock.json
+      - run: cd mcp-adapter && npm ci && npm test
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |

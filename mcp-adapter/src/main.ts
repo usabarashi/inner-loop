@@ -1,0 +1,19 @@
+import { createApiClient } from "./apiClient.js";
+import { createAdapterApp } from "./app.js";
+import { loadConfig } from "./config.js";
+
+const config = loadConfig();
+const api = createApiClient(config);
+const app = createAdapterApp(config, api);
+
+const httpServer = app.listen(config.port, config.host, () => {
+  console.log(`inner-loop MCP adapter listening on http://${config.host}:${config.port}/mcp`);
+});
+
+function shutdown(): void {
+  httpServer.close(() => process.exit(0));
+  setTimeout(() => process.exit(1), 5000).unref();
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
