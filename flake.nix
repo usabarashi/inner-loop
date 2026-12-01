@@ -24,17 +24,22 @@
             nodejs_22
             sqlite
             tlaplus
+            zlib
+            zlib.dev
           ];
         };
       });
 
       checks = forAllSystems (pkgs: {
         haskell =
-          pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callCabal2nix "inner-loop-api" ./backend { })
+          (pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callCabal2nix "inner-loop-api" ./backend { })
             (drv: {
               doCheck = true;
-              testTargets = [ "spec" ];
-            });
+              testTargets = [ "spec" "api-spec" ];
+            })).overrideAttrs (old: {
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.zlib.dev ];
+            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zlib ];
+          });
 
         tla =
           pkgs.runCommand "inner-loop-tla"

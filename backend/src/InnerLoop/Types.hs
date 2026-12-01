@@ -35,7 +35,7 @@ module InnerLoop.Types
   , taskErrorText
   ) where
 
-import Data.Aeson (FromJSON (..), ToJSON (..), Value (String), object, withObject, withText, (.:), (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (String), object, withObject, withText, (.:), (.:?), (.=))
 import Data.Char (isControl)
 import Data.List (find)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -184,6 +184,21 @@ data Resources = Resources
   , resourceTimeoutSeconds :: Maybe Int
   }
   deriving stock (Eq, Show)
+
+instance ToJSON Resources where
+  toJSON resources =
+    object
+      [ "cpu" .= resourceCpu resources
+      , "memory_mib" .= resourceMemoryMiB resources
+      , "timeout_seconds" .= resourceTimeoutSeconds resources
+      ]
+
+instance FromJSON Resources where
+  parseJSON = withObject "Resources" $ \objectValue ->
+    Resources
+      <$> objectValue .:? "cpu"
+      <*> objectValue .:? "memory_mib"
+      <*> objectValue .:? "timeout_seconds"
 
 data TaskSpec = TaskSpec
   { taskPrompt :: Text
@@ -335,6 +350,24 @@ taskStatus task logs =
     }
   where
     attempt = currentAttempt task
+
+instance ToJSON TaskStatus where
+  toJSON status =
+    object
+      [ "task_id" .= statusTaskId status
+      , "attempt_id" .= statusAttemptId status
+      , "state" .= statusState status
+      , "step" .= statusStep status
+      , "created_at" .= statusCreatedAt status
+      , "updated_at" .= statusUpdatedAt status
+      , "started_at" .= statusStartedAt status
+      , "finished_at" .= statusFinishedAt status
+      , "recent_logs" .= statusRecentLogs status
+      , "changed_files" .= statusChangedFiles status
+      , "exit" .= fmap (\code -> object ["code" .= code]) (statusExitCode status)
+      , "reason" .= statusReason status
+      , "client" .= object ["label" .= clientLabelText (statusClient status)]
+      ]
 
 data TaskError
   = InvalidTaskId Text

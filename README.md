@@ -54,6 +54,24 @@ cabal test all
 
 `InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. Phase (a) uses the host Pi authentication and is limited to trusted local repositories. JSONL logs are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./docs/adr/0005-pi-invocation.md). Real Pi invocation still needs the M1-0 smoke test.
 
+## HTTP API
+
+Start the phase (a) API on loopback:
+
+```sh
+INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
+```
+
+`INNER_LOOP_PORT` overrides the default port `8080`. The API exposes:
+
+- `GET /healthz`
+- `POST /v1/tasks` with `prompt`, optional `repository`, `model`, and `resources`
+- `GET /v1/tasks/{task_id}`
+- `POST /v1/tasks/{task_id}/cancel`
+- `GET /v1/tasks/{task_id}/logs?since=<seq>&limit=<n>`
+
+`POST /v1/tasks` returns `202 Accepted` with a task ID. Tasks run in `INNER_LOOP_WORKSPACE`; the `repository` field is recorded but repository checkout and workspace preparation are not implemented yet.
+
 ## Model checking
 
 `specs/TaskStateMachine.tla` models attempt states, cancellation, resume, and host-restart reconciliation. TLC runs from the devShell.
