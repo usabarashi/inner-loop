@@ -26,7 +26,9 @@
             tlaplus
             zlib
             zlib.dev
+            zstd
           ];
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.zstd ];
         };
       });
 
@@ -37,8 +39,8 @@
               doCheck = true;
               testTargets = [ "spec" "api-spec" ];
             })).overrideAttrs (old: {
-            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.zlib.dev ];
-            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zlib ];
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.zlib.dev pkgs.zstd ];
+            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zlib pkgs.zstd ];
           });
 
         tla =
