@@ -27,8 +27,10 @@
             zlib
             zlib.dev
             zstd
+            xz
+            bzip2
           ];
-          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.zstd ];
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.zstd pkgs.xz pkgs.bzip2 ];
         };
       });
 
@@ -39,8 +41,8 @@
               doCheck = true;
               testTargets = [ "spec" "api-spec" ];
             })).overrideAttrs (old: {
-            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.zlib.dev pkgs.zstd ];
-            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zlib pkgs.zstd ];
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.zlib.dev pkgs.zstd pkgs.xz pkgs.bzip2 ];
+            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zlib pkgs.zstd pkgs.xz pkgs.bzip2 ];
           });
 
         tla =
