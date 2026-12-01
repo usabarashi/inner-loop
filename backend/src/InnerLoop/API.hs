@@ -6,6 +6,7 @@
 
 module InnerLoop.API
   ( API
+  , ApiConfig (..)
   , AppEnv (..)
   , newAppEnv
   , apiApp
@@ -21,16 +22,19 @@ import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVar, writeTVa
 import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), ToJSON (..), encode, object, withObject, (.:), (.:?), (.=))
+import qualified Data.ByteString as BS
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Time.Clock (getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import InnerLoop.Runner
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
-import Network.HTTP.Types (hContentType)
+import Network.HTTP.Types (Status, hContentType, hHost, status400, status404, status409, status500, statusCode, statusMessage)
+import Network.Wai (Request (..), responseLBS)
 import Servant
 
 type API =
@@ -115,7 +119,7 @@ instance FromJSON Health where
     Health <$> objectValue .: "status"
 
 data ErrorResponse = ErrorResponse
-  { errorCode :: Int
+  { errorCode :: Text
   , errorMessage :: Text
   }
   deriving stock (Eq, Show)
@@ -123,22 +127,60 @@ data ErrorResponse = ErrorResponse
 instance ToJSON ErrorResponse where
   toJSON response =
     object
-      [ "error" .= object ["code" .= errorCode response, "message" .= errorMessage response]
+      [ "error" .= object ["code" .= errorCode response, "message" .= errorMessage response, "details" .= object []]
       ]
+
+instance FromJSON ErrorResponse where
+  parseJSON = withObject "ErrorResponse" $ \objectValue -> do
+    errorObject <- objectValue .: "error"
+    ErrorResponse
+      <$> errorObject .: "code"
+      <*> errorObject .: "message"
+
+data ApiConfig = ApiConfig
+  { apiPort :: Int
+  , apiAllowedHosts :: [BS.ByteString]
+  }
+  deriving stock (Eq, Show)
 
 data AppEnv = AppEnv
   { envStore :: TVar Store
   , envRunner :: Runner
   , envWorkspaceRoot :: FilePath
+  , envApiConfig :: ApiConfig
   , envIdCounter :: IORef Int
   }
 
-newAppEnv :: TVar Store -> Runner -> FilePath -> IO AppEnv
-newAppEnv store runner workspaceRoot =
-  AppEnv store runner workspaceRoot <$> newIORef 0
+newAppEnv :: TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
+newAppEnv store runner workspaceRoot config =
+  AppEnv store runner workspaceRoot config <$> newIORef 0
 
 apiApp :: AppEnv -> Application
-apiApp env = serve (Proxy @API) (apiServer env)
+apiApp env = hostGuard env (serve (Proxy @API) (apiServer env))
+
+hostGuard :: AppEnv -> Application -> Application
+hostGuard env app requestValue sendResponse
+  | allowedHost (envApiConfig env) (lookup hHost (requestHeaders requestValue)) = app requestValue sendResponse
+  | otherwise =
+      sendResponse $
+        responseLBS
+          status400
+          [(hContentType, "application/json")]
+          (encode (ErrorResponse "invalid_host" "invalid Host header"))
+
+allowedHost :: ApiConfig -> Maybe BS.ByteString -> Bool
+allowedHost config host =
+  case host of
+    Nothing -> False
+    Just value -> T.toLower (TE.decodeUtf8 value) `elem` configured
+  where
+    port = T.pack (show (apiPort config))
+    configured =
+      [ "127.0.0.1:" <> port
+      , "localhost:" <> port
+      , "[::1]:" <> port
+      ]
+        <> map (T.toLower . TE.decodeUtf8) (apiAllowedHosts config)
 
 apiServer :: AppEnv -> Server API
 apiServer env =
@@ -155,10 +197,10 @@ startHandler :: AppEnv -> StartTaskRequest -> Maybe Text -> Handler StartTaskRes
 startHandler env request clientHeader = do
   client <-
     case mkClientLabel (maybe "unknown" id clientHeader) of
-      Left err -> throwApiError 400 (taskErrorText err)
+      Left _ -> throwApiError status400 "invalid_request" "invalid client label"
       Right label -> pure label
   when (T.null (T.strip (startPrompt request))) $
-    throwApiError 400 "prompt must not be empty"
+    throwApiError status400 "invalid_request" "prompt must not be empty"
 
   now <- liftIO getCurrentTime
   (tid, aid) <- liftIO (newIds env)
@@ -178,30 +220,30 @@ startHandler env request clientHeader = do
           Left err -> pure (Left err)
           Right newStore -> writeTVar (envStore env) newStore >> pure (Right ())
   case inserted of
-    Left err -> throwApiError 500 (storeErrorText err)
+    Left _ -> throwApiError status500 "internal_error" "internal server error"
     Right () -> pure ()
 
   launched <- liftIO $ launchTask (envRunner env) tid aid (envWorkspaceRoot env) spec
   case launched of
     Right () -> pure (StartTaskResponse tid)
-    Left err -> do
+    Left _ -> do
       failedAt <- liftIO getCurrentTime
       liftIO $
         atomically $
           modifyTVar' (envStore env) $ \store ->
             either (const store) id (applyTaskEvent failedAt tid (Fail StartupError) store)
-      throwApiError 500 (runnerErrorText err)
+      throwApiError status500 "internal_error" "internal server error"
 
 statusHandler :: AppEnv -> Text -> Handler TaskStatus
 statusHandler env rawTaskId = do
   tid <- parseTaskId rawTaskId
   task <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
   case task of
-    Left _ -> throwApiError 404 "task not found"
+    Left _ -> throwApiError status404 "task_not_found" "task not found"
     Right taskValue -> do
       logs <- liftIO $ atomically $ logsFor tid <$> readTVar (envStore env)
       case logs of
-        Left err -> throwApiError 500 (storeErrorText err)
+        Left _ -> throwApiError status500 "internal_error" "internal server error"
         Right entries -> pure (taskStatus taskValue (recentLogs entries))
 
 cancelHandler :: AppEnv -> Text -> Handler CancelTaskResponse
@@ -209,13 +251,14 @@ cancelHandler env rawTaskId = do
   tid <- parseTaskId rawTaskId
   result <- liftIO $ cancelTask (envRunner env) tid
   case result of
-    Left (RunnerTaskNotFound _) -> throwApiError 404 "task not found"
-    Left (RunnerTaskNotCancellable _) -> throwApiError 409 "task is not cancellable"
-    Left err -> throwApiError 500 (runnerErrorText err)
+    Left (RunnerTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
+    Left (RunnerStoreFailure (StoreTaskNotFound _)) -> throwApiError status404 "task_not_found" "task not found"
+    Left (RunnerTaskNotCancellable _) -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
+    Left _ -> throwApiError status500 "internal_error" "internal server error"
     Right () -> do
       task <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
       case task of
-        Left err -> throwApiError 500 (storeErrorText err)
+        Left _ -> throwApiError status500 "internal_error" "internal server error"
         Right taskValue -> pure (CancelTaskResponse tid (attemptId (currentAttempt taskValue)) (attemptState (currentAttempt taskValue)))
 
 logsHandler :: AppEnv -> Text -> Maybe Int -> Maybe Int -> Handler LogsResponse
@@ -223,8 +266,8 @@ logsHandler env rawTaskId since limit = do
   tid <- parseTaskId rawTaskId
   entries <- liftIO $ atomically $ logsSince tid since <$> readTVar (envStore env)
   case entries of
-    Left (StoreTaskNotFound _) -> throwApiError 404 "task not found"
-    Left err -> throwApiError 500 (storeErrorText err)
+    Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
+    Left _ -> throwApiError status500 "internal_error" "internal server error"
     Right values -> do
       let capped = max 0 (min 1000 (maybe 100 id limit))
           page = take capped values
@@ -234,7 +277,7 @@ logsHandler env rawTaskId since limit = do
 parseTaskId :: Text -> Handler TaskId
 parseTaskId raw =
   case mkTaskId raw of
-    Left err -> throwApiError 400 (taskErrorText err)
+    Left _ -> throwApiError status400 "invalid_request" "invalid task_id"
     Right tid -> pure tid
 
 newIds :: AppEnv -> IO (TaskId, AttemptId)
@@ -253,11 +296,12 @@ lastMay :: [a] -> Maybe a
 lastMay [] = Nothing
 lastMay values = Just (last values)
 
-throwApiError :: Int -> Text -> Handler a
-throwApiError status message =
+throwApiError :: Status -> Text -> Text -> Handler a
+throwApiError status code message =
   throwError
     err400
-      { errHTTPCode = status
-      , errBody = encode (ErrorResponse status message)
+      { errHTTPCode = statusCode status
+      , errReasonPhrase = T.unpack (TE.decodeUtf8 (statusMessage status))
+      , errBody = encode (ErrorResponse code message)
       , errHeaders = [(hContentType, "application/json")]
       }

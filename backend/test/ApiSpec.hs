@@ -15,7 +15,7 @@ import InnerLoop.API
 import InnerLoop.Runner
 import InnerLoop.Store (emptyStore)
 import InnerLoop.Types
-import Network.HTTP.Types (accepted202, badRequest400, hContentType, methodGet, methodPost, notFound404, ok200)
+import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
 import System.Directory (createDirectoryIfMissing)
@@ -25,6 +25,12 @@ import System.Posix.Files (setFileMode)
 import Test.Hspec
 
 main :: IO ()
+testPort :: Int
+testPort = 8080
+
+testHost :: BS.ByteString
+testHost = "127.0.0.1:8080"
+
 main = hspec spec
 
 spec :: Spec
@@ -45,6 +51,16 @@ spec = describe "HTTP API" $ do
     state <- waitForTerminal env tid
     state `shouldBe` "succeeded"
 
+  it "returns 409 when cancelling a terminal task" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForTerminal env tid
+    cancelResponse <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/cancel") (object [])
+    simpleStatus cancelResponse `shouldBe` conflict409
+    statusMessage (simpleStatus cancelResponse) `shouldBe` "Conflict"
+    errorBody <- decodeBody cancelResponse
+    errorCode errorBody `shouldBe` "task_not_cancellable"
+
   it "records the client label" $ withApi $ \env -> do
     response <- startTaskWithClient env "codex" (object ["prompt" .= ("hello" :: Text)])
     StartTaskResponse tid <- decodeBody response
@@ -56,6 +72,27 @@ spec = describe "HTTP API" $ do
   it "returns 404 for an unknown task" $ withApi $ \env -> do
     response <- getPath env "/v1/tasks/task-unknown"
     simpleStatus response `shouldBe` notFound404
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "task_not_found"
+    statusMessage (simpleStatus response) `shouldBe` "Not Found"
+
+  it "returns 404 when cancelling an unknown task" $ withApi $ \env -> do
+    response <- postPath env "/v1/tasks/task-unknown/cancel" (object [])
+    simpleStatus response `shouldBe` notFound404
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "task_not_found"
+
+  it "returns 404 when reading logs for an unknown task" $ withApi $ \env -> do
+    response <- getPath env "/v1/tasks/task-unknown/logs"
+    simpleStatus response `shouldBe` notFound404
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "task_not_found"
+
+  it "rejects an invalid Host header" $ withApi $ \env -> do
+    response <- getPathWithHost env "/healthz" "attacker.example:8080"
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "invalid_host"
 
   it "returns recent logs" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])
@@ -95,7 +132,7 @@ withApi action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs"}) store
-    env <- newAppEnv store runner workspace
+    env <- newAppEnv store runner workspace (ApiConfig testPort [])
     action env
 
 startTask :: AppEnv -> Value -> IO SResponse
@@ -110,17 +147,30 @@ startTaskWithClient env client body =
               { requestMethod = methodPost
               , rawPathInfo = "/v1/tasks"
               , pathInfo = ["v1", "tasks"]
-              , requestHeaders = [(hContentType, "application/json"), ("X-Inner-Loop-Client", TE.encodeUtf8 client)]
+              , requestHeaders = [(hHost, testHost), (hContentType, "application/json"), ("X-Inner-Loop-Client", TE.encodeUtf8 client)]
               }
             (encode body)
         )
     )
     (apiApp env)
 
+getPathWithHost :: AppEnv -> BS.ByteString -> BS.ByteString -> IO SResponse
+getPathWithHost env path host =
+  runSession
+    ( request
+        defaultRequest
+          { requestMethod = methodGet
+          , rawPathInfo = path
+          , pathInfo = pathInfoOf path
+          , requestHeaders = [(hHost, host)]
+          }
+    )
+    (apiApp env)
+
 getPath :: AppEnv -> BS.ByteString -> IO SResponse
 getPath env path =
   runSession
-    (request defaultRequest {requestMethod = methodGet, rawPathInfo = path, pathInfo = pathInfoOf path})
+    (request defaultRequest {requestMethod = methodGet, rawPathInfo = path, pathInfo = pathInfoOf path, requestHeaders = [(hHost, testHost)]})
     (apiApp env)
 
 postPath :: AppEnv -> Text -> Value -> IO SResponse
@@ -132,7 +182,7 @@ postPath env path body =
               { requestMethod = methodPost
               , rawPathInfo = TE.encodeUtf8 path
               , pathInfo = pathInfoOf (TE.encodeUtf8 path)
-              , requestHeaders = [(hContentType, "application/json")]
+              , requestHeaders = [(hHost, testHost), (hContentType, "application/json")]
               }
             (encode body)
         )
@@ -183,6 +233,7 @@ getLogsPage env tid since limit =
           { requestMethod = methodGet
           , rawPathInfo = "/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/logs"
           , pathInfo = ["v1", "tasks", taskIdText tid, "logs"]
+          , requestHeaders = [(hHost, testHost)]
           , queryString =
               [ ("since", Just (TE.encodeUtf8 (T.pack (show since))))
               , ("limit", Just (TE.encodeUtf8 (T.pack (show limit))))

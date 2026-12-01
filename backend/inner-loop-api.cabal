@@ -96,8 +96,10 @@ executable inner-loop-server
   main-is: Main.hs
   build-depends:
       base
+    , bytestring
     , inner-loop-api
     , stm
+    , text
     , warp
   default-language: GHC2021
   ghc-options: -Wall -threaded
