@@ -127,20 +127,24 @@ launchTask runner tid aid cwd spec = do
       | attemptId current /= aid -> pure (Left (RunnerAttemptMismatch tid))
       | attemptState current /= Queued -> pure (Left (RunnerTaskNotQueued (attemptState current)))
       | otherwise -> do
-          cancelVar <- newEmptyTMVarIO
-          registered <-
-            atomically $ do
-              cancels <- readTVar (runnerCancels runner)
-              if Map.member tid cancels
-                then pure False
-                else do
-                  writeTVar (runnerCancels runner) (Map.insert tid cancelVar cancels)
-                  pure True
-          if registered
-            then do
-              void $ forkFinally (runQueued runner tid aid cwd spec cancelVar) (\_ -> cleanup runner tid)
-              pure (Right ())
-            else pure (Left (RunnerAlreadyLaunched tid))
+          loaded <- loadTaskLogsInto (runnerLogRoot (runnerConfig runner)) tid (runnerStore runner) (runnerLogLock runner)
+          case loaded of
+            Left err -> pure (Left (RunnerStoreFailure err))
+            Right () -> do
+              cancelVar <- newEmptyTMVarIO
+              registered <-
+                atomically $ do
+                  cancels <- readTVar (runnerCancels runner)
+                  if Map.member tid cancels
+                    then pure False
+                    else do
+                      writeTVar (runnerCancels runner) (Map.insert tid cancelVar cancels)
+                      pure True
+              if registered
+                then do
+                  void $ forkFinally (runQueued runner tid aid cwd spec cancelVar) (\_ -> cleanup runner tid)
+                  pure (Right ())
+                else pure (Left (RunnerAlreadyLaunched tid))
 
 cancelTask :: Runner -> TaskId -> IO (Either RunnerError ())
 cancelTask runner tid = do

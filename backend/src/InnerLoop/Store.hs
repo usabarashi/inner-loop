@@ -22,11 +22,12 @@ module InnerLoop.Store
   , appendLogMessageToFile
   , readLogEntries
   , loadTaskLogs
+  , loadTaskLogsInto
   ) where
 
 import Control.Concurrent.MVar (MVar, withMVar)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVarIO)
-import Control.Exception (SomeException, try)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVar, readTVarIO, writeTVar)
+import Control.Exception (IOException, try)
 import Data.Aeson (eitherDecodeStrict', encode)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
@@ -220,7 +221,7 @@ appendLogMessageToFile path tid timestamp stream level message storeVar lock =
     case appendLogMessage tid timestamp stream level message store of
       Left err -> pure (Left err)
       Right (entry, _) -> do
-        written <- try (appendLogEntry path entry) :: IO (Either SomeException ())
+        written <- try (appendLogEntry path entry) :: IO (Either IOException ())
         case written of
           Left exception -> pure (Left (StoreLogWriteError path (show exception)))
           Right () -> do
@@ -292,7 +293,34 @@ loadTaskLogs root tid store = do
     _ <- getTask tid store
     parsed <- entries
     validateLogOrder tid parsed
-    pure store {storeLogs = Map.insert tid (fromList parsed) (storeLogs store)}
+    setTaskLogs tid parsed store
+
+loadTaskLogsInto :: FilePath -> TaskId -> TVar Store -> MVar () -> IO (Either StoreError ())
+loadTaskLogsInto root tid storeVar lock =
+  withMVar lock $ \_ -> do
+    let path = taskLogPath root tid
+    repaired <- repairLogTail path
+    entries <-
+      case repaired of
+        Left err -> pure (Left err)
+        Right () -> readLogEntries path
+    case entries of
+      Left err -> pure (Left err)
+      Right parsed ->
+        case validateLogOrder tid parsed of
+          Left err -> pure (Left err)
+          Right () ->
+            atomically $ do
+              store <- readTVar storeVar
+              case setTaskLogs tid parsed store of
+                Left err -> pure (Left err)
+                Right updated -> writeTVar storeVar updated >> pure (Right ())
+
+setTaskLogs :: TaskId -> [LogEntry] -> Store -> Either StoreError Store
+setTaskLogs tid entries store = do
+  _ <- getTask tid store
+  let kept = drop (max 0 (length entries - maxLogEntriesPerTask)) entries
+  pure store {storeLogs = Map.insert tid (fromList kept) (storeLogs store)}
 
 validateLogOrder :: TaskId -> [LogEntry] -> Either StoreError ()
 validateLogOrder tid entries =

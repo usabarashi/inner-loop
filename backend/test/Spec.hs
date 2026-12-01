@@ -8,6 +8,9 @@ import Control.Exception (finally)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void)
 import Data.Aeson (eitherDecode, encode)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
+import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Either (isLeft)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
@@ -17,9 +20,9 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
-import System.Directory (doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.Environment (setEnv, unsetEnv)
-import System.FilePath ((</>))
+import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
@@ -175,6 +178,38 @@ main = hspec $ do
                     appendLogEntry path third
                     readLogEntries path `shouldReturn` Right [first, second, third]
 
+    it "retains only the newest 10,000 entries when loading a long log" $
+      withSystemTempDirectory "inner-loop" $ \directory -> do
+        let path = taskLogPath directory sampleTaskId
+            generated =
+              [ LogEntry number t0 AgentStream InfoLevel (T.pack ("line-" ++ show number))
+              | number <- [1 .. 10001]
+              ]
+        createDirectoryIfMissing True (takeDirectory path)
+        BL.writeFile path (BL8.unlines (map encode generated))
+        fileBefore <- BS.readFile path
+        case insertTask sampleTask emptyStore of
+          Left err -> expectationFailure (show err)
+          Right store -> do
+            loaded <- loadTaskLogs directory sampleTaskId store
+            case loaded of
+              Left err -> expectationFailure (show err)
+              Right loadedStore -> do
+                fileAfter <- BS.readFile path
+                fileAfter `shouldBe` fileBefore
+                case logsFor sampleTaskId loadedStore of
+                  Left err -> expectationFailure (show err)
+                  Right loadedLogs ->
+                    case (loadedLogs, reverse loadedLogs) of
+                      (firstEntry : _, lastEntry : _) -> do
+                        length loadedLogs `shouldBe` 10000
+                        logSeq firstEntry `shouldBe` 2
+                        logSeq lastEntry `shouldBe` 10001
+                        case appendLogMessage sampleTaskId t2 AgentStream InfoLevel "next" loadedStore of
+                          Left err -> expectationFailure (show err)
+                          Right (nextEntry, _) -> logSeq nextEntry `shouldBe` 10002
+                      _ -> expectationFailure "loaded log is empty"
+
     it "round-trips JSONL log entries" $
       withSystemTempDirectory "inner-loop" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
@@ -250,6 +285,27 @@ main = hspec $ do
         case persisted of
           Left err -> expectationFailure (show err)
           Right entries -> entries `shouldSatisfy` (not . null)
+
+    it "continues the persisted log sequence across a new runner" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let logPath = taskLogPath (directory </> "logs") sampleTaskId
+            first = LogEntry 1 t0 AgentStream InfoLevel "first"
+            second = LogEntry 2 t1 RunnerStream InfoLevel "second"
+        mapM_ (appendLogEntry logPath) [first, second]
+        fake <- writeFakePi directory $ unlines
+          [ "printf '%s\\n' '{\"type\":\"message\"}'"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        persisted <- readLogEntries logPath
+        case persisted of
+          Left err -> expectationFailure (show err)
+          Right entries -> map logSeq entries `shouldBe` [1, 2, 3]
 
     it "completes after a delay" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do

@@ -28,6 +28,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 - Pass only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, and `TMPDIR` to the task process. Do not inherit the API server's full environment.
 - Set UTF-8 on the child's stdout and stderr handles.
 - Let the runner own timeout, cancellation, process-group cleanup, and the concurrency limit.
+- Assume one runner instance owns a task log root. Recovery and append use the same per-runner log lock; multiple runners sharing one task and root are unsupported until the API enforces task ownership.
 
 ## Open questions
 
