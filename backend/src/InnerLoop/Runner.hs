@@ -5,6 +5,8 @@
 module InnerLoop.Runner
   ( RunnerConfig (..)
   , defaultRunnerConfig
+  , RunnerSpawn
+  , localSpawn
   , Runner
   , RunnerError (..)
   , runnerErrorText
@@ -15,7 +17,7 @@ module InnerLoop.Runner
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDelay)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, readMVar, tryPutMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, readMVar, tryPutMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM
 import Control.Exception (IOException, SomeException, bracket_, catch, finally, try)
@@ -32,8 +34,10 @@ import Data.Time.Clock (UTCTime, getCurrentTime)
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
+import System.Directory (canonicalizePath, doesDirectoryExist)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
+import System.FilePath (isAbsolute, makeRelative, splitDirectories)
 import System.IO (Handle, hClose, hSetBinaryMode)
 import System.IO.Error (isDoesNotExistError, isEOFError)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
@@ -41,13 +45,15 @@ import System.Posix.Types (CPid)
 import System.Process
 import System.Timeout (timeout)
 
+type RunnerSpawn = TaskId -> FilePath -> TaskSpec -> IO (Either String (Maybe Handle, Maybe Handle, ProcessHandle))
+
 data RunnerConfig = RunnerConfig
-  { runnerExecutable :: FilePath
-  , runnerArguments :: TaskSpec -> [String]
+  { runnerSpawn :: RunnerSpawn
   , runnerMaxConcurrency :: Int
   , runnerDefaultTimeoutSeconds :: Int
   , runnerTermGraceSeconds :: Int
   , runnerLogRoot :: FilePath
+  , runnerWorkspaceRoot :: FilePath
   }
 
 data Runner = Runner
@@ -56,7 +62,6 @@ data Runner = Runner
   , runnerProcesses :: TVar (Map TaskId ProcessHandle)
   , runnerCancels :: TVar (Map TaskId (TMVar ()))
   , runnerSlots :: QSem
-  , runnerLogLock :: MVar ()
   }
 
 data TaskOutcome
@@ -68,6 +73,7 @@ data RunnerError
   = RunnerTaskNotFound TaskId
   | RunnerAttemptMismatch TaskId
   | RunnerAlreadyLaunched TaskId
+  | RunnerInvalidWorkingDirectory FilePath String
   | RunnerTaskNotQueued TaskState
   | RunnerTaskNotCancellable TaskState
   | RunnerStoreFailure StoreError
@@ -79,6 +85,7 @@ runnerErrorText err = case err of
   RunnerTaskNotFound tid -> "task not found: " <> taskIdText tid
   RunnerAttemptMismatch tid -> "attempt mismatch: " <> taskIdText tid
   RunnerAlreadyLaunched tid -> "task is already launched: " <> taskIdText tid
+  RunnerInvalidWorkingDirectory path message -> "invalid working directory " <> T.pack path <> ": " <> T.pack message
   RunnerTaskNotQueued state -> "task is not queued: " <> stateToText state
   RunnerTaskNotCancellable state -> "task is not cancellable: " <> stateToText state
   RunnerStoreFailure storeError -> storeErrorText storeError
@@ -102,6 +109,7 @@ allowedEnvironmentKeys =
   , "XDG_STATE_HOME"
   , "SSL_CERT_FILE"
   , "SSL_CERT_DIR"
+  , "NIX_SSL_CERT_FILE"
   ]
 
 safeEnvironment :: IO [(String, String)]
@@ -110,22 +118,39 @@ safeEnvironment = filter (\(key, _) -> key `elem` allowedEnvironmentKeys) <$> ge
 defaultRunnerConfig :: FilePath -> RunnerConfig
 defaultRunnerConfig executable =
   RunnerConfig
-    { runnerExecutable = executable
-    , runnerArguments = \spec ->
+    { runnerSpawn = localSpawn executable $ \spec ->
         let model = maybe defaultPiModel T.unpack (taskModel spec)
          in ["--mode", "json", "--model", model, "--", T.unpack (taskPrompt spec)]
     , runnerMaxConcurrency = 2
     , runnerDefaultTimeoutSeconds = 1800
     , runnerTermGraceSeconds = 2
     , runnerLogRoot = "var/inner-loop"
+    , runnerWorkspaceRoot = "."
     }
+
+localSpawn :: FilePath -> (TaskSpec -> [String]) -> RunnerSpawn
+localSpawn executable arguments _tid cwd spec = do
+  environment <- safeEnvironment
+  let processSpec =
+        (proc executable (arguments spec))
+          { cwd = Just cwd
+          , std_in = NoStream
+          , std_out = CreatePipe
+          , std_err = CreatePipe
+          , create_group = True
+          , env = Just environment
+          }
+  spawned <- try (createProcess processSpec) :: IO (Either SomeException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
+  pure $ case spawned of
+    Left exception -> Left (show exception)
+    Right (_, Just outHandle, Just errHandle, processHandle) -> Right (Just outHandle, Just errHandle, processHandle)
+    Right _ -> Left "missing process handles"
 
 newRunner :: RunnerConfig -> TVar Store -> IO Runner
 newRunner config store = do
   processes <- newTVarIO Map.empty
   cancels <- newTVarIO Map.empty
   slots <- newQSem (max 1 (runnerMaxConcurrency config))
-  logLock <- newMVar ()
   pure
     Runner
       { runnerConfig = config
@@ -133,7 +158,6 @@ newRunner config store = do
       , runnerProcesses = processes
       , runnerCancels = cancels
       , runnerSlots = slots
-      , runnerLogLock = logLock
       }
 
 launchTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
@@ -145,24 +169,28 @@ launchTask runner tid aid cwd spec = do
       | attemptId current /= aid -> pure (Left (RunnerAttemptMismatch tid))
       | attemptState current /= Queued -> pure (Left (RunnerTaskNotQueued (attemptState current)))
       | otherwise -> do
-          loaded <- loadTaskLogsInto (runnerLogRoot (runnerConfig runner)) tid (runnerStore runner) (runnerLogLock runner)
-          case loaded of
-            Left err -> pure (Left (RunnerStoreFailure err))
+          valid <- validateWorkingDirectory (runnerConfig runner) cwd
+          case valid of
+            Left err -> pure (Left err)
             Right () -> do
-              cancelVar <- newEmptyTMVarIO
-              registered <-
-                atomically $ do
-                  cancels <- readTVar (runnerCancels runner)
-                  if Map.member tid cancels
-                    then pure False
-                    else do
-                      writeTVar (runnerCancels runner) (Map.insert tid cancelVar cancels)
-                      pure True
-              if registered
-                then do
-                  void $ forkFinally (runQueued runner tid aid cwd spec cancelVar) (\_ -> cleanup runner tid)
-                  pure (Right ())
-                else pure (Left (RunnerAlreadyLaunched tid))
+              loaded <- loadTaskLogsInto (runnerLogRoot (runnerConfig runner)) tid (runnerStore runner)
+              case loaded of
+                Left err -> pure (Left (RunnerStoreFailure err))
+                Right () -> do
+                  cancelVar <- newEmptyTMVarIO
+                  registered <-
+                    atomically $ do
+                      cancels <- readTVar (runnerCancels runner)
+                      if Map.member tid cancels
+                        then pure False
+                        else do
+                          writeTVar (runnerCancels runner) (Map.insert tid cancelVar cancels)
+                          pure True
+                  if registered
+                    then do
+                      void $ forkFinally (runQueued runner tid aid cwd spec cancelVar) (\_ -> cleanup runner tid)
+                      pure (Right ())
+                    else pure (Left (RunnerAlreadyLaunched tid))
 
 cancelTask :: Runner -> TaskId -> IO (Either RunnerError ())
 cancelTask runner tid = do
@@ -170,19 +198,29 @@ cancelTask runner tid = do
   case attempt of
     Left err -> pure (Left err)
     Right current -> case attemptState current of
-      Queued -> do
-        now <- getCurrentTime
-        first <- applyEvent runner now tid RequestCancel
-        case first of
-          Left err -> pure (Left err)
-          Right () -> do
-            second <- applyEvent runner now tid TeardownComplete
-            signalCancel runner tid
-            pure second
-      Starting -> requestCancel runner tid
-      Running -> requestCancel runner tid
-      Cancelling -> signalCancel runner tid >> pure (Right ())
+      Queued -> cancelLocally runner tid
+      Starting -> cancelLiveOrLocally runner tid
+      Running -> cancelLiveOrLocally runner tid
+      Cancelling -> cancelLiveOrLocally runner tid
       state -> pure (Left (RunnerTaskNotCancellable state))
+
+validateWorkingDirectory :: RunnerConfig -> FilePath -> IO (Either RunnerError ())
+validateWorkingDirectory config cwd = do
+  exists <- doesDirectoryExist cwd
+  if not exists
+    then pure (Left (RunnerInvalidWorkingDirectory cwd "directory does not exist"))
+    else do
+      result <- try $ do
+        root <- canonicalizePath (runnerWorkspaceRoot config)
+        target <- canonicalizePath cwd
+        let relative = makeRelative root target
+            escapes = isAbsolute relative || case splitDirectories relative of
+              (".." : _) -> True
+              _ -> False
+        pure (if escapes then Left (RunnerInvalidWorkingDirectory cwd "outside workspace root") else Right ())
+      pure $ case result of
+        Left exception -> Left (RunnerInvalidWorkingDirectory cwd (show (exception :: SomeException)))
+        Right value -> value
 
 runQueued :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
 runQueued runner tid aid cwd spec cancelVar =
@@ -201,22 +239,12 @@ runStarted runner tid cwd spec cancelVar = do
   case dispatched of
     Left _ -> pure ()
     Right () -> do
-      environment <- safeEnvironment
-      let processSpec =
-            (proc (runnerExecutable (runnerConfig runner)) (runnerArguments (runnerConfig runner) spec))
-              { cwd = Just cwd
-              , std_in = NoStream
-              , std_out = CreatePipe
-              , std_err = CreatePipe
-              , create_group = True
-              , env = Just environment
-              }
-      spawned <- try (createProcess processSpec) :: IO (Either SomeException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
+      spawned <- runnerSpawn (runnerConfig runner) tid cwd spec
       case spawned of
         Left _ -> do
           failureTime <- getCurrentTime
           void $ applyEvent runner failureTime tid (Fail StartupError)
-        Right (_, Just outHandle, Just errHandle, processHandle) -> do
+        Right (Just outHandle, Just errHandle, processHandle) -> do
           groupId <- getPid processHandle
           hSetBinaryMode outHandle True
           hSetBinaryMode errHandle True
@@ -321,6 +349,24 @@ finishFailure runner tid now = do
       fallbackTime <- getCurrentTime
       void $ applyEvent runner fallbackTime tid TeardownComplete
 
+cancelLocally :: Runner -> TaskId -> IO (Either RunnerError ())
+cancelLocally runner tid = do
+  now <- getCurrentTime
+  first <- applyEvent runner now tid RequestCancel
+  case first of
+    Left err -> pure (Left err)
+    Right () -> do
+      second <- applyEvent runner now tid TeardownComplete
+      signalCancel runner tid
+      pure second
+
+cancelLiveOrLocally :: Runner -> TaskId -> IO (Either RunnerError ())
+cancelLiveOrLocally runner tid = do
+  live <- atomically $ Map.member tid <$> readTVar (runnerCancels runner)
+  if live
+    then requestCancel runner tid
+    else cancelLocally runner tid
+
 requestCancel :: Runner -> TaskId -> IO (Either RunnerError ())
 requestCancel runner tid = do
   now <- getCurrentTime
@@ -408,7 +454,6 @@ appendLog runner tid now stream message = do
       InfoLevel
       (T.take maxLogLineChars message)
       (runnerStore runner)
-      (runnerLogLock runner)
   pure (either (Left . T.unpack . storeErrorText) (const (Right ())) result)
 
 maxLogLineChars :: Int

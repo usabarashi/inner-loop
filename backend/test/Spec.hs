@@ -3,8 +3,8 @@
 module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (finally)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Exception (IOException, catch, finally)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void)
 import Data.Aeson (eitherDecode, encode)
@@ -12,6 +12,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Either (isLeft)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
@@ -20,14 +21,17 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist)
 import System.Environment (setEnv, unsetEnv)
 import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
+import System.IO.Error (isDoesNotExistError)
+import System.Posix.Signals (nullSignal, signalProcess)
 import System.Process (callProcess)
 import System.Timeout (timeout)
+import Text.Read (readMaybe)
 import Test.Hspec
 
 main :: IO ()
@@ -214,11 +218,10 @@ main = hspec $ do
       withSystemTempDirectory "inner-loop" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
         store <- newTaskStore
-        lock <- newMVar ()
         let loop number
               | number > 10001 = pure ()
               | otherwise = do
-                  result <- appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel (T.pack (show number)) store lock
+                  result <- appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel (T.pack (show number)) store
                   case result of
                     Left err -> expectationFailure (show err)
                     Right _ -> loop (number + 1)
@@ -242,10 +245,9 @@ main = hspec $ do
       withSystemTempDirectory "inner-loop" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
         store <- newTaskStore
-        lock <- newMVar ()
         done <- newEmptyMVar
         threadId <- forkFinally
-          (void $ appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel (T.replicate 5000000 "x") store lock)
+          (void $ appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel (T.replicate 5000000 "x") store)
           (\_ -> putMVar done ())
         threadDelay 1000
         killThread threadId
@@ -264,7 +266,7 @@ main = hspec $ do
                 case parsedBefore of
                   [entryBefore] -> rawBefore `shouldBe` BL.toStrict (encode entryBefore <> "\n")
                   _ -> expectationFailure "interrupted append left an unexpected number of entries"
-            result <- appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel "next" store lock
+            result <- appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel "next" store
             case result of
               Left err -> expectationFailure (show err)
               Right nextEntry -> do
@@ -309,6 +311,23 @@ main = hspec $ do
         entries `shouldSatisfy` isLeft
 
   describe "runner" $ do
+    it "reconciles a running task to cancelled when no live runner exists after restart" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory "exit 0"
+        store <- newTaskStore
+        atomically $ do
+          current <- readTVar store
+          case applyTaskEvent t0 sampleTaskId Dispatch current of
+            Left err -> error (show err)
+            Right dispatched ->
+              case applyTaskEvent t1 sampleTaskId AgentReady dispatched of
+                Left err -> error (show err)
+                Right running -> writeTVar store running
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        cancelTask runner sampleTaskId `shouldReturn` Right ()
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptState attempt `shouldBe` Cancelled
+
     it "does not wait the grace period when the process group is already gone" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines ["sleep 0.05", "exit 0"]
@@ -319,6 +338,45 @@ main = hspec $ do
           `shouldReturn` Right ()
         result <- timeout 1500000 (waitForTerminal store sampleTaskId)
         result `shouldBe` Just Succeeded
+
+    it "rejects a missing working directory without starting" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory "exit 0"
+        store <- newTaskStore
+        called <- newIORef False
+        let spawn :: RunnerSpawn
+            spawn _ _ _ = writeIORef called True >> pure (Left "spawn should not run")
+            config = (testRunnerConfig directory fake 5) { runnerSpawn = spawn }
+        runner <- newRunner config store
+        let missing = directory </> "missing"
+        result <- launchTask runner sampleTaskId sampleAttemptId missing sampleSpec
+        case result of
+          Left (RunnerInvalidWorkingDirectory path _) -> path `shouldBe` missing
+          other -> expectationFailure (show other)
+        readIORef called `shouldReturn` False
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptState attempt `shouldBe` Queued
+
+    it "rejects a working directory that escapes through a symlink" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let workspace = directory </> "workspace"
+            outside = directory </> "outside"
+            link = workspace </> "link"
+        createDirectory workspace
+        createDirectory outside
+        createDirectoryLink outside link
+        fake <- writeFakePi directory "exit 0"
+        store <- newTaskStore
+        called <- newIORef False
+        let spawn :: RunnerSpawn
+            spawn _ _ _ = writeIORef called True >> pure (Left "spawn should not run")
+            config = (testRunnerConfig directory fake 5) { runnerSpawn = spawn, runnerWorkspaceRoot = workspace }
+        runner <- newRunner config store
+        result <- launchTask runner sampleTaskId sampleAttemptId link sampleSpec
+        case result of
+          Left (RunnerInvalidWorkingDirectory path _) -> path `shouldBe` link
+          other -> expectationFailure (show other)
+        readIORef called `shouldReturn` False
 
     it "does not pass host secrets to the fake Pi" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
@@ -496,29 +554,38 @@ main = hspec $ do
         attemptReason attempt `shouldBe` Just Timeout
         doesFileExist marker `shouldReturn` False
 
-    it "releases a concurrency slot when a child keeps stdout open" $
+    it "stops an inherited-stdout child and reuses the slot" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
-        let marker = directory </> "orphan"
+        let ready = directory </> "ready"
+            pidFile = directory </> "child.pid"
+            once = directory </> "once"
         fake <- writeFakePi directory $ unlines
-          [ "(trap '' TERM; sleep 30; touch " ++ marker ++ ") &"
+          [ "if [ -f " ++ once ++ " ]; then exit 0; fi"
+          , "touch " ++ once
+          , "(trap '' TERM; touch " ++ ready ++ "; exec sleep 30) &"
+          , "echo $! > " ++ pidFile
+          , "while [ ! -f " ++ ready ++ " ]; do sleep 0.01; done"
           , "exit 0"
           ]
         store <- newTaskStore
         runner <- newRunner ((testRunnerConfig directory fake 5) { runnerMaxConcurrency = 1 }) store
         launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
           `shouldReturn` Right ()
+        waitForFile pidFile
+        waitForFile ready
+        pidText <- readFile pidFile
+        let childPid = readMaybe (takeWhile (/= '\n') pidText) :: Maybe Int
+        childPid `shouldSatisfy` maybe False (const True)
         firstState <- waitForTerminal store sampleTaskId
-        if firstState == Failed
-          then do
-            attempt <- currentAttemptIO store sampleTaskId
-            expectationFailure ("first task failed: " ++ show (attemptReason attempt))
-          else firstState `shouldBe` Succeeded
+        firstState `shouldBe` Succeeded
+        case childPid of
+          Just pid -> waitForProcessGone pid
+          Nothing -> pure ()
         insertTaskIO store runnerTask
         launchTask runner runnerTaskId runnerAttemptId directory sampleSpec
           `shouldReturn` Right ()
         secondState <- waitForTerminal store runnerTaskId
         secondState `shouldBe` Succeeded
-        doesFileExist marker `shouldReturn` False
 
     it "keeps a completed stdout reader across a stderr timeout" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
@@ -648,12 +715,12 @@ sampleTask = newTask sampleTaskId sampleAttemptId sampleClient t0 sampleSpec
 testRunnerConfig :: FilePath -> FilePath -> Int -> RunnerConfig
 testRunnerConfig directory executable timeoutSeconds =
   RunnerConfig
-    { runnerExecutable = executable
-    , runnerArguments = const []
+    { runnerSpawn = localSpawn executable (const [])
     , runnerMaxConcurrency = 2
     , runnerDefaultTimeoutSeconds = timeoutSeconds
     , runnerTermGraceSeconds = 0
     , runnerLogRoot = directory </> "logs"
+    , runnerWorkspaceRoot = directory
     }
 
 newTaskStore :: IO (TVar Store)
@@ -664,8 +731,8 @@ newTaskStore =
 
 appendTestLog :: FilePath -> LogEntry -> IO ()
 appendTestLog path entry = do
-  lock <- newMVar ()
-  appendLogEntry lock path entry
+  createDirectoryIfMissing True (takeDirectory path)
+  BL.appendFile path (encode entry <> "\n")
 
 writeFakePi :: FilePath -> String -> IO FilePath
 writeFakePi directory body = do
@@ -700,6 +767,21 @@ waitUntilBlocked threadId = go (200 :: Int)
         ThreadBlocked _ -> pure ()
         ThreadRunning -> threadDelay 5000 >> go (remaining - 1)
         _ -> expectationFailure "reader ended before blocking" >> error "reader ended"
+
+waitForProcessGone :: Int -> IO ()
+waitForProcessGone pid = go (300 :: Int)
+  where
+    go 0 = expectationFailure "child process did not exit" >> error "child did not exit"
+    go remaining = do
+      alive <- processAlive pid
+      if alive
+        then threadDelay 10000 >> go (remaining - 1)
+        else pure ()
+
+processAlive :: Int -> IO Bool
+processAlive pid =
+  (signalProcess nullSignal (fromIntegral pid) >> pure True)
+    `catch` \(err :: IOException) -> if isDoesNotExistError err then pure False else ioError err
 
 waitForFile :: FilePath -> IO ()
 waitForFile path = go (200 :: Int)

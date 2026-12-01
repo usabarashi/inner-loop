@@ -26,10 +26,18 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 - Store stdout and stderr as raw JSONL log lines. Parsing Pi events into steps and structured results is deferred until the real event contract is observed in M1-0.
 - Rule (decision): success requires exit code 0 and a final assistant message; `agent_settled` alone is not success.
 - M1-0 implementation gap: the current runner treats exit code 0 as the success candidate until the final-message event is verified.
-- Pass only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `SSL_CERT_FILE`, and `SSL_CERT_DIR` to the task process. Do not inherit the API server's full environment.
+- Pass only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `NIX_SSL_CERT_FILE` to the task process. Do not inherit the API server's full environment.
 - Set UTF-8 on the child's stdout and stderr handles.
 - Let the runner own timeout, cancellation, process-group cleanup, and the concurrency limit.
+- Keep process launch behind a `RunnerSpawn` seam so phase (b) can replace the local process with an nspawn launcher.
+- Validate that the task working directory exists and stays under the configured workspace root.
 - Assume one runner instance owns a task log root. Recovery and append use the same per-runner log lock; multiple runners sharing one task and root are unsupported until the API enforces task ownership.
+
+## Known limitations
+
+- Process-group cleanup uses the PGID captured at spawn. If the group exits and the PGID is reused before cleanup, a late signal could target an unrelated group; cleanup is immediate but this is not fully eliminated.
+- A process that calls `setsid` and leaves the captured process group cannot be reached by group signals.
+- After a runner restart, a surviving process may no longer have a live runner slot. Cancellation reconciles the task state to `cancelled` but cannot kill a detached survivor; durable process ownership and cleanup are deferred.
 
 ## Open questions
 
