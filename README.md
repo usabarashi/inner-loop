@@ -54,6 +54,24 @@ cabal test all
 
 `InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. Phase (a) uses the host Pi authentication and is limited to trusted local repositories. JSONL logs are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./docs/adr/0005-pi-invocation.md). Real Pi invocation still needs the M1-0 smoke test.
 
+## HTTP API
+
+Start the phase (a) API on loopback:
+
+```sh
+INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
+```
+
+`INNER_LOOP_WORKSPACE` is required. `INNER_LOOP_PORT` overrides the default port `8080`. `INNER_LOOP_PI_PATH` selects the Pi executable (default `pi`), and `INNER_LOOP_LOG_ROOT` selects the JSONL log root (default `var/inner-loop`). `INNER_LOOP_ALLOWED_HOSTS` adds comma-separated `host:port` values to the loopback Host allowlist. The API exposes:
+
+- `GET /healthz`
+- `POST /v1/tasks` with `prompt`, optional `repository`, `model`, and `resources`
+- `GET /v1/tasks/{task_id}`
+- `POST /v1/tasks/{task_id}/cancel`
+- `GET /v1/tasks/{task_id}/logs?since=<seq>&limit=<n>`
+
+`POST /v1/tasks` returns `202 Accepted` with a task ID. Request bodies are limited to 256 KiB, prompts to 128 KiB, and `limit` on the logs endpoint to 1-1000. Log responses always include `next_cursor`; the memory store retains only the newest 10,000 entries, and log response bodies are capped at 1 MiB. A queued task cancellation returns `200` and `cancelled`; a live cancellation returns `202` and `cancelling`. Tasks run in `INNER_LOOP_WORKSPACE`; the `repository` field is recorded but repository checkout and workspace preparation are not implemented yet. Application errors use the JSON `ErrorResponse` body; malformed JSON and invalid query or header values rejected by Servant use Servant's default error body. SIGINT and SIGTERM cancel all tasks before shutdown.
+
 ## Model checking
 
 `specs/TaskStateMachine.tla` models attempt states, cancellation, resume, and host-restart reconciliation. TLC runs from the devShell.

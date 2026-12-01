@@ -11,6 +11,7 @@ library
       InnerLoop.StateMachine
       InnerLoop.Store
       InnerLoop.Runner
+      InnerLoop.API
   build-depends:
       base >=4.18 && <5
     , aeson >=2.2
@@ -18,11 +19,17 @@ library
     , containers
     , directory
     , filepath
+    , http-types
+    , mtl
     , process
+    , servant
+    , servant-server
+    , sop-core
     , stm
     , text
     , time
     , unix
+    , wai
   default-language: GHC2021
   ghc-options: -Wall -Wcompat
 
@@ -59,5 +66,43 @@ executable trace-replay
     , inner-loop-api
     , text
     , time
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+test-suite api-spec
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: ApiSpec.hs
+  build-depends:
+      base
+    , aeson
+    , bytestring
+    , directory
+    , filepath
+    , hspec
+    , http-types
+    , inner-loop-api
+    , stm
+    , temporary
+    , text
+    , time
+    , unix
+    , wai
+    , wai-extra
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable inner-loop-server
+  hs-source-dirs: app
+  main-is: Main.hs
+  build-depends:
+      base
+    , bytestring
+    , directory
+    , inner-loop-api
+    , stm
+    , text
+    , unix
+    , warp
   default-language: GHC2021
   ghc-options: -Wall -threaded

@@ -1,0 +1,473 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Main (main) where
+
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
+import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
+import Data.Aeson.Types (Result (..), fromJSON)
+import qualified Data.Aeson.KeyMap as KM
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import InnerLoop.API
+import InnerLoop.Runner
+import InnerLoop.Store (appendLogMessage, emptyStore, getTasks, logsFor)
+import InnerLoop.Types
+import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, status500, status503, statusMessage)
+import Network.Wai (Request (..))
+import Network.Wai.Test
+import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Files (setFileMode)
+import Data.Time.Clock (getCurrentTime)
+import Test.Hspec
+
+main :: IO ()
+testPort :: Int
+testPort = 8080
+
+testHost :: BS.ByteString
+testHost = "127.0.0.1:8080"
+
+main = hspec spec
+
+spec :: Spec
+spec = describe "HTTP API" $ do
+  it "reports health" $ withApi $ \env -> do
+    response <- getPath env "/healthz"
+    simpleStatus response `shouldBe` ok200
+    eitherDecode (simpleBody response) `shouldBe` Right (Health "ok")
+
+  it "rejects an empty prompt" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+
+  it "rejects an invalid model" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "model" .= ("-bad" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "invalid_request"
+
+  it "rejects a non-positive timeout" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (-1 :: Int)]])
+    simpleStatus response `shouldBe` badRequest400
+
+  it "starts a task and returns terminal status" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    simpleStatus response `shouldBe` accepted202
+    StartTaskResponse tid <- decodeBody response
+    state <- waitForTerminal env tid
+    state `shouldBe` "succeeded"
+
+  it "returns 409 when cancelling a terminal task" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForTerminal env tid
+    cancelResponse <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/cancel") (object [])
+    simpleStatus cancelResponse `shouldBe` conflict409
+    statusMessage (simpleStatus cancelResponse) `shouldBe` "Conflict"
+    errorBody <- decodeBody cancelResponse
+    errorCode errorBody `shouldBe` "task_not_cancellable"
+
+  it "records the client label" $ withApi $ \env -> do
+    response <- startTaskWithClient env "codex" (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    state <- waitForTerminal env tid
+    state `shouldBe` "succeeded"
+    status <- getTaskStatus env tid
+    clientLabel status `shouldBe` Just "codex"
+    logs <- getLogs env tid
+    LogsResponse entries _ <- decodeBody logs
+    map logMessage entries `shouldSatisfy` any (T.isInfixOf "client=codex")
+
+  it "returns 404 for an unknown task" $ withApi $ \env -> do
+    response <- getPath env "/v1/tasks/task-unknown"
+    simpleStatus response `shouldBe` notFound404
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "task_not_found"
+    statusMessage (simpleStatus response) `shouldBe` "Not Found"
+
+  it "returns 404 when cancelling an unknown task" $ withApi $ \env -> do
+    response <- postPath env "/v1/tasks/task-unknown/cancel" (object [])
+    simpleStatus response `shouldBe` notFound404
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "task_not_found"
+
+  it "returns 404 when reading logs for an unknown task" $ withApi $ \env -> do
+    response <- getPath env "/v1/tasks/task-unknown/logs"
+    simpleStatus response `shouldBe` notFound404
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "task_not_found"
+
+  it "rejects an invalid Host header" $ withApi $ \env -> do
+    response <- getPathWithHost env "/healthz" "attacker.example:8080"
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "invalid_host"
+
+  it "rejects a Host header with invalid UTF-8" $ withApi $ \env -> do
+    response <- getPathWithHost env "/healthz" (BS.pack [0xff, 0xfe])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "invalid_host"
+
+  it "returns 200 when cancelling a queued task" $ withApi $ \env -> do
+    first <- startTask env (object ["prompt" .= ("slow" :: Text)])
+    StartTaskResponse firstId <- decodeBody first
+    waitForFile (envWorkspaceRoot env </> ".ready")
+    second <- startTask env (object ["prompt" .= ("slow" :: Text)])
+    StartTaskResponse secondId <- decodeBody second
+    cancelResponse <- postPath env ("/v1/tasks/" <> taskIdText secondId <> "/cancel") (object [])
+    simpleStatus cancelResponse `shouldBe` ok200
+    state <- waitForTerminal env secondId
+    state `shouldBe` "cancelled"
+    writeFile (envWorkspaceRoot env </> ".release") ""
+    _ <- postPath env ("/v1/tasks/" <> taskIdText firstId <> "/cancel") (object [])
+    pure ()
+
+  it "stops accepting tasks after shutdown" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("slow" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForState env tid "running"
+    shutdownApp env
+    rejected <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    simpleStatus rejected `shouldBe` status503
+    errorBody <- decodeBody rejected
+    errorCode errorBody `shouldBe` "unavailable"
+
+  it "rejects an oversized request body" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= T.replicate 300000 "x"])
+    simpleStatus response `shouldBe` status413
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "payload_too_large"
+
+  it "returns recent logs" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForTerminal env tid
+    logs <- getLogs env tid
+    simpleStatus logs `shouldBe` ok200
+
+  it "fails the task when the client log cannot be written" $ withApiAtLogRoot $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    simpleStatus response `shouldBe` status500
+    tasks <- getTasks <$> readTVarIO (envStore env)
+    case tasks of
+      [task] -> attemptState (currentAttempt task) `shouldBe` Failed
+      _ -> expectationFailure "expected exactly one task"
+
+  it "keeps the newest recent_logs when the response cap trims" $ withApi $ \env -> do
+    started <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody started
+    _ <- waitForTerminal env tid
+    now <- getCurrentTime
+    let message = T.replicate 30000 "x"
+    atomically $ modifyTVar' (envStore env) $ \store ->
+      case foldl
+        (\current _ ->
+           case appendLogMessage tid now RunnerStream InfoLevel message current of
+             Right (_, updated) -> updated
+             Left err -> error (show err))
+        store
+        [1 .. 50 :: Int] of
+        updated -> updated
+    status <- getTaskStatus env tid
+    retained <- logsFor tid <$> readTVarIO (envStore env)
+    let recentSeqs = recentLogSeqs status
+    case retained of
+      Left err -> expectationFailure (show err)
+      Right entries -> do
+        recentSeqs `shouldSatisfy` (not . null)
+        last recentSeqs `shouldBe` logSeq (last entries)
+
+  it "rejects an out-of-range log limit" $ withApi $ \env -> do
+    started <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody started
+    response <- getLogsPage env tid 0 0
+    simpleStatus response `shouldBe` badRequest400
+
+  it "accepts the oldest retained cursor and rejects older cursors" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForTerminal env tid
+    now <- getCurrentTime
+    atomically $ modifyTVar' (envStore env) $ \store ->
+      case foldl
+        (\current _ ->
+           case appendLogMessage tid now RunnerStream InfoLevel "entry" current of
+             Right (_, updated) -> updated
+             Left err -> error (show err))
+        store
+        [1 .. 10003 :: Int] of
+        updated -> updated
+    entries <- atomically $ logsFor tid <$> readTVar (envStore env)
+    first <- case entries of
+      Right (entry : _) -> pure (logSeq entry)
+      _ -> expectationFailure "missing retained logs" >> pure 0
+    atOldest <- getLogsPage env tid (first - 1) 10
+    simpleStatus atOldest `shouldBe` ok200
+    oldestPage <- decodeBody atOldest
+    case logsEntries oldestPage of
+      entry : _ -> logSeq entry `shouldBe` first
+      [] -> expectationFailure "oldest retained cursor returned no entries"
+    zeroPage <- getLogsPage env tid 0 10
+    simpleStatus zeroPage `shouldBe` ok200
+    zeroBody <- decodeBody zeroPage
+    case logsEntries zeroBody of
+      entry : _ -> logSeq entry `shouldBe` first
+      [] -> expectationFailure "since=0 returned no retained entries"
+    tooOld <- getLogsPage env tid (first - 2) 10
+    simpleStatus tooOld `shouldBe` badRequest400
+    errorBody <- decodeBody tooOld
+    errorCode errorBody `shouldBe` "log_cursor_too_old"
+
+  it "paginates logs without gaps or duplicates" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForTerminal env tid
+    referencePage <- getLogsPage env tid 0 1000
+    reference <- decodeBody referencePage
+    let expected = logsEntries reference
+    length expected `shouldSatisfy` (>= 2)
+    logsNextCursor reference `shouldBe` logSeq (last expected)
+    paginated <- collectLogPages env tid 0 1 []
+    map logSeq paginated `shouldBe` map logSeq expected
+
+  it "caps log response bytes and continues from the cursor" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForTerminal env tid
+    now <- getCurrentTime
+    let message = T.replicate 2000 "x"
+    atomically $ modifyTVar' (envStore env) $ \store ->
+      case foldl
+        (\current _ ->
+           case appendLogMessage tid now RunnerStream InfoLevel message current of
+             Right (_, updated) -> updated
+             Left err -> error (show err))
+        store
+        [1 .. 1000 :: Int] of
+        updated -> updated
+    pageResponse <- getLogsPage env tid 0 1000
+    simpleStatus pageResponse `shouldBe` ok200
+    BL.length (simpleBody pageResponse) `shouldSatisfy` (<= 1024 * 1024)
+    page <- decodeBody pageResponse
+    retained <- logsFor tid <$> readTVarIO (envStore env)
+    let firstPage = logsEntries page
+    firstPage `shouldSatisfy` (not . null)
+    logsNextCursor page `shouldBe` logSeq (last firstPage)
+    case retained of
+      Left err -> expectationFailure (show err)
+      Right entries ->
+        case firstPage of
+          [] -> expectationFailure "first log page is empty"
+          _ ->
+            let eligible = take 1000 (filter ((> 0) . logSeq) entries)
+                expectedPrefix = take (length firstPage) (map logSeq eligible)
+             in map logSeq firstPage `shouldBe` expectedPrefix
+    nextResponse <- getLogsPage env tid (logsNextCursor page) 1000
+    simpleStatus nextResponse `shouldBe` ok200
+    next <- decodeBody nextResponse
+    case logsEntries next of
+      [] -> expectationFailure "byte-capped page was not followed by retained entries"
+      entry : _ -> logSeq entry `shouldBe` logSeq (last firstPage) + 1
+
+  it "cancels a running task" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("slow" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForState env tid "running"
+    cancelResponse <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/cancel") (object [])
+    simpleStatus cancelResponse `shouldBe` accepted202
+    state <- waitForTerminal env tid
+    state `shouldBe` "cancelled"
+
+withApi :: (AppEnv -> IO a) -> IO a
+withApi action =
+  withSystemTempDirectory "inner-loop-api" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+    createDirectoryIfMissing True workspace
+    writeFile piPath "#!/bin/sh\ncat >/dev/null\ncase \"$*\" in\n  *slow*) touch .ready; while [ ! -f .release ]; do sleep 0.1; done ;;\n  *) exit 0 ;;\nesac\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
+    env <- newAppEnv store runner workspace (ApiConfig testPort [])
+    action env
+
+withApiAtLogRoot :: (AppEnv -> IO a) -> IO a
+withApiAtLogRoot action =
+  withSystemTempDirectory "inner-loop-api-broken-log" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+        blocker = directory </> "blocker"
+    createDirectoryIfMissing True workspace
+    writeFile blocker "not a directory"
+    writeFile piPath "#!/bin/sh\ncat >/dev/null\nexit 0\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
+    env <- newAppEnv store runner workspace (ApiConfig testPort [])
+    action env
+
+startTask :: AppEnv -> Value -> IO SResponse
+startTask env = startTaskWithClient env "test"
+
+startTaskWithClient :: AppEnv -> Text -> Value -> IO SResponse
+startTaskWithClient env client body =
+  runSession
+    ( srequest
+        ( SRequest
+            defaultRequest
+              { requestMethod = methodPost
+              , rawPathInfo = "/v1/tasks"
+              , pathInfo = ["v1", "tasks"]
+              , requestHeaders = [(hHost, testHost), (hContentType, "application/json"), ("X-Inner-Loop-Client", TE.encodeUtf8 client)]
+              }
+            (encode body)
+        )
+    )
+    (apiApp env)
+
+getPathWithHost :: AppEnv -> BS.ByteString -> BS.ByteString -> IO SResponse
+getPathWithHost env path host =
+  runSession
+    ( request
+        defaultRequest
+          { requestMethod = methodGet
+          , rawPathInfo = path
+          , pathInfo = pathInfoOf path
+          , requestHeaders = [(hHost, host)]
+          }
+    )
+    (apiApp env)
+
+getPath :: AppEnv -> BS.ByteString -> IO SResponse
+getPath env path =
+  runSession
+    (request defaultRequest {requestMethod = methodGet, rawPathInfo = path, pathInfo = pathInfoOf path, requestHeaders = [(hHost, testHost)]})
+    (apiApp env)
+
+postPath :: AppEnv -> Text -> Value -> IO SResponse
+postPath env path body =
+  runSession
+    ( srequest
+        ( SRequest
+            defaultRequest
+              { requestMethod = methodPost
+              , rawPathInfo = TE.encodeUtf8 path
+              , pathInfo = pathInfoOf (TE.encodeUtf8 path)
+              , requestHeaders = [(hHost, testHost), (hContentType, "application/json")]
+              }
+            (encode body)
+        )
+    )
+    (apiApp env)
+
+pathInfoOf :: BS.ByteString -> [Text]
+pathInfoOf = T.splitOn "/" . TE.decodeUtf8 . BS.drop 1
+
+decodeBody :: FromJSON a => SResponse -> IO a
+decodeBody response =
+  case eitherDecode (simpleBody response) of
+    Left err -> expectationFailure err >> error "unreachable"
+    Right value -> pure value
+
+waitForState :: AppEnv -> TaskId -> Text -> IO Text
+waitForState env tid expected = go (100 :: Int)
+  where
+    go 0 = expectationFailure ("timed out waiting for state " <> T.unpack expected) >> pure ""
+    go attempts = do
+      response <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid))
+      let state = stateOf (simpleBody response)
+      if state == Just expected
+        then pure expected
+        else threadDelay 50000 >> go (attempts - 1)
+
+waitForTerminal :: AppEnv -> TaskId -> IO Text
+waitForTerminal env tid = go (100 :: Int)
+  where
+    go 0 = expectationFailure "timed out waiting for terminal state" >> pure ""
+    go attempts = do
+      response <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid))
+      let state = stateOf (simpleBody response)
+      if state `elem` map Just ["succeeded", "failed", "cancelled", "interrupted"]
+        then pure (maybe "" id state)
+        else threadDelay 50000 >> go (attempts - 1)
+
+getTaskStatus :: AppEnv -> TaskId -> IO Value
+getTaskStatus env tid = do
+  response <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid))
+  decodeBody response
+
+getLogsPage :: AppEnv -> TaskId -> Int -> Int -> IO SResponse
+getLogsPage env tid since limit =
+  runSession
+    ( request
+        defaultRequest
+          { requestMethod = methodGet
+          , rawPathInfo = "/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/logs"
+          , pathInfo = ["v1", "tasks", taskIdText tid, "logs"]
+          , requestHeaders = [(hHost, testHost)]
+          , queryString =
+              [ ("since", Just (TE.encodeUtf8 (T.pack (show since))))
+              , ("limit", Just (TE.encodeUtf8 (T.pack (show limit))))
+              ]
+          }
+    )
+    (apiApp env)
+
+getLogs :: AppEnv -> TaskId -> IO SResponse
+getLogs env tid = getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/logs")
+
+collectLogPages :: AppEnv -> TaskId -> Int -> Int -> [LogEntry] -> IO [LogEntry]
+collectLogPages env tid since limit accumulated = go (100 :: Int) since accumulated
+  where
+    go 0 _ _ = expectationFailure "log pagination did not terminate" >> pure []
+    go attempts cursor entries = do
+      response <- getLogsPage env tid cursor limit
+      page <- decodeBody response
+      case logsEntries page of
+        [] -> pure entries
+        [entry] -> go (attempts - 1) (logsNextCursor page) (entries <> [entry])
+        _ -> expectationFailure "expected one log entry per page" >> pure entries
+
+waitForFile :: FilePath -> IO ()
+waitForFile path = go (100 :: Int)
+  where
+    go 0 = expectationFailure ("timed out waiting for " <> path)
+    go attempts = do
+      exists <- doesFileExist path
+      if exists then pure () else threadDelay 50000 >> go (attempts - 1)
+
+recentLogSeqs :: Value -> [Int]
+recentLogSeqs (Object objectValue) =
+  case KM.lookup "recent_logs" objectValue of
+    Just value ->
+      case fromJSON value of
+        Success entries -> map logSeq entries
+        Error _ -> []
+    Nothing -> []
+recentLogSeqs _ = []
+
+stateOf :: BL.ByteString -> Maybe Text
+stateOf body =
+  case eitherDecode body :: Either String Value of
+    Right (Object objectValue) ->
+      case KM.lookup "state" objectValue of
+        Just (String value) -> Just value
+        _ -> Nothing
+    _ -> Nothing
+
+clientLabel :: Value -> Maybe Text
+clientLabel (Object objectValue) =
+  case KM.lookup "client" objectValue of
+    Just (Object client) ->
+      case KM.lookup "label" client of
+        Just (String value) -> Just value
+        _ -> Nothing
+    _ -> Nothing
+clientLabel _ = Nothing
