@@ -8,6 +8,7 @@ module InnerLoop.Runner
   , defaultRunnerConfig
   , RunnerSpawn
   , RunnerTarget (..)
+  , memoizeWait
   , localSpawn
   , RunnerStop
   , localStop
@@ -21,7 +22,7 @@ module InnerLoop.Runner
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDelay)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, readMVar, tryPutMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, readMVar, tryPutMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM
 import Control.Exception (IOException, SomeException, bracket_, catch, finally, mask, onException, try, uninterruptibleMask_)
@@ -58,6 +59,16 @@ data RunnerTarget = RunnerTarget
 type RunnerSpawn = TaskId -> FilePath -> TaskSpec -> IO (Either String (Maybe Handle, Maybe Handle, RunnerTarget))
 
 type RunnerStop = Int -> RunnerTarget -> IO ()
+
+memoizeWait :: IO ExitCode -> IO (IO ExitCode)
+memoizeWait action = do
+  cached <- newMVar Nothing
+  pure $
+    modifyMVar cached $ \value -> case value of
+      Just exitCode -> pure (value, exitCode)
+      Nothing -> do
+        exitCode <- action
+        pure (Just exitCode, exitCode)
 
 data RunnerConfig = RunnerConfig
   { runnerSpawn :: RunnerSpawn
@@ -162,7 +173,8 @@ localSpawn executable arguments tid cwd spec = do
         let cleanupOnError = cleanupLocalSpawn tid processHandle [_stdinHandle, Just outHandle, Just errHandle]
         (do
            groupId <- getPid processHandle
-           pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) (waitForProcess processHandle) (Just (processHandle, groupId))))
+           wait <- memoizeWait (waitForProcess processHandle)
+           pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) wait (Just (processHandle, groupId))))
           )
           `onException` cleanupOnError
       Right (stdinHandle, outHandle, errHandle, processHandle) -> do
@@ -170,7 +182,8 @@ localSpawn executable arguments tid cwd spec = do
         (do
            mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [stdinHandle, outHandle, errHandle]
            groupId <- getPid processHandle
-           pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) (waitForProcess processHandle) (Just (processHandle, groupId))))
+           wait <- memoizeWait (waitForProcess processHandle)
+           pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) wait (Just (processHandle, groupId))))
           )
           `onException` cleanupOnError
 

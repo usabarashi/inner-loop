@@ -30,6 +30,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 - Set UTF-8 on the child's stdout and stderr handles.
 - Let the runner own timeout, cancellation, process-group cleanup, and the concurrency limit.
 - Keep process launch and stop behind `RunnerSpawn` and `RunnerStop` seams so phase (b) can replace the local process and its cleanup with an nspawn launcher.
+- Require `RunnerTarget` wait actions to be idempotent; custom spawners should use `memoizeWait`.
 - Require `runnerWorkspaceRoot`; there is no implicit current-directory default.
 - Treat `AgentReady` as a provisional readiness transition until the real Pi readiness signal is observed in M1-0.
 - Validate that the task working directory exists and stays under the configured workspace root.
@@ -42,7 +43,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 - After a runner restart, a surviving process may no longer have a live runner slot. Cancellation reconciles the task state to `cancelled` but cannot kill a detached survivor; durable process ownership and cleanup are deferred.
 - Workspace path components must be trusted during launch. Canonicalization followed by spawn leaves a TOCTOU window if a component is replaced concurrently; directory-handle-based binding is deferred.
 - A `LogWriter` is per runner. Two live runners sharing one log path are unsupported; sequential restart is the only supported handoff.
-- Missing-handle cleanup is best-effort: stop, reap, and close have timeouts, diagnostics are dropped when writing fails or blocks, and the fork-failure fallback can take up to the stop/reap deadlines.
+- Missing-handle spawn returns a `RunnerTarget` to `runStarted`, which stops and waits it synchronously; there is no detached cleanup worker.
 - Readiness-file tests assume the runner captured the process group before the parent exits; they do not prove capture.
 - Local-spawn setup-failure cleanup stops and waits synchronously under an uninterruptible mask so the concurrency slot is held until reap; the wait is in a finally block, so a stop failure still waits. If the child cannot be made to exit, the worker cannot be cancelled.
 
