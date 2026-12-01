@@ -404,22 +404,21 @@ newIds env = do
 boundedLogsResponse :: Int -> Maybe Int -> [LogEntry] -> Either () LogsResponse
 boundedLogsResponse count since entries =
   let page = take count (filter (\entry -> maybe True (logSeq entry >) since) entries)
+      limited = limitEntriesByBytes maxLogPayloadBytes page
       initialCursor = maybe 0 id since
+      cursor = maybe initialCursor logSeq (lastMay limited)
    in if null page
         then Right (LogsResponse [] initialCursor)
-        else shrink page
-  where
-    shrink page =
-      let cursor = maybe (maybe 0 id since) logSeq (lastMay page)
-          response = LogsResponse page cursor
-       in if BL.length (encode response) <= fromIntegral maxResponseBytes
-            then Right response
-            else case page of
-              [] -> Left ()
-              _ -> shrink (init page)
+        else if null limited
+          then Left ()
+          else Right (LogsResponse limited cursor)
+
+maxLogPayloadBytes :: Int
+maxLogPayloadBytes = maxResponseBytes - 1024
 
 recentLogs :: [LogEntry] -> [LogEntry]
-recentLogs entries = limitEntriesByBytes maxResponseBytes (drop (max 0 (length entries - 50)) entries)
+recentLogs entries =
+  reverse (limitEntriesByBytes maxLogPayloadBytes (reverse (drop (max 0 (length entries - 50)) entries)))
 
 limitEntriesByBytes :: Int -> [LogEntry] -> [LogEntry]
 limitEntriesByBytes limit = go 0 []
