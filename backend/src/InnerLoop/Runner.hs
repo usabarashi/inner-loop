@@ -24,7 +24,7 @@ import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDela
 import Control.Concurrent.MVar (MVar, newEmptyMVar, readMVar, tryPutMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM
-import Control.Exception (IOException, SomeException, bracket_, catch, finally, mask, onException, try)
+import Control.Exception (IOException, SomeException, bracket_, catch, finally, mask, onException, try, uninterruptibleMask_)
 import Control.Monad (void)
 import qualified Data.ByteString as BS
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -159,19 +159,32 @@ localSpawn executable arguments tid cwd spec = do
     case spawned of
       Left exception -> pure (Left (show exception))
       Right (_stdinHandle, Just outHandle, Just errHandle, processHandle) -> do
-        let cleanupOnError = do
-              mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [_stdinHandle, Just outHandle, Just errHandle]
-              ignoreException (terminateProcess processHandle)
-              void $ forkIO $ void (waitForProcess processHandle)
+        let cleanupOnError = cleanupLocalSpawn tid processHandle [_stdinHandle, Just outHandle, Just errHandle]
         (do
            groupId <- getPid processHandle
            pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) (waitForProcess processHandle) (Just (processHandle, groupId))))
           )
           `onException` cleanupOnError
       Right (stdinHandle, outHandle, errHandle, processHandle) -> do
-        mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [stdinHandle, outHandle, errHandle]
-        groupId <- getPid processHandle
-        pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) (waitForProcess processHandle) (Just (processHandle, groupId))))
+        let cleanupOnError = cleanupLocalSpawn tid processHandle [stdinHandle, outHandle, errHandle]
+        (do
+           mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [stdinHandle, outHandle, errHandle]
+           groupId <- getPid processHandle
+           pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) (waitForProcess processHandle) (Just (processHandle, groupId))))
+          )
+          `onException` cleanupOnError
+
+cleanupLocalSpawn :: TaskId -> ProcessHandle -> [Maybe Handle] -> IO ()
+cleanupLocalSpawn tid processHandle handles =
+  uninterruptibleMask_ $
+    ( do
+        mapM_ (maybe (pure ()) (ignoreIOException . hClose)) handles
+        groupIdResult <- try (getPid processHandle) :: IO (Either SomeException (Maybe CPid))
+        let groupId = either (const Nothing) id groupIdResult
+            target = RunnerTarget (T.unpack (taskIdText tid)) (waitForProcess processHandle) (Just (processHandle, groupId))
+        localStop 0 target
+      )
+      `finally` void (waitForProcess processHandle)
 
 newRunner :: RunnerConfig -> TVar Store -> IO Runner
 newRunner config store = do
