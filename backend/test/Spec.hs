@@ -13,6 +13,7 @@ import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Either (isLeft)
 import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
@@ -22,7 +23,7 @@ import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist)
-import System.Environment (setEnv, unsetEnv)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
@@ -796,8 +797,15 @@ waitForTerminal store tid = waitForState store tid isTerminal
 waitForRunning :: TVar Store -> TaskId -> IO TaskState
 waitForRunning store tid = waitForState store tid (== Running)
 
+testScale :: IO Int
+testScale = do
+  value <- lookupEnv "INNER_LOOP_TEST_TIMEOUT_SCALE"
+  pure (maybe 1 (max 1 . fromMaybe 1 . readMaybe) value)
+
 waitForState :: TVar Store -> TaskId -> (TaskState -> Bool) -> IO TaskState
-waitForState store tid predicate = go (500 :: Int)
+waitForState store tid predicate = do
+  scale <- testScale
+  go (500 * scale)
   where
     go 0 = expectationFailure "timed out waiting for task state" >> error "timeout"
     go remaining = do
@@ -818,7 +826,9 @@ waitUntilBlocked threadId = go (200 :: Int)
         _ -> expectationFailure "reader ended before blocking" >> error "reader ended"
 
 waitForProcessGone :: Int -> IO ()
-waitForProcessGone pid = go (200 :: Int)
+waitForProcessGone pid = do
+  scale <- testScale
+  go (200 * scale)
   where
     go 0 = expectationFailure "child process did not exit" >> error "child did not exit"
     go remaining = do
@@ -833,7 +843,9 @@ processAlive pid =
     `catch` \(err :: IOException) -> if isDoesNotExistError err then pure False else ioError err
 
 waitForFile :: FilePath -> IO ()
-waitForFile path = go (200 :: Int)
+waitForFile path = do
+  scale <- testScale
+  go (200 * scale)
   where
     go 0 = expectationFailure "timed out waiting for file" >> error "timeout"
     go remaining = do

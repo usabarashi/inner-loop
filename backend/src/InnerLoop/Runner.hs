@@ -20,11 +20,11 @@ module InnerLoop.Runner
   , reapReader
   ) where
 
-import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
+import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, readMVar, tryPutMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM
-import Control.Exception (IOException, SomeAsyncException, SomeException, bracket_, catch, finally, fromException, mask, onException, throwIO, try)
+import Control.Exception (IOException, SomeException, bracket_, catch, finally, mask, onException, try)
 import Control.Monad (void)
 import qualified Data.ByteString as BS
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -42,7 +42,7 @@ import System.Directory (canonicalizePath, doesDirectoryExist)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath (isAbsolute, makeRelative, splitDirectories)
-import System.IO (Handle, hClose, hPutStrLn, hSetBinaryMode, stderr)
+import System.IO (Handle, hClose, hSetBinaryMode)
 import System.IO.Error (isDoesNotExistError, isEOFError)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CPid)
@@ -51,8 +51,8 @@ import System.Timeout (timeout)
 
 data RunnerTarget = RunnerTarget
   { runnerTargetId :: String
-  , runnerTargetProcess :: ProcessHandle
-  , runnerTargetGroup :: Maybe CPid
+  , runnerTargetWait :: IO ExitCode
+  , runnerTargetLocal :: Maybe (ProcessHandle, Maybe CPid)
   }
 
 type RunnerSpawn = TaskId -> FilePath -> TaskSpec -> IO (Either String (Maybe Handle, Maybe Handle, RunnerTarget))
@@ -159,75 +159,19 @@ localSpawn executable arguments tid cwd spec = do
     case spawned of
       Left exception -> pure (Left (show exception))
       Right (_stdinHandle, Just outHandle, Just errHandle, processHandle) -> do
-        let cleanupOnError = cleanupSpawn tid processHandle [_stdinHandle, Just outHandle, Just errHandle]
+        let cleanupOnError = do
+              mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [_stdinHandle, Just outHandle, Just errHandle]
+              ignoreException (terminateProcess processHandle)
+              void $ forkIO $ void (waitForProcess processHandle)
         (do
            groupId <- getPid processHandle
-           pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) processHandle groupId))
+           pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) (waitForProcess processHandle) (Just (processHandle, groupId))))
           )
           `onException` cleanupOnError
       Right (stdinHandle, outHandle, errHandle, processHandle) -> do
-        cleanupSpawn tid processHandle [stdinHandle, outHandle, errHandle]
-        pure (Left "missing process handles")
-
-cleanupSpawn :: TaskId -> ProcessHandle -> [Maybe Handle] -> IO ()
-cleanupSpawn tid processHandle handles = do
-  worker <- try (forkIOWithUnmask $ \unmask -> cleanupSpawnWorker unmask tid processHandle handles) :: IO (Either SomeException ThreadId)
-  case worker of
-    Right _ -> pure ()
-    Left exception -> do
-      let asyncException = fromException exception :: Maybe SomeAsyncException
-      cleanupResult <- try (cleanupSpawnWorker id tid processHandle handles) :: IO (Either SomeException ())
-      case asyncException of
-        Just async -> throwIO async
-        Nothing -> either throwIO pure cleanupResult
-
-cleanupSpawnWorker :: (forall a. IO a -> IO a) -> TaskId -> ProcessHandle -> [Maybe Handle] -> IO ()
-cleanupSpawnWorker unmask tid processHandle handles = do
-  groupIdResult <- try (getPid processHandle) :: IO (Either SomeException (Maybe CPid))
-  let groupId = either (const Nothing) id groupIdResult
-      target = RunnerTarget (T.unpack (taskIdText tid)) processHandle groupId
-  stopResult <- try (unmask (timeout stopTimeoutMicros (localStop 0 target))) :: IO (Either SomeException (Maybe ()))
-  waitResult <-
-    try (unmask (timeout reapTimeoutMicros (waitForProcess processHandle)))
-      :: IO (Either SomeException (Maybe ExitCode))
-  closeHandles handles
-  report tid stopResult waitResult
-  rethrowAsync groupIdResult
-  rethrowAsync stopResult
-  rethrowAsync waitResult
-  where
-    closeHandles [] = pure ()
-    closeHandles (Nothing : rest) = closeHandles rest
-    closeHandles (Just handle : rest) = ignoreIOException (void (timeout closeTimeoutMicros (hClose handle))) `finally` closeHandles rest
-
-    report taskId stop wait = do
-      let emit message =
-            void (try (forkIO (ignoreIOException (hPutStrLn stderr message))) :: IO (Either SomeException ThreadId))
-      case stop of
-        Left exception -> emit ("runner cleanup stop failed for " <> T.unpack (taskIdText taskId) <> ": " <> show exception)
-        Right Nothing -> emit ("runner cleanup stop timed out for " <> T.unpack (taskIdText taskId))
-        Right (Just ()) -> pure ()
-      case wait of
-        Left exception -> emit ("runner cleanup wait failed for " <> T.unpack (taskIdText taskId) <> ": " <> show exception)
-        Right Nothing -> emit ("runner cleanup did not reap for " <> T.unpack (taskIdText taskId))
-        Right (Just _) -> pure ()
-
-    rethrowAsync result =
-      case result of
-        Left exception ->
-          case fromException exception :: Maybe SomeAsyncException of
-            Just asyncException -> throwIO asyncException
-            Nothing -> pure ()
-        Right _ -> pure ()
-
-    stopTimeoutMicros :: Int
-    stopTimeoutMicros = 1000000
-
-    closeTimeoutMicros :: Int
-    closeTimeoutMicros = 1000000
-
-    reapTimeoutMicros :: Int
-    reapTimeoutMicros = 5000000
+        mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [stdinHandle, outHandle, errHandle]
+        groupId <- getPid processHandle
+        pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) (waitForProcess processHandle) (Just (processHandle, groupId))))
 
 newRunner :: RunnerConfig -> TVar Store -> IO Runner
 newRunner config store = do
@@ -336,7 +280,6 @@ runStarted runner tid cwd spec cancelVar = do
               void $ appendLog runner tid failureTime RunnerStream ("runner spawn failed: " <> T.pack message)
               void $ applyEvent runner failureTime tid (Fail StartupError)
             Right (Just outHandle, Just errHandle, target) -> do
-              let processHandle = runnerTargetProcess target
               hSetBinaryMode outHandle True
               hSetBinaryMode errHandle True
               outDone <- newEmptyMVar
@@ -345,14 +288,14 @@ runStarted runner tid cwd spec cancelVar = do
               outThread <- forkFinally (readLogs runner tid AgentStream outHandle) (notifyReader failureVar outDone)
               errThread <- forkFinally (readLogs runner tid StderrStream errHandle) (notifyReader failureVar errDone)
               exitVar <- newEmptyTMVarIO
-              void $ forkIO $ waitForProcess processHandle >>= atomically . putTMVar exitVar
+              void $ forkIO $ runnerTargetWait target >>= atomically . putTMVar exitVar
               readyTime <- getCurrentTime
               -- AgentReady is provisional until M1-0 verifies Pi readiness.
               ready <- applyEvent runner readyTime tid AgentReady
               case ready of
                 Left _ -> do
                   runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
-                  void $ waitForProcess processHandle
+                  void $ runnerTargetWait target
                   _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
                   state <- currentState runner tid
                   case state of
@@ -374,19 +317,19 @@ runStarted runner tid cwd spec cancelVar = do
                   case outcome of
                     Nothing -> do
                       runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
-                      void $ waitForProcess processHandle
+                      void $ runnerTargetWait target
                       _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
                       failureTime <- getCurrentTime
                       void $ applyEvent runner failureTime tid (Fail Timeout)
                     Just CancelRequested -> do
                       runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
-                      void $ waitForProcess processHandle
+                      void $ runnerTargetWait target
                       _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
                       finishTime <- getCurrentTime
                       void $ applyEvent runner finishTime tid TeardownComplete
                     Just (ReaderFailed _) -> do
                       runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
-                      void $ waitForProcess processHandle
+                      void $ runnerTargetWait target
                       _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
                       failureTime <- getCurrentTime
                       void $ applyEvent runner failureTime tid (Fail InternalError)
@@ -404,7 +347,9 @@ runStarted runner tid cwd spec cancelVar = do
                       recordExitCode runner tid code
                       finishTime <- getCurrentTime
                       finishFailure runner tid finishTime
-            Right _ -> do
+            Right (_, _, target) -> do
+              runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
+              void (runnerTargetWait target)
               failureTime <- getCurrentTime
               void $ appendLog runner tid failureTime RunnerStream "runner spawn failed: missing process handles"
               void $ applyEvent runner failureTime tid (Fail StartupError)
@@ -559,15 +504,17 @@ cleanup runner tid =
 
 localStop :: RunnerStop
 localStop graceSeconds target =
-  case runnerTargetGroup target of
-    Nothing -> ignoreException (terminateProcess (runnerTargetProcess target))
-    Just pid -> do
-      sent <- try (signalProcess sigTERM (negate pid)) :: IO (Either IOError ())
-      case sent of
-        Left err | isDoesNotExistError err -> pure ()
-        _ -> do
-          threadDelay (max 0 graceSeconds * 1000000)
-          ignoreException (signalProcess sigKILL (negate pid))
+  case runnerTargetLocal target of
+    Nothing -> pure ()
+    Just (processHandle, groupId) -> case groupId of
+      Nothing -> ignoreException (terminateProcess processHandle)
+      Just pid -> do
+        sent <- try (signalProcess sigTERM (negate pid)) :: IO (Either IOError ())
+        case sent of
+          Left err | isDoesNotExistError err -> pure ()
+          _ -> do
+            threadDelay (max 0 graceSeconds * 1000000)
+            ignoreException (signalProcess sigKILL (negate pid))
 
 
 ignoreException :: IO () -> IO ()
