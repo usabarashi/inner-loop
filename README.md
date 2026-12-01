@@ -50,6 +50,10 @@ cabal update
 cabal test all
 ```
 
+## Local runner
+
+`InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. Phase (a) uses the host Pi authentication and is limited to trusted local repositories. Real Pi invocation still needs the M1-0 smoke test.
+
 ## Model checking
 
 `specs/TaskStateMachine.tla` models attempt states, cancellation, resume, and host-restart reconciliation. TLC runs from the devShell.

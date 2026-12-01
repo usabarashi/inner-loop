@@ -2,15 +2,27 @@
 
 module Main (main) where
 
-import Control.Monad (forM_)
+import Control.Concurrent (ThreadId, forkFinally, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, tryPutMVar)
+import Control.Exception (finally)
+import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
+import Control.Monad (forM_, void)
 import Data.Aeson (eitherDecode, encode)
 import Data.Either (isLeft)
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
+import GHC.Conc (ThreadStatus (..), threadStatus)
+import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
+import System.Directory (doesFileExist)
+import System.FilePath ((</>))
+import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.IO (createPipe, fdToHandle)
+import System.Process (callProcess)
+import System.Timeout (timeout)
 import Test.Hspec
 
 main :: IO ()
@@ -190,6 +202,162 @@ main = hspec $ do
         entries <- readLogEntries path
         entries `shouldSatisfy` isLeft
 
+  describe "runner" $ do
+    it "runs a fake Pi process to success" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "printf '%s\\n' '{\"type\":\"message\"}'"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptExitCode attempt `shouldBe` Just 0
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right entries -> entries `shouldSatisfy` (not . null)
+
+    it "completes after a delay" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "sleep 0.3"
+          , "printf '%s\\n' '{\"type\":\"message\"}'"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+
+    it "records an abnormal exit" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory "exit 7"
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Failed
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptReason attempt `shouldBe` Just AgentError
+        attemptExitCode attempt `shouldBe` Just 7
+
+    it "cancels a running fake Pi and force-kills a child that ignores SIGTERM" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let ready = directory </> "ready"
+            marker = directory </> "cancelled"
+        fake <- writeFakePi directory $ unlines
+          [ "trap '' TERM"
+          , "(trap '' TERM; touch " ++ ready ++ "; sleep 2; touch " ++ marker ++ ") &"
+          , "wait"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        _ <- waitForRunning store sampleTaskId
+        waitForFile ready
+        cancelTask runner sampleTaskId `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Cancelled
+        threadDelay 3000000
+        doesFileExist marker `shouldReturn` False
+
+    it "times out and kills the process group" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let marker = directory </> "timed-out"
+        fake <- writeFakePi directory $ unlines
+          [ "sleep 5"
+          , "touch " ++ marker
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig fake 1) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Failed
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptReason attempt `shouldBe` Just Timeout
+        doesFileExist marker `shouldReturn` False
+
+    it "releases a concurrency slot when a child keeps stdout open" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let marker = directory </> "orphan"
+        fake <- writeFakePi directory $ unlines
+          [ "(trap '' TERM; sleep 30; touch " ++ marker ++ ") &"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner ((testRunnerConfig fake 5) { runnerMaxConcurrency = 1 }) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        firstState <- waitForTerminal store sampleTaskId
+        firstState `shouldBe` Succeeded
+        insertTaskIO store runnerTask
+        launchTask runner runnerTaskId runnerAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        secondState <- waitForTerminal store runnerTaskId
+        secondState `shouldBe` Succeeded
+        doesFileExist marker `shouldReturn` False
+
+    it "keeps a completed stdout reader across a stderr timeout" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "(exec 1>/dev/null; sleep 30) &"
+          , "printf '%s\\n' '{\"type\":\"message\"}'"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+
+    it "reaps a blocked reader before the writer closes" $ do
+      (readFd, writeFd) <- createPipe
+      readHandle <- fdToHandle readFd
+      writeHandle <- fdToHandle writeFd
+      done <- newEmptyMVar
+      threadId <- forkFinally
+        (hGetLine readHandle >> pure ())
+        (\result -> void (tryPutMVar done (either (Left . show) (const (Right ())) result)))
+      (do
+         waitUntilBlocked threadId
+         reaped <- timeout 2000000 (reapReader threadId readHandle done)
+         reaped `shouldSatisfy` maybe False (const True)
+         hIsClosed readHandle `shouldReturn` True
+        )
+        `finally` hClose writeHandle
+
+    it "drains heavy output" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "i=0"
+          , "while [ $i -lt 300 ]; do"
+          , "  echo '{\"type\":\"line\"}'"
+          , "  i=$((i+1))"
+          , "done"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right entries -> length entries `shouldSatisfy` (>= 300)
+
 validTransitions :: [(TaskState, TaskEvent, TaskState)]
 validTransitions =
   [ (Queued, Dispatch, Starting)
@@ -241,8 +409,95 @@ sampleAttemptId2 = rightOrFail (mkAttemptId "attempt-2")
 sampleClient :: ClientLabel
 sampleClient = rightOrFail (mkClientLabel "test")
 
+runnerTaskId :: TaskId
+runnerTaskId = rightOrFail (mkTaskId "task-2")
+
+runnerAttemptId :: AttemptId
+runnerAttemptId = rightOrFail (mkAttemptId "runner-2")
+
+runnerTask :: Task
+runnerTask = newTask runnerTaskId runnerAttemptId sampleClient t1 sampleSpec
+
+insertTaskIO :: TVar Store -> Task -> IO ()
+insertTaskIO store task =
+  atomically $ do
+    current <- readTVar store
+    case insertTask task current of
+      Left err -> error (show err)
+      Right updated -> writeTVar store updated
+
+sampleSpec :: TaskSpec
+sampleSpec = TaskSpec "fix the tests" Nothing Nothing Nothing
+
 sampleTask :: Task
-sampleTask = newTask sampleTaskId sampleAttemptId sampleClient t0 (TaskSpec "fix the tests" Nothing Nothing Nothing)
+sampleTask = newTask sampleTaskId sampleAttemptId sampleClient t0 sampleSpec
+
+testRunnerConfig :: FilePath -> Int -> RunnerConfig
+testRunnerConfig executable timeoutSeconds =
+  RunnerConfig
+    { runnerExecutable = executable
+    , runnerArguments = const []
+    , runnerMaxConcurrency = 2
+    , runnerDefaultTimeoutSeconds = timeoutSeconds
+    , runnerTermGraceSeconds = 0
+    }
+
+newTaskStore :: IO (TVar Store)
+newTaskStore =
+  case insertTask sampleTask emptyStore of
+    Left err -> error (show err)
+    Right store -> newTVarIO store
+
+writeFakePi :: FilePath -> String -> IO FilePath
+writeFakePi directory body = do
+  let path = directory </> "fake-pi"
+  writeFile path ("#!/bin/sh\n" ++ body)
+  callProcess "chmod" ["755", path]
+  pure path
+
+waitForTerminal :: TVar Store -> TaskId -> IO TaskState
+waitForTerminal store tid = waitForState store tid isTerminal
+
+waitForRunning :: TVar Store -> TaskId -> IO TaskState
+waitForRunning store tid = waitForState store tid (== Running)
+
+waitForState :: TVar Store -> TaskId -> (TaskState -> Bool) -> IO TaskState
+waitForState store tid predicate = go (500 :: Int)
+  where
+    go 0 = expectationFailure "timed out waiting for task state" >> error "timeout"
+    go remaining = do
+      attempt <- currentAttemptIO store tid
+      if predicate (attemptState attempt)
+        then pure (attemptState attempt)
+        else threadDelay 20000 >> go (remaining - 1)
+
+waitUntilBlocked :: ThreadId -> IO ()
+waitUntilBlocked threadId = go (200 :: Int)
+  where
+    go 0 = expectationFailure "reader did not block" >> error "reader not blocked"
+    go remaining = do
+      status <- threadStatus threadId
+      case status of
+        ThreadBlocked _ -> pure ()
+        ThreadRunning -> threadDelay 5000 >> go (remaining - 1)
+        _ -> expectationFailure "reader ended before blocking" >> error "reader ended"
+
+waitForFile :: FilePath -> IO ()
+waitForFile path = go (200 :: Int)
+  where
+    go 0 = expectationFailure "timed out waiting for file" >> error "timeout"
+    go remaining = do
+      exists <- doesFileExist path
+      if exists
+        then pure ()
+        else threadDelay 10000 >> go (remaining - 1)
+
+currentAttemptIO :: TVar Store -> TaskId -> IO Attempt
+currentAttemptIO store tid = do
+  stored <- readTVarIO store
+  case getTask tid stored of
+    Left err -> expectationFailure (show err) >> error "task missing"
+    Right task -> pure (currentAttempt task)
 
 appendTwoLogs :: Either StoreError (LogEntry, LogEntry, Store)
 appendTwoLogs = do
