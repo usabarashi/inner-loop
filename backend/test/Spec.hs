@@ -434,7 +434,9 @@ main = hspec $ do
            stored <- readTVarIO store
            case logsFor sampleTaskId stored of
              Left err -> expectationFailure (show err)
-             Right entries ->
+             Right entries -> do
+               entries `shouldSatisfy` (not . null)
+               entries `shouldSatisfy` any (T.isInfixOf "SAFE" . logMessage)
                entries `shouldSatisfy` all (not . T.isInfixOf "LEAK" . logMessage)
           )
           `finally` unsetEnv "INNER_LOOP_TEST_SECRET"
@@ -557,10 +559,12 @@ main = hspec $ do
     it "cancels a running fake Pi and force-kills a child that ignores SIGTERM" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         let ready = directory </> "ready"
-            marker = directory </> "cancelled"
+            pidFile = directory </> "child.pid"
         fake <- writeFakePi directory $ unlines
           [ "trap '' TERM"
-          , "(trap '' TERM; touch " ++ ready ++ "; sleep 2; touch " ++ marker ++ ") &"
+          , "(trap '' TERM; touch ready; exec sleep 30) &"
+          , "echo $! > child.pid.tmp"
+          , "mv child.pid.tmp child.pid"
           , "wait"
           ]
         store <- newTaskStore
@@ -569,11 +573,16 @@ main = hspec $ do
           `shouldReturn` Right ()
         _ <- waitForRunning store sampleTaskId
         waitForFile ready
+        waitForFile pidFile
+        pidText <- readFile pidFile
+        let childPid = readMaybe (takeWhile (/= '\n') pidText) :: Maybe Int
+        childPid `shouldSatisfy` maybe False (const True)
         cancelTask runner sampleTaskId `shouldReturn` Right ()
         state <- waitForTerminal store sampleTaskId
         state `shouldBe` Cancelled
-        threadDelay 3000000
-        doesFileExist marker `shouldReturn` False
+        case childPid of
+          Just pid -> waitForProcessGone pid
+          Nothing -> pure ()
 
     it "times out and kills the process group" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
@@ -596,13 +605,13 @@ main = hspec $ do
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         let ready = directory </> "ready"
             pidFile = directory </> "child.pid"
-            once = directory </> "once"
         fake <- writeFakePi directory $ unlines
-          [ "if [ -f " ++ once ++ " ]; then exit 0; fi"
-          , "touch " ++ once
-          , "(trap '' TERM; touch " ++ ready ++ "; exec sleep 30) &"
-          , "echo $! > " ++ pidFile
-          , "while [ ! -f " ++ ready ++ " ]; do sleep 0.01; done"
+          [ "if [ -f once ]; then exit 0; fi"
+          , "touch once"
+          , "(trap '' TERM; touch ready; exec sleep 30) &"
+          , "echo $! > child.pid.tmp"
+          , "mv child.pid.tmp child.pid"
+          , "while [ ! -f ready ]; do sleep 0.01; done"
           , "exit 0"
           ]
         store <- newTaskStore
@@ -628,8 +637,9 @@ main = hspec $ do
     it "keeps a completed stdout reader across a stderr timeout" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
-          [ "(exec 1>/dev/null; sleep 30) &"
+          [ "(exec 1>/dev/null; touch ready; sleep 30) &"
           , "printf '%s\\n' '{\"type\":\"message\"}'"
+          , "while [ ! -f ready ]; do sleep 0.01; done"
           , "exit 0"
           ]
         store <- newTaskStore
@@ -794,7 +804,7 @@ waitForState store tid predicate = go (500 :: Int)
       attempt <- currentAttemptIO store tid
       if predicate (attemptState attempt)
         then pure (attemptState attempt)
-        else threadDelay 20000 >> go (remaining - 1)
+        else threadDelay 10000 >> go (remaining - 1)
 
 waitUntilBlocked :: ThreadId -> IO ()
 waitUntilBlocked threadId = go (200 :: Int)
@@ -808,7 +818,7 @@ waitUntilBlocked threadId = go (200 :: Int)
         _ -> expectationFailure "reader ended before blocking" >> error "reader ended"
 
 waitForProcessGone :: Int -> IO ()
-waitForProcessGone pid = go (300 :: Int)
+waitForProcessGone pid = go (200 :: Int)
   where
     go 0 = expectationFailure "child process did not exit" >> error "child did not exit"
     go remaining = do

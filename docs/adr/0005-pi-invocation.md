@@ -42,6 +42,8 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 - After a runner restart, a surviving process may no longer have a live runner slot. Cancellation reconciles the task state to `cancelled` but cannot kill a detached survivor; durable process ownership and cleanup are deferred.
 - Workspace path components must be trusted during launch. Canonicalization followed by spawn leaves a TOCTOU window if a component is replaced concurrently; directory-handle-based binding is deferred.
 - A `LogWriter` is per runner. Two live runners sharing one log path are unsupported; sequential restart is the only supported handoff.
+- Missing-handle cleanup is best-effort: stop, reap, and close have timeouts, diagnostics are dropped when writing fails or blocks, and the fork-failure fallback can take up to the stop/reap deadlines.
+- Readiness-file tests assume the runner captured the process group before the parent exits; they do not prove capture.
 
 ## Open questions
 
