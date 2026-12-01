@@ -18,6 +18,8 @@ module InnerLoop.Runner
   , newRunner
   , launchTask
   , cancelTask
+  , cancelAllTasks
+  , appendRunnerLog
   , reapReader
   ) where
 
@@ -522,6 +524,25 @@ appendLog runner tid now stream message = do
 
 maxLogLineChars :: Int
 maxLogLineChars = 65536
+
+appendRunnerLog :: Runner -> TaskId -> UTCTime -> LogStream -> Text -> IO (Either RunnerError ())
+appendRunnerLog runner tid now stream message = do
+  result <-
+    appendLogMessageToFile
+      (runnerLogWriter runner)
+      (taskLogPath (runnerLogRoot (runnerConfig runner)) tid)
+      tid
+      now
+      stream
+      InfoLevel
+      (T.take maxLogLineChars message)
+      (runnerStore runner)
+  pure (either (Left . RunnerStoreFailure) (const (Right ())) result)
+
+cancelAllTasks :: Runner -> IO ()
+cancelAllTasks runner = do
+  tasks <- readTVarIO (runnerStore runner)
+  mapM_ (\task -> cancelTask runner (taskId task)) (getTasks tasks)
 
 cleanup :: Runner -> TaskId -> IO ()
 cleanup runner tid =

@@ -62,7 +62,7 @@ Start the phase (a) API on loopback:
 INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
 ```
 
-`INNER_LOOP_WORKSPACE` is required. `INNER_LOOP_PORT` overrides the default port `8080`. `INNER_LOOP_ALLOWED_HOSTS` adds comma-separated `host:port` values to the loopback Host allowlist. The API exposes:
+`INNER_LOOP_WORKSPACE` is required. `INNER_LOOP_PORT` overrides the default port `8080`. `INNER_LOOP_PI_PATH` selects the Pi executable (default `pi`), and `INNER_LOOP_LOG_ROOT` selects the JSONL log root (default `var/inner-loop`). `INNER_LOOP_ALLOWED_HOSTS` adds comma-separated `host:port` values to the loopback Host allowlist. The API exposes:
 
 - `GET /healthz`
 - `POST /v1/tasks` with `prompt`, optional `repository`, `model`, and `resources`
@@ -70,7 +70,7 @@ INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
 - `POST /v1/tasks/{task_id}/cancel`
 - `GET /v1/tasks/{task_id}/logs?since=<seq>&limit=<n>`
 
-`POST /v1/tasks` returns `202 Accepted` with a task ID. Tasks run in `INNER_LOOP_WORKSPACE`; the `repository` field is recorded but repository checkout and workspace preparation are not implemented yet. Application errors use the JSON `ErrorResponse` body; malformed JSON and invalid query or header values rejected by Servant use Servant's default error body.
+`POST /v1/tasks` returns `202 Accepted` with a task ID. Request bodies are limited to 256 KiB, prompts to 128 KiB, and `limit` on the logs endpoint to 1-1000. Log responses always include `next_cursor`; the memory store retains only the newest 10,000 entries, and log response bodies are capped at 1 MiB. A queued task cancellation returns `200` and `cancelled`; a live cancellation returns `202` and `cancelling`. Tasks run in `INNER_LOOP_WORKSPACE`; the `repository` field is recorded but repository checkout and workspace preparation are not implemented yet. Application errors use the JSON `ErrorResponse` body; malformed JSON and invalid query or header values rejected by Servant use Servant's default error body. SIGINT and SIGTERM cancel all tasks before shutdown.
 
 ## Model checking
 

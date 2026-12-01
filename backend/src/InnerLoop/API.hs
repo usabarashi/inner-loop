@@ -16,6 +16,7 @@ module InnerLoop.API
   , LogsResponse (..)
   , Health (..)
   , ErrorResponse (..)
+  , maxRequestBodyBytes
   ) where
 
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVar, writeTVar)
@@ -23,7 +24,10 @@ import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), ToJSON (..), encode, object, withObject, (.:), (.:?), (.=))
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
+import Data.Char (isControl, isSpace)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Data.SOP.BasicFunctors (I (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -33,15 +37,30 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
-import Network.HTTP.Types (Status, hContentType, hHost, status400, status404, status409, status500, statusCode, statusMessage)
-import Network.Wai (Request (..), responseLBS)
+import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status404, status409, status413, status500, statusCode, statusMessage)
+import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, responseLBS, setRequestBodyChunks)
 import Servant
+import Text.Read (readMaybe)
+
+maxRequestBodyBytes :: Int
+maxRequestBodyBytes = 256 * 1024
+
+maxLogLimit :: Int
+maxLogLimit = 1000
+
+maxResponseBytes :: Int
+maxResponseBytes = 1024 * 1024
+
+maxPromptBytes :: Int
+maxPromptBytes = 128 * 1024
+
+type CancelResponses = '[WithStatus 200 CancelTaskResponse, WithStatus 202 CancelTaskResponse]
 
 type API =
   "healthz" :> Get '[JSON] Health
     :<|> "v1" :> "tasks" :> ReqBody '[JSON] StartTaskRequest :> Header "X-Inner-Loop-Client" Text :> Verb 'POST 202 '[JSON] StartTaskResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> Get '[JSON] TaskStatus
-    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "cancel" :> Verb 'POST 202 '[JSON] CancelTaskResponse
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "cancel" :> UVerb 'POST '[JSON] CancelResponses
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "logs" :> QueryParam "since" Int :> QueryParam "limit" Int :> Get '[JSON] LogsResponse
 
 data StartTaskRequest = StartTaskRequest
@@ -89,7 +108,7 @@ instance ToJSON CancelTaskResponse where
 
 data LogsResponse = LogsResponse
   { logsEntries :: [LogEntry]
-  , logsNextCursor :: Maybe Int
+  , logsNextCursor :: Int
   }
   deriving stock (Eq, Show)
 
@@ -104,7 +123,7 @@ instance FromJSON LogsResponse where
   parseJSON = withObject "LogsResponse" $ \objectValue ->
     LogsResponse
       <$> objectValue .: "entries"
-      <*> objectValue .:? "next_cursor"
+      <*> objectValue .: "next_cursor"
 
 newtype Health = Health
   { healthStatus :: Text
@@ -156,7 +175,7 @@ newAppEnv store runner workspaceRoot config =
   AppEnv store runner workspaceRoot config <$> newIORef 0
 
 apiApp :: AppEnv -> Application
-apiApp env = hostGuard env (serve (Proxy @API) (apiServer env))
+apiApp env = hostGuard env (bodyLimitGuard (serve (Proxy @API) (apiServer env)))
 
 hostGuard :: AppEnv -> Application -> Application
 hostGuard env app requestValue sendResponse
@@ -182,6 +201,48 @@ allowedHost config host =
       ]
         <> map (T.toLower . TE.decodeUtf8) (apiAllowedHosts config)
 
+bodyLimitGuard :: Application -> Application
+bodyLimitGuard app requestValue sendResponse =
+  case lookup hContentLength (requestHeaders requestValue) >>= readMaybe . T.unpack . TE.decodeUtf8 of
+    Just lengthValue
+      | lengthValue > maxRequestBodyBytes -> reject
+    _ -> do
+      body <- readRequestBody maxRequestBodyBytes requestValue
+      case body of
+        Left () -> reject
+        Right bytes -> do
+          bodyRef <- newIORef (Just bytes)
+          let nextChunk =
+                atomicModifyIORef' bodyRef $ \value ->
+                  case value of
+                    Nothing -> (Nothing, BS.empty)
+                    Just chunk -> (Nothing, chunk)
+              requestWithBody =
+                (setRequestBodyChunks nextChunk requestValue)
+                  { requestBodyLength = KnownLength (fromIntegral (BS.length bytes))
+                  }
+          app requestWithBody sendResponse
+  where
+    reject =
+      sendResponse $
+        responseLBS
+          status413
+          [(hContentType, "application/json")]
+          (encode (ErrorResponse "payload_too_large" "request body is too large"))
+
+readRequestBody :: Int -> Request -> IO (Either () BS.ByteString)
+readRequestBody limit requestValue = go 0 []
+  where
+    go total chunks = do
+      chunk <- getRequestBodyChunk requestValue
+      if BS.null chunk
+        then pure (Right (BS.concat (reverse chunks)))
+        else
+          let total' = total + BS.length chunk
+           in if total' > limit
+                then pure (Left ())
+                else go total' (chunk : chunks)
+
 apiServer :: AppEnv -> Server API
 apiServer env =
   healthHandler
@@ -201,6 +262,18 @@ startHandler env request clientHeader = do
       Right label -> pure label
   when (T.null (T.strip (startPrompt request))) $
     throwApiError status400 "invalid_request" "prompt must not be empty"
+  when (BS.length (TE.encodeUtf8 (startPrompt request)) > maxPromptBytes) $
+    throwApiError status400 "invalid_request" "prompt is too large"
+  case startModel request of
+    Nothing -> pure ()
+    Just model
+      | not (validModel model) -> throwApiError status400 "invalid_request" "invalid model"
+      | otherwise -> pure ()
+  case startResources request of
+    Nothing -> pure ()
+    Just resources
+      | invalidResources resources -> throwApiError status400 "invalid_request" "invalid resources"
+      | otherwise -> pure ()
 
   now <- liftIO getCurrentTime
   (tid, aid) <- liftIO (newIds env)
@@ -223,6 +296,11 @@ startHandler env request clientHeader = do
     Left _ -> throwApiError status500 "internal_error" "internal server error"
     Right () -> pure ()
 
+  logged <- liftIO $ appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client)
+  case logged of
+    Right () -> pure ()
+    Left _ -> throwApiError status500 "internal_error" "internal server error"
+
   launched <- liftIO $ launchTask (envRunner env) tid aid (envWorkspaceRoot env) spec
   case launched of
     Right () -> pure (StartTaskResponse tid)
@@ -237,41 +315,65 @@ startHandler env request clientHeader = do
 statusHandler :: AppEnv -> Text -> Handler TaskStatus
 statusHandler env rawTaskId = do
   tid <- parseTaskId rawTaskId
-  task <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
-  case task of
-    Left _ -> throwApiError status404 "task_not_found" "task not found"
-    Right taskValue -> do
-      logs <- liftIO $ atomically $ logsFor tid <$> readTVar (envStore env)
-      case logs of
-        Left _ -> throwApiError status500 "internal_error" "internal server error"
-        Right entries -> pure (taskStatus taskValue (recentLogs entries))
+  result <- liftIO $ atomically $ do
+    store <- readTVar (envStore env)
+    case getTask tid store of
+      Left _ -> pure (Left ())
+      Right taskValue ->
+        case logsFor tid store of
+          Left _ -> pure (Left ())
+          Right entries -> pure (Right (taskStatus taskValue (recentLogs entries)))
+  case result of
+    Left () -> throwApiError status404 "task_not_found" "task not found"
+    Right status -> pure status
 
-cancelHandler :: AppEnv -> Text -> Handler CancelTaskResponse
+cancelHandler :: AppEnv -> Text -> Handler (Union CancelResponses)
 cancelHandler env rawTaskId = do
   tid <- parseTaskId rawTaskId
-  result <- liftIO $ cancelTask (envRunner env) tid
-  case result of
-    Left (RunnerTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
-    Left (RunnerStoreFailure (StoreTaskNotFound _)) -> throwApiError status404 "task_not_found" "task not found"
-    Left (RunnerTaskNotCancellable _) -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
-    Left _ -> throwApiError status500 "internal_error" "internal server error"
-    Right () -> do
-      task <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
-      case task of
+  before <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
+  case before of
+    Left _ -> throwApiError status404 "task_not_found" "task not found"
+    Right beforeTask -> do
+      let wasQueued = attemptState (currentAttempt beforeTask) == Queued
+      result <- liftIO $ cancelTask (envRunner env) tid
+      case result of
+        Left (RunnerTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
+        Left (RunnerStoreFailure (StoreTaskNotFound _)) -> throwApiError status404 "task_not_found" "task not found"
+        Left (RunnerTaskNotCancellable _) -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
+        Left (RunnerStoreFailure (StoreTransitionError _)) -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
         Left _ -> throwApiError status500 "internal_error" "internal server error"
-        Right taskValue -> pure (CancelTaskResponse tid (attemptId (currentAttempt taskValue)) (attemptState (currentAttempt taskValue)))
+        Right () -> do
+          task <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
+          case task of
+            Left _ -> throwApiError status500 "internal_error" "internal server error"
+            Right taskValue -> do
+              let response = CancelTaskResponse tid (attemptId (currentAttempt taskValue)) (attemptState (currentAttempt taskValue))
+              pure $
+                if wasQueued
+                  then inject (I (WithStatus response :: WithStatus 200 CancelTaskResponse))
+                  else inject (I (WithStatus response :: WithStatus 202 CancelTaskResponse))
 
 logsHandler :: AppEnv -> Text -> Maybe Int -> Maybe Int -> Handler LogsResponse
 logsHandler env rawTaskId since limit = do
   tid <- parseTaskId rawTaskId
-  entries <- liftIO $ atomically $ logsSince tid since <$> readTVar (envStore env)
+  when (maybe False (< 0) since) $
+    throwApiError status400 "invalid_request" "invalid log cursor"
+  when (maybe False (\value -> value <= 0 || value > maxLogLimit) limit) $
+    throwApiError status400 "invalid_request" "invalid log limit"
+  entries <- liftIO $ atomically $ logsFor tid <$> readTVar (envStore env)
   case entries of
     Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
     Left _ -> throwApiError status500 "internal_error" "internal server error"
-    Right values -> do
-      let capped = max 0 (min 1000 (maybe 100 id limit))
-          page = take capped values
-          cursor = if length values > capped then logSeq <$> lastMay page else Nothing
+    Right allEntries -> do
+      let firstSeq = logSeq <$> lastMay (take 1 allEntries)
+      case (since, firstSeq) of
+        (Just cursor, Just first) | cursor < first - 1 ->
+          throwApiError status400 "log_cursor_too_old" "log cursor is too old"
+        _ -> pure ()
+      let capped = maybe 100 id limit
+          countPage = take capped (filter (\entry -> maybe True (logSeq entry >) since) allEntries)
+          page = limitEntriesByBytes maxResponseBytes countPage
+          cursor = maybe (maybe 0 id since) logSeq (lastMay page)
       pure (LogsResponse page cursor)
 
 parseTaskId :: Text -> Handler TaskId
@@ -290,7 +392,28 @@ newIds env = do
     _ -> ioError (userError "generated invalid task identifier")
 
 recentLogs :: [LogEntry] -> [LogEntry]
-recentLogs entries = drop (max 0 (length entries - 50)) entries
+recentLogs entries = limitEntriesByBytes maxResponseBytes (drop (max 0 (length entries - 50)) entries)
+
+limitEntriesByBytes :: Int -> [LogEntry] -> [LogEntry]
+limitEntriesByBytes limit = go 0 []
+  where
+    go _ kept [] = reverse kept
+    go total kept (entry : rest)
+      | total + size > limit = reverse kept
+      | otherwise = go (total + size) (entry : kept) rest
+      where
+        size = fromIntegral (BL.length (encode entry))
+
+validModel :: Text -> Bool
+validModel model =
+  not (T.null (T.strip model))
+    && T.length model <= 128
+    && not (T.isPrefixOf "-" model)
+    && not (T.any (\character -> isControl character || isSpace character) model)
+
+invalidResources :: Resources -> Bool
+invalidResources resources =
+  any (maybe False (<= 0)) [resourceCpu resources, resourceMemoryMiB resources, resourceTimeoutSeconds resources]
 
 lastMay :: [a] -> Maybe a
 lastMay [] = Nothing

@@ -24,6 +24,7 @@ library
     , process
     , servant
     , servant-server
+    , sop-core
     , stm
     , text
     , time
@@ -100,6 +101,7 @@ executable inner-loop-server
     , inner-loop-api
     , stm
     , text
+    , unix
     , warp
   default-language: GHC2021
   ghc-options: -Wall -threaded

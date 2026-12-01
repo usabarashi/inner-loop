@@ -3,7 +3,7 @@
 module Main (main) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.STM (newTVarIO)
+import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO)
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
@@ -13,15 +13,16 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API
 import InnerLoop.Runner
-import InnerLoop.Store (emptyStore)
+import InnerLoop.Store (appendLogMessage, emptyStore)
 import InnerLoop.Types
-import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, statusMessage)
+import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (setFileMode)
+import Data.Time.Clock (getCurrentTime)
 import Test.Hspec
 
 main :: IO ()
@@ -42,6 +43,16 @@ spec = describe "HTTP API" $ do
 
   it "rejects an empty prompt" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+
+  it "rejects an invalid model" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "model" .= ("-bad" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "invalid_request"
+
+  it "rejects a non-positive timeout" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (-1 :: Int)]])
     simpleStatus response `shouldBe` badRequest400
 
   it "starts a task and returns terminal status" $ withApi $ \env -> do
@@ -68,6 +79,9 @@ spec = describe "HTTP API" $ do
     state `shouldBe` "succeeded"
     status <- getTaskStatus env tid
     clientLabel status `shouldBe` Just "codex"
+    logs <- getLogs env tid
+    LogsResponse entries _ <- decodeBody logs
+    map logMessage entries `shouldSatisfy` any (T.isInfixOf "client=codex")
 
   it "returns 404 for an unknown task" $ withApi $ \env -> do
     response <- getPath env "/v1/tasks/task-unknown"
@@ -94,12 +108,58 @@ spec = describe "HTTP API" $ do
     errorBody <- decodeBody response
     errorCode errorBody `shouldBe` "invalid_host"
 
+  it "returns 200 when cancelling a queued task" $ withApi $ \env -> do
+    first <- startTask env (object ["prompt" .= ("slow" :: Text)])
+    StartTaskResponse firstId <- decodeBody first
+    _ <- waitForState env firstId "running"
+    second <- startTask env (object ["prompt" .= ("slow" :: Text)])
+    StartTaskResponse secondId <- decodeBody second
+    cancelResponse <- postPath env ("/v1/tasks/" <> taskIdText secondId <> "/cancel") (object [])
+    simpleStatus cancelResponse `shouldBe` ok200
+    state <- waitForTerminal env secondId
+    state `shouldBe` "cancelled"
+    _ <- postPath env ("/v1/tasks/" <> taskIdText firstId <> "/cancel") (object [])
+    pure ()
+
+  it "rejects an oversized request body" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= T.replicate 300000 "x"])
+    simpleStatus response `shouldBe` status413
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "payload_too_large"
+
   it "returns recent logs" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])
     StartTaskResponse tid <- decodeBody response
     _ <- waitForTerminal env tid
     logs <- getLogs env tid
     simpleStatus logs `shouldBe` ok200
+
+  it "rejects an out-of-range log limit" $ withApi $ \env -> do
+    started <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody started
+    response <- getLogsPage env tid 0 0
+    simpleStatus response `shouldBe` badRequest400
+
+  it "rejects a cursor older than retained logs" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    now <- getCurrentTime
+    atomically $ modifyTVar' (envStore env) $ \store ->
+      case appendLogMessage tid now RunnerStream InfoLevel "retained" store of
+        Right (_, updated) -> updated
+        Left _ -> store
+    atomically $ modifyTVar' (envStore env) $ \store ->
+      foldl
+        (\current _ ->
+           case appendLogMessage tid now RunnerStream InfoLevel "entry" current of
+             Right (_, updated) -> updated
+             Left _ -> current)
+        store
+        [1 .. 10000 :: Int]
+    oldPage <- getLogsPage env tid 0 10
+    simpleStatus oldPage `shouldBe` badRequest400
+    errorBody <- decodeBody oldPage
+    errorCode errorBody `shouldBe` "log_cursor_too_old"
 
   it "paginates logs without gaps or duplicates" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])
@@ -109,7 +169,7 @@ spec = describe "HTTP API" $ do
     reference <- decodeBody referencePage
     let expected = logsEntries reference
     length expected `shouldSatisfy` (>= 2)
-    logsNextCursor reference `shouldBe` Nothing
+    logsNextCursor reference `shouldBe` logSeq (last expected)
     paginated <- collectLogPages env tid 0 1 []
     map logSeq paginated `shouldBe` map logSeq expected
 
@@ -131,7 +191,7 @@ withApi action =
     writeFile piPath "#!/bin/sh\ncat >/dev/null\ncase \"$*\" in\n  *slow*) exec sleep 30 ;;\n  *) exit 0 ;;\nesac\n"
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
-    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs"}) store
+    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
     env <- newAppEnv store runner workspace (ApiConfig testPort [])
     action env
 
@@ -252,11 +312,10 @@ collectLogPages env tid since limit accumulated = go (100 :: Int) since accumula
     go attempts cursor entries = do
       response <- getLogsPage env tid cursor limit
       page <- decodeBody response
-      length (logsEntries page) `shouldBe` 1
-      let nextEntries = entries <> logsEntries page
-      case logsNextCursor page of
-        Just nextCursor -> go (attempts - 1) nextCursor nextEntries
-        Nothing -> pure nextEntries
+      case logsEntries page of
+        [] -> pure entries
+        [entry] -> go (attempts - 1) (logsNextCursor page) (entries <> [entry])
+        _ -> expectationFailure "expected one log entry per page" >> pure entries
 
 stateOf :: BL.ByteString -> Maybe Text
 stateOf body =
