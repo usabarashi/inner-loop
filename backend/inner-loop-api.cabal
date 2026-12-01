@@ -98,6 +98,7 @@ executable inner-loop-server
   build-depends:
       base
     , bytestring
+    , directory
     , inner-loop-api
     , stm
     , text

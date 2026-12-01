@@ -10,6 +10,7 @@ import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnv, shutdownApp)
 import InnerLoop.Runner (RunnerConfig (..), defaultRunnerConfig, newRunner)
 import InnerLoop.Store (emptyStore)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
+import System.Directory (doesDirectoryExist)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (ExitSuccess))
 import System.Posix.Process (exitImmediately)
@@ -34,7 +35,11 @@ requireWorkspace :: IO FilePath
 requireWorkspace = do
   value <- lookupEnv "INNER_LOOP_WORKSPACE"
   case value of
-    Just workspace | not (null workspace) -> pure workspace
+    Just workspace | not (null workspace) -> do
+      exists <- doesDirectoryExist workspace
+      if exists
+        then pure workspace
+        else ioError (userError ("INNER_LOOP_WORKSPACE is not a directory: " <> workspace))
     _ -> ioError (userError "INNER_LOOP_WORKSPACE is required")
 
 installShutdown :: AppEnv -> IO ()
@@ -52,4 +57,4 @@ parsePort value =
 parseAllowedHosts :: Maybe String -> [BS.ByteString]
 parseAllowedHosts Nothing = []
 parseAllowedHosts (Just value) =
-  map (TE.encodeUtf8 . T.strip) (T.splitOn "," (T.pack value))
+  filter (not . BS.null) (map (TE.encodeUtf8 . T.strip) (T.splitOn "," (T.pack value)))

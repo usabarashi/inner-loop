@@ -365,8 +365,7 @@ cancelHandler env rawTaskId = do
               response = CancelTaskResponse tid (attemptId (currentAttempt taskValue)) state
           case state of
             Cancelled -> pure (inject (I (WithStatus response :: WithStatus 200 CancelTaskResponse)))
-            Cancelling -> pure (inject (I (WithStatus response :: WithStatus 202 CancelTaskResponse)))
-            _ -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
+            _ -> pure (inject (I (WithStatus response :: WithStatus 202 CancelTaskResponse)))
 
 logsHandler :: AppEnv -> Text -> Maybe Int -> Maybe Int -> Handler LogsResponse
 logsHandler env rawTaskId since limit = do
@@ -419,7 +418,7 @@ boundedLogsResponse count since entries =
           else Right (LogsResponse limited cursor)
 
 maxLogPayloadBytes :: Int
-maxLogPayloadBytes = maxResponseBytes - 1024
+maxLogPayloadBytes = maxResponseBytes - 2048
 
 recentLogs :: [LogEntry] -> [LogEntry]
 recentLogs entries =
