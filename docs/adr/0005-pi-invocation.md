@@ -44,7 +44,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 - A `LogWriter` is per runner. Two live runners sharing one log path are unsupported; sequential restart is the only supported handoff.
 - Missing-handle cleanup is best-effort: stop, reap, and close have timeouts, diagnostics are dropped when writing fails or blocks, and the fork-failure fallback can take up to the stop/reap deadlines.
 - Readiness-file tests assume the runner captured the process group before the parent exits; they do not prove capture.
-- Local-spawn setup-failure cleanup stops and waits synchronously under an uninterruptible mask so the concurrency slot is held until reap; the wait is in a finally block, so a stop failure still waits. If the child cannot be made to exit, the worker cannot be cancelled. A setup-exception injection test is not yet present.
+- Local-spawn setup-failure cleanup stops and waits synchronously under an uninterruptible mask so the concurrency slot is held until reap; the wait is in a finally block, so a stop failure still waits. If the child cannot be made to exit, the worker cannot be cancelled.
 
 ## Open questions
 
