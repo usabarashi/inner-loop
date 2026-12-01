@@ -197,6 +197,7 @@ data LogStream
   = AgentStream
   | RunnerStream
   | SystemStream
+  | StderrStream
   deriving stock (Eq, Ord, Show, Enum, Bounded)
 
 data LogLevel
@@ -211,12 +212,14 @@ logStreamToText stream = case stream of
   AgentStream -> "agent"
   RunnerStream -> "runner"
   SystemStream -> "system"
+  StderrStream -> "stderr"
 
 parseLogStream :: Text -> Maybe LogStream
 parseLogStream text = case text of
   "agent" -> Just AgentStream
   "runner" -> Just RunnerStream
   "system" -> Just SystemStream
+  "stderr" -> Just StderrStream
   _ -> Nothing
 
 logLevelToText :: LogLevel -> Text

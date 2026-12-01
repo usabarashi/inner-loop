@@ -2,15 +2,37 @@
 
 module Main (main) where
 
-import Control.Monad (forM_)
+import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Exception (IOException, catch, finally)
+import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
+import Control.Monad (forM_, void)
 import Data.Aeson (eitherDecode, encode)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
+import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Either (isLeft)
+import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.Maybe (fromMaybe)
+import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
+import GHC.Conc (ThreadStatus (..), threadStatus)
+import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
+import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
+import System.FilePath ((</>), takeDirectory)
+import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.IO (createPipe, fdToHandle)
+import System.IO.Error (isDoesNotExistError)
+import System.Posix.Signals (nullSignal, signalProcess)
+import System.Process (callProcess)
+import System.Timeout (timeout)
+import Text.Read (readMaybe)
 import Test.Hspec
 
 main :: IO ()
@@ -144,7 +166,7 @@ main = hspec $ do
         let path = taskLogPath directory sampleTaskId
             first = LogEntry 1 t0 AgentStream InfoLevel "first"
             second = LogEntry 2 t1 RunnerStream InfoLevel "second"
-        mapM_ (appendLogEntry path) [first, second]
+        mapM_ (appendTestLog path) [first, second]
         appendFile path "{\"seq\":3"
         case insertTask sampleTask emptyStore of
           Left err -> expectationFailure (show err)
@@ -158,8 +180,109 @@ main = hspec $ do
                   Right (third, finalStore) -> do
                     logSeq third `shouldBe` 3
                     logsSince sampleTaskId (Just 2) finalStore `shouldBe` Right [third]
-                    appendLogEntry path third
+                    appendTestLog path third
                     readLogEntries path `shouldReturn` Right [first, second, third]
+
+    it "retains only the newest 10,000 entries when loading a long log" $
+      withSystemTempDirectory "inner-loop" $ \directory -> do
+        let path = taskLogPath directory sampleTaskId
+            generated =
+              [ LogEntry number t0 AgentStream InfoLevel (T.pack ("line-" ++ show number))
+              | number <- [1 .. 10001]
+              ]
+        createDirectoryIfMissing True (takeDirectory path)
+        BL.writeFile path (BL8.unlines (map encode generated))
+        fileBefore <- BS.readFile path
+        case insertTask sampleTask emptyStore of
+          Left err -> expectationFailure (show err)
+          Right store -> do
+            loaded <- loadTaskLogs directory sampleTaskId store
+            case loaded of
+              Left err -> expectationFailure (show err)
+              Right loadedStore -> do
+                fileAfter <- BS.readFile path
+                fileAfter `shouldBe` fileBefore
+                case logsFor sampleTaskId loadedStore of
+                  Left err -> expectationFailure (show err)
+                  Right loadedLogs ->
+                    case (loadedLogs, reverse loadedLogs) of
+                      (firstEntry : _, lastEntry : _) -> do
+                        length loadedLogs `shouldBe` 10000
+                        logSeq firstEntry `shouldBe` 2
+                        logSeq lastEntry `shouldBe` 10001
+                        case appendLogMessage sampleTaskId t2 AgentStream InfoLevel "next" loadedStore of
+                          Left err -> expectationFailure (show err)
+                          Right (nextEntry, _) -> logSeq nextEntry `shouldBe` 10002
+                      _ -> expectationFailure "loaded log is empty"
+
+    it "caps in-memory logs on persisted append" $
+      withSystemTempDirectory "inner-loop" $ \directory -> do
+        let path = taskLogPath directory sampleTaskId
+        store <- newTaskStore
+        writer <- newLogWriter
+        let loop number
+              | number > 10001 = pure ()
+              | otherwise = do
+                  result <- appendLogMessageToFile writer path sampleTaskId t0 AgentStream InfoLevel (T.pack (show number)) store
+                  case result of
+                    Left err -> expectationFailure (show err)
+                    Right _ -> loop (number + 1)
+        loop (1 :: Int)
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right logs ->
+            case (logs, reverse logs) of
+              (firstEntry : _, lastEntry : _) -> do
+                length logs `shouldBe` 10000
+                logSeq firstEntry `shouldBe` 2
+                logSeq lastEntry `shouldBe` 10001
+              _ -> expectationFailure "log cap test produced no entries"
+        persisted <- readLogEntries path
+        case persisted of
+          Left err -> expectationFailure (show err)
+          Right entries -> length entries `shouldBe` 10001
+
+    it "does not leave a partial entry after an interrupted append" $
+      withSystemTempDirectory "inner-loop" $ \directory -> do
+        let path = taskLogPath directory sampleTaskId
+        store <- newTaskStore
+        writer <- newLogWriter
+        done <- newEmptyMVar
+        threadId <- forkFinally
+          (void $ appendLogMessageToFile writer path sampleTaskId t0 AgentStream InfoLevel (T.replicate 5000000 "x") store)
+          (\_ -> putMVar done ())
+        threadDelay 1000
+        killThread threadId
+        joined <- timeout 2000000 (takeMVar done)
+        joined `shouldBe` Just ()
+        exists <- doesFileExist path
+        rawBefore <- if exists then BS.readFile path else pure BS.empty
+        entriesBefore <- readLogEntries path
+        case entriesBefore of
+          Left err -> expectationFailure (show err)
+          Right parsedBefore -> do
+            if BS.null rawBefore
+              then length parsedBefore `shouldBe` 0
+              else do
+                BS.isSuffixOf "\n" rawBefore `shouldBe` True
+                case parsedBefore of
+                  [entryBefore] -> rawBefore `shouldBe` BL.toStrict (encode entryBefore <> "\n")
+                  _ -> expectationFailure "interrupted append left an unexpected number of entries"
+            result <- appendLogMessageToFile writer path sampleTaskId t0 AgentStream InfoLevel "next" store
+            case result of
+              Left err -> expectationFailure (show err)
+              Right nextEntry -> do
+                let expected = parsedBefore ++ [nextEntry]
+                logSeq nextEntry `shouldBe` length parsedBefore + 1
+                entriesAfter <- readLogEntries path
+                stored <- readTVarIO store
+                case (entriesAfter, logsFor sampleTaskId stored) of
+                  (Right afterEntries, Right storedLogs) -> do
+                    afterEntries `shouldBe` expected
+                    storedLogs `shouldBe` expected
+                  (Left err, _) -> expectationFailure (show err)
+                  (_, Left err) -> expectationFailure (show err)
 
     it "round-trips JSONL log entries" $
       withSystemTempDirectory "inner-loop" $ \directory -> do
@@ -168,7 +291,7 @@ main = hspec $ do
               [ LogEntry 1 t0 AgentStream InfoLevel "first"
               , LogEntry 2 t1 RunnerStream ErrorLevel "second"
               ]
-        mapM_ (appendLogEntry path) entries
+        mapM_ (appendTestLog path) entries
         readLogEntries path `shouldReturn` Right entries
 
     it "ignores a truncated final JSONL record" $
@@ -178,17 +301,391 @@ main = hspec $ do
               [ LogEntry 1 t0 AgentStream InfoLevel "first"
               , LogEntry 2 t1 RunnerStream InfoLevel "second"
               ]
-        mapM_ (appendLogEntry path) entries
+        mapM_ (appendTestLog path) entries
         appendFile path "{\"seq\":3"
         readLogEntries path `shouldReturn` Right entries
 
     it "rejects malformed JSONL" $
       withSystemTempDirectory "inner-loop" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
-        appendLogEntry path (LogEntry 1 t0 AgentStream InfoLevel "valid")
+        appendTestLog path (LogEntry 1 t0 AgentStream InfoLevel "valid")
         appendFile path "{not json}\n"
         entries <- readLogEntries path
         entries `shouldSatisfy` isLeft
+
+  describe "runner" $ do
+    it "reconciles a running task to cancelled when no live runner exists after restart" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory "exit 0"
+        store <- newTaskStore
+        atomically $ do
+          current <- readTVar store
+          case applyTaskEvent t0 sampleTaskId Dispatch current of
+            Left err -> error (show err)
+            Right dispatched ->
+              case applyTaskEvent t1 sampleTaskId AgentReady dispatched of
+                Left err -> error (show err)
+                Right running -> writeTVar store running
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        cancelTask runner sampleTaskId `shouldReturn` Right ()
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptState attempt `shouldBe` Cancelled
+
+    it "does not wait the grace period when the process group is already gone" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines ["sleep 0.05", "exit 0"]
+        store <- newTaskStore
+        let config = (testRunnerConfig directory fake 5) { runnerTermGraceSeconds = 2 }
+        runner <- newRunner config store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        result <- timeout 1500000 (waitForTerminal store sampleTaskId)
+        result `shouldBe` Just Succeeded
+
+    it "rejects a missing working directory without starting" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory "exit 0"
+        store <- newTaskStore
+        called <- newIORef False
+        let spawn :: RunnerSpawn
+            spawn _ _ _ = writeIORef called True >> pure (Left "spawn should not run")
+            config = (testRunnerConfig directory fake 5) { runnerSpawn = spawn }
+        runner <- newRunner config store
+        let missing = directory </> "missing"
+        result <- launchTask runner sampleTaskId sampleAttemptId missing sampleSpec
+        case result of
+          Left (RunnerInvalidWorkingDirectory path _) -> path `shouldBe` missing
+          other -> expectationFailure (show other)
+        readIORef called `shouldReturn` False
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptState attempt `shouldBe` Queued
+
+    it "rejects a working directory that escapes through a symlink" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let workspace = directory </> "workspace"
+            outside = directory </> "outside"
+            link = workspace </> "link"
+        createDirectory workspace
+        createDirectory outside
+        createDirectoryLink outside link
+        fake <- writeFakePi directory "exit 0"
+        store <- newTaskStore
+        called <- newIORef False
+        let spawn :: RunnerSpawn
+            spawn _ _ _ = writeIORef called True >> pure (Left "spawn should not run")
+            config = (testRunnerConfig directory fake 5) { runnerSpawn = spawn, runnerWorkspaceRoot = workspace }
+        runner <- newRunner config store
+        result <- launchTask runner sampleTaskId sampleAttemptId link sampleSpec
+        case result of
+          Left (RunnerInvalidWorkingDirectory path _) -> path `shouldBe` link
+          other -> expectationFailure (show other)
+        readIORef called `shouldReturn` False
+
+    it "passes the canonical working directory to spawn" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let root = directory </> "workspace"
+            real = root </> "real"
+            link = root </> "link"
+        createDirectoryIfMissing True real
+        createDirectoryLink real link
+        store <- newTaskStore
+        seen <- newIORef Nothing
+        let spawn :: RunnerSpawn
+            spawn _ cwd _ = writeIORef seen (Just cwd) >> pure (Left "stop after recording")
+            config = (testRunnerConfig directory "unused" 5) { runnerSpawn = spawn, runnerWorkspaceRoot = root }
+        runner <- newRunner config store
+        launchTask runner sampleTaskId sampleAttemptId link sampleSpec
+          `shouldReturn` Right ()
+        _ <- waitForTerminal store sampleTaskId
+        canonical <- canonicalizePath real
+        readIORef seen `shouldReturn` Just canonical
+
+    it "logs a spawn failure reason" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        store <- newTaskStore
+        let spawn :: RunnerSpawn
+            spawn _ _ _ = pure (Left "spawn exploded")
+            config = (testRunnerConfig directory "unused" 5) { runnerSpawn = spawn }
+        runner <- newRunner config store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Failed
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right logs ->
+            logs `shouldSatisfy` any (T.isInfixOf "spawn exploded" . logMessage)
+
+    it "does not pass host secrets to the fake Pi" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let secret = "inner-loop-secret-value"
+        fake <- writeFakePi directory $ unlines
+          [ "if [ -n \"$INNER_LOOP_TEST_SECRET\" ]; then echo LEAK; else echo SAFE; fi"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        setEnv "INNER_LOOP_TEST_SECRET" secret
+        (do
+           launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+             `shouldReturn` Right ()
+           state <- waitForTerminal store sampleTaskId
+           state `shouldBe` Succeeded
+           stored <- readTVarIO store
+           case logsFor sampleTaskId stored of
+             Left err -> expectationFailure (show err)
+             Right entries -> do
+               entries `shouldSatisfy` (not . null)
+               entries `shouldSatisfy` any (T.isInfixOf "SAFE" . logMessage)
+               entries `shouldSatisfy` all (not . T.isInfixOf "LEAK" . logMessage)
+          )
+          `finally` unsetEnv "INNER_LOOP_TEST_SECRET"
+
+    it "runs a fake Pi process to success" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "printf '%s\\n' '{\"type\":\"message\"}'"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptExitCode attempt `shouldBe` Just 0
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right entries -> entries `shouldSatisfy` (not . null)
+        persisted <- readLogEntries (taskLogPath (directory </> "logs") sampleTaskId)
+        case persisted of
+          Left err -> expectationFailure (show err)
+          Right entries -> entries `shouldSatisfy` (not . null)
+
+    it "continues the persisted log sequence across a new runner" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let logPath = taskLogPath (directory </> "logs") sampleTaskId
+            first = LogEntry 1 t0 AgentStream InfoLevel "first"
+            second = LogEntry 2 t1 RunnerStream InfoLevel "second"
+        mapM_ (appendTestLog logPath) [first, second]
+        fake <- writeFakePi directory $ unlines
+          [ "printf '%s\\n' '{\"type\":\"message\"}'"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        persisted <- readLogEntries logPath
+        case persisted of
+          Left err -> expectationFailure (show err)
+          Right entries -> map logSeq entries `shouldBe` [1, 2, 3]
+
+    it "accepts invalid UTF-8 in output" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "printf '\\377\\n'"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right logs ->
+            logs `shouldSatisfy` any (T.any (== '\xFFFD') . logMessage)
+
+    it "skips blank lines and keeps UTF-8 at the line limit" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "yes a | tr -d '\\n' | head -c 300000"
+          , "echo"
+          , "yes a | tr -d '\\n' | head -c 65535"
+          , "printf 'あ\\n'"
+          , "echo tail"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right logs -> do
+            let messages = map logMessage logs
+            ("tail" `elem` messages) `shouldBe` True
+            (any (\message -> T.length message == 65536 && T.last message == 'あ') messages)
+              `shouldBe` True
+            (any T.null messages) `shouldBe` False
+
+    it "completes after a delay" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "sleep 0.3"
+          , "printf '%s\\n' '{\"type\":\"message\"}'"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+
+    it "records an abnormal exit" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory "exit 7"
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Failed
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptReason attempt `shouldBe` Just AgentError
+        attemptExitCode attempt `shouldBe` Just 7
+
+    it "cancels a running fake Pi and force-kills a child that ignores SIGTERM" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let ready = directory </> "ready"
+            pidFile = directory </> "child.pid"
+        fake <- writeFakePi directory $ unlines
+          [ "trap '' TERM"
+          , "(trap '' TERM; touch ready; exec sleep 30) &"
+          , "echo $! > child.pid.tmp"
+          , "mv child.pid.tmp child.pid"
+          , "wait"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        _ <- waitForRunning store sampleTaskId
+        waitForFile ready
+        waitForFile pidFile
+        pidText <- readFile pidFile
+        let childPid = readMaybe (takeWhile (/= '\n') pidText) :: Maybe Int
+        childPid `shouldSatisfy` maybe False (const True)
+        cancelTask runner sampleTaskId `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Cancelled
+        case childPid of
+          Just pid -> waitForProcessGone pid
+          Nothing -> pure ()
+
+    it "times out and kills the process group" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let marker = directory </> "timed-out"
+        fake <- writeFakePi directory $ unlines
+          [ "sleep 5"
+          , "touch " ++ marker
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 1) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Failed
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptReason attempt `shouldBe` Just Timeout
+        doesFileExist marker `shouldReturn` False
+
+    it "stops an inherited-stdout child and reuses the slot" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let ready = directory </> "ready"
+            pidFile = directory </> "child.pid"
+        fake <- writeFakePi directory $ unlines
+          [ "if [ -f once ]; then exit 0; fi"
+          , "touch once"
+          , "(trap '' TERM; touch ready; exec sleep 30) &"
+          , "echo $! > child.pid.tmp"
+          , "mv child.pid.tmp child.pid"
+          , "while [ ! -f ready ]; do sleep 0.01; done"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner ((testRunnerConfig directory fake 5) { runnerMaxConcurrency = 1 }) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        waitForFile pidFile
+        waitForFile ready
+        pidText <- readFile pidFile
+        let childPid = readMaybe (takeWhile (/= '\n') pidText) :: Maybe Int
+        childPid `shouldSatisfy` maybe False (const True)
+        firstState <- waitForTerminal store sampleTaskId
+        firstState `shouldBe` Succeeded
+        case childPid of
+          Just pid -> waitForProcessGone pid
+          Nothing -> pure ()
+        insertTaskIO store runnerTask
+        launchTask runner runnerTaskId runnerAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        secondState <- waitForTerminal store runnerTaskId
+        secondState `shouldBe` Succeeded
+
+    it "keeps a completed stdout reader across a stderr timeout" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "(exec 1>/dev/null; touch ready; sleep 30) &"
+          , "printf '%s\\n' '{\"type\":\"message\"}'"
+          , "while [ ! -f ready ]; do sleep 0.01; done"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+
+    it "reaps a blocked reader before the writer closes" $ do
+      (readFd, writeFd) <- createPipe
+      readHandle <- fdToHandle readFd
+      writeHandle <- fdToHandle writeFd
+      done <- newEmptyMVar
+      threadId <- forkFinally
+        (hGetLine readHandle >> pure ())
+        (\result -> void (tryPutMVar done (either (Left . show) (const (Right ())) result)))
+      (do
+         waitUntilBlocked threadId
+         reaped <- timeout 2000000 (reapReader threadId readHandle done)
+         reaped `shouldSatisfy` maybe False (const True)
+         hIsClosed readHandle `shouldReturn` True
+        )
+        `finally` hClose writeHandle
+
+    it "drains heavy output" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "i=0"
+          , "while [ $i -lt 300 ]; do"
+          , "  echo '{\"type\":\"line\"}'"
+          , "  i=$((i+1))"
+          , "done"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right entries -> length entries `shouldSatisfy` (>= 300)
 
 validTransitions :: [(TaskState, TaskEvent, TaskState)]
 validTransitions =
@@ -241,8 +738,128 @@ sampleAttemptId2 = rightOrFail (mkAttemptId "attempt-2")
 sampleClient :: ClientLabel
 sampleClient = rightOrFail (mkClientLabel "test")
 
+runnerTaskId :: TaskId
+runnerTaskId = rightOrFail (mkTaskId "task-2")
+
+runnerAttemptId :: AttemptId
+runnerAttemptId = rightOrFail (mkAttemptId "runner-2")
+
+runnerTask :: Task
+runnerTask = newTask runnerTaskId runnerAttemptId sampleClient t1 sampleSpec
+
+insertTaskIO :: TVar Store -> Task -> IO ()
+insertTaskIO store task =
+  atomically $ do
+    current <- readTVar store
+    case insertTask task current of
+      Left err -> error (show err)
+      Right updated -> writeTVar store updated
+
+sampleSpec :: TaskSpec
+sampleSpec = TaskSpec "fix the tests" Nothing Nothing Nothing
+
 sampleTask :: Task
-sampleTask = newTask sampleTaskId sampleAttemptId sampleClient t0 (TaskSpec "fix the tests" Nothing Nothing Nothing)
+sampleTask = newTask sampleTaskId sampleAttemptId sampleClient t0 sampleSpec
+
+testRunnerConfig :: FilePath -> FilePath -> Int -> RunnerConfig
+testRunnerConfig directory executable timeoutSeconds =
+  RunnerConfig
+    { runnerSpawn = localSpawn executable (const [])
+    , runnerStop = localStop
+    , runnerMaxConcurrency = 2
+    , runnerDefaultTimeoutSeconds = timeoutSeconds
+    , runnerTermGraceSeconds = 0
+    , runnerLogRoot = directory </> "logs"
+    , runnerWorkspaceRoot = directory
+    }
+
+newTaskStore :: IO (TVar Store)
+newTaskStore =
+  case insertTask sampleTask emptyStore of
+    Left err -> error (show err)
+    Right store -> newTVarIO store
+
+appendTestLog :: FilePath -> LogEntry -> IO ()
+appendTestLog path entry = do
+  createDirectoryIfMissing True (takeDirectory path)
+  BL.appendFile path (encode entry <> "\n")
+
+writeFakePi :: FilePath -> String -> IO FilePath
+writeFakePi directory body = do
+  let path = directory </> "fake-pi"
+  writeFile path ("#!/bin/sh\n" ++ body)
+  callProcess "chmod" ["755", path]
+  pure path
+
+waitForTerminal :: TVar Store -> TaskId -> IO TaskState
+waitForTerminal store tid = waitForState store tid isTerminal
+
+waitForRunning :: TVar Store -> TaskId -> IO TaskState
+waitForRunning store tid = waitForState store tid (== Running)
+
+testScale :: IO Int
+testScale = do
+  value <- lookupEnv "INNER_LOOP_TEST_TIMEOUT_SCALE"
+  pure (maybe 1 (max 1 . fromMaybe 1 . readMaybe) value)
+
+waitForState :: TVar Store -> TaskId -> (TaskState -> Bool) -> IO TaskState
+waitForState store tid predicate = do
+  scale <- testScale
+  go (500 * scale)
+  where
+    go 0 = expectationFailure "timed out waiting for task state" >> error "timeout"
+    go remaining = do
+      attempt <- currentAttemptIO store tid
+      if predicate (attemptState attempt)
+        then pure (attemptState attempt)
+        else threadDelay 10000 >> go (remaining - 1)
+
+waitUntilBlocked :: ThreadId -> IO ()
+waitUntilBlocked threadId = go (200 :: Int)
+  where
+    go 0 = expectationFailure "reader did not block" >> error "reader not blocked"
+    go remaining = do
+      status <- threadStatus threadId
+      case status of
+        ThreadBlocked _ -> pure ()
+        ThreadRunning -> threadDelay 5000 >> go (remaining - 1)
+        _ -> expectationFailure "reader ended before blocking" >> error "reader ended"
+
+waitForProcessGone :: Int -> IO ()
+waitForProcessGone pid = do
+  scale <- testScale
+  go (200 * scale)
+  where
+    go 0 = expectationFailure "child process did not exit" >> error "child did not exit"
+    go remaining = do
+      alive <- processAlive pid
+      if alive
+        then threadDelay 10000 >> go (remaining - 1)
+        else pure ()
+
+processAlive :: Int -> IO Bool
+processAlive pid =
+  (signalProcess nullSignal (fromIntegral pid) >> pure True)
+    `catch` \(err :: IOException) -> if isDoesNotExistError err then pure False else ioError err
+
+waitForFile :: FilePath -> IO ()
+waitForFile path = do
+  scale <- testScale
+  go (200 * scale)
+  where
+    go 0 = expectationFailure "timed out waiting for file" >> error "timeout"
+    go remaining = do
+      exists <- doesFileExist path
+      if exists
+        then pure ()
+        else threadDelay 10000 >> go (remaining - 1)
+
+currentAttemptIO :: TVar Store -> TaskId -> IO Attempt
+currentAttemptIO store tid = do
+  stored <- readTVarIO store
+  case getTask tid stored of
+    Left err -> expectationFailure (show err) >> error "task missing"
+    Right task -> pure (currentAttempt task)
 
 appendTwoLogs :: Either StoreError (LogEntry, LogEntry, Store)
 appendTwoLogs = do

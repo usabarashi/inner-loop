@@ -18,11 +18,17 @@ module InnerLoop.Store
   , setAttemptExitCode
   , setChangedFiles
   , taskLogPath
-  , appendLogEntry
+  , LogWriter
+  , newLogWriter
+  , appendLogMessageToFile
   , readLogEntries
   , loadTaskLogs
+  , loadTaskLogsInto
   ) where
 
+import Control.Concurrent.MVar (MVar, newMVar, withMVar)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVar, readTVarIO, writeTVar)
+import Control.Exception (IOException, catch, mask, onException, try)
 import Data.Aeson (eitherDecodeStrict', encode)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
@@ -37,7 +43,8 @@ import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
 import InnerLoop.StateMachine (TaskEvent (..), TransitionError, transition)
 import InnerLoop.Types
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
+import System.IO (IOMode (AppendMode, ReadMode, ReadWriteMode), hFileSize, hFlush, hSetFileSize, withFile)
 import System.FilePath ((</>), takeDirectory)
 
 data Store = Store
@@ -57,6 +64,7 @@ data StoreError
   | StoreTerminalAttempt TaskState
   | StoreAttemptAlreadyExists AttemptId
   | StoreLogOrderError TaskId
+  | StoreLogWriteError FilePath String
   | StoreLogParseError FilePath Int String
   deriving stock (Eq, Show)
 
@@ -69,6 +77,7 @@ storeErrorText err = case err of
   StoreTerminalAttempt taskState -> "cannot update terminal attempt: " <> stateToText taskState
   StoreAttemptAlreadyExists aid -> "attempt already exists: " <> attemptIdText aid
   StoreLogOrderError tid -> "log sequence is not strictly increasing for task: " <> taskIdText tid
+  StoreLogWriteError path message -> "cannot write " <> T.pack path <> ": " <> T.pack message
   StoreLogParseError path lineNo message ->
     "cannot parse " <> T.pack path <> ":" <> T.pack (show lineNo) <> ": " <> T.pack message
 
@@ -95,7 +104,17 @@ appendLogMessage tid timestamp stream level message store = do
           then 1
           else logSeq (Seq.index logs (Seq.length logs - 1)) + 1
       entry = LogEntry nextSeq timestamp stream level message
-  pure (entry, store {storeLogs = Map.insert tid (logs |> entry) (storeLogs store)})
+      appended = logs |> entry
+  pure (entry, store {storeLogs = Map.insert tid (trimLogEntries appended) (storeLogs store)})
+
+maxLogEntriesPerTask :: Int
+maxLogEntriesPerTask = 10000
+
+trimLogEntries :: Seq LogEntry -> Seq LogEntry
+trimLogEntries entries =
+  if Seq.length entries > maxLogEntriesPerTask
+    then Seq.drop (Seq.length entries - maxLogEntriesPerTask) entries
+    else entries
 
 logsFor :: TaskId -> Store -> Either StoreError [LogEntry]
 logsFor tid store = do
@@ -199,10 +218,45 @@ setChangedFiles now tid files store = do
 taskLogPath :: FilePath -> TaskId -> FilePath
 taskLogPath root tid = root </> "tasks" </> T.unpack (taskIdText tid) </> "events.jsonl"
 
-appendLogEntry :: FilePath -> LogEntry -> IO ()
-appendLogEntry path entry = do
+newtype LogWriter = LogWriter (MVar ())
+
+newLogWriter :: IO LogWriter
+newLogWriter = LogWriter <$> newMVar ()
+
+appendLogMessageToFile :: LogWriter -> FilePath -> TaskId -> UTCTime -> LogStream -> LogLevel -> Text -> TVar Store -> IO (Either StoreError LogEntry)
+appendLogMessageToFile (LogWriter lock) path tid timestamp stream level message storeVar =
+  withMVar lock $ \_ -> mask $ \_ -> do
+    store <- readTVarIO storeVar
+    case appendLogMessage tid timestamp stream level message store of
+      Left err -> pure (Left err)
+      Right (entry, _) -> do
+        written <- try (appendLogEntryUnlocked path entry) :: IO (Either IOException ())
+        case written of
+          Left exception -> pure (Left (StoreLogWriteError path (show exception)))
+          Right () -> do
+            atomically $ modifyTVar' storeVar (insertLogEntry tid entry)
+            pure (Right entry)
+
+insertLogEntry :: TaskId -> LogEntry -> Store -> Store
+insertLogEntry tid entry store =
+  let logs = Map.findWithDefault Seq.empty tid (storeLogs store) |> entry
+   in store {storeLogs = Map.insert tid (trimLogEntries logs) (storeLogs store)}
+
+appendLogEntryUnlocked :: FilePath -> LogEntry -> IO ()
+appendLogEntryUnlocked path entry = mask $ \restore -> do
   createDirectoryIfMissing True (takeDirectory path)
-  BL.appendFile path (encode entry <> "\n")
+  let bytes = encode entry <> "\n"
+  exists <- doesFileExist path
+  size <- if exists then withFile path ReadMode hFileSize else pure 0
+  let rollback =
+        if exists
+          then ignoreIOException $ withFile path ReadWriteMode $ \handle -> hSetFileSize handle size
+          else ignoreIOException (removeFile path)
+  restore (withFile path AppendMode $ \handle -> BL.hPut handle bytes >> hFlush handle)
+    `onException` rollback
+
+ignoreIOException :: IO () -> IO ()
+ignoreIOException action = action `catch` \(_ :: IOException) -> pure ()
 
 readLogEntries :: FilePath -> IO (Either StoreError [LogEntry])
 readLogEntries path = do
@@ -246,7 +300,9 @@ repairLogTail path = do
                   Just index -> (BL.take (index + 1) content, BL.drop (index + 1) content)
           case eitherDecodeStrict' (BL.toStrict lastLine) :: Either String LogEntry of
             Right _ -> BL.appendFile path "\n" >> pure (Right ())
-            Left _ -> BL.writeFile path prefix >> pure (Right ())
+            Left _ -> do
+              withFile path ReadWriteMode $ \handle -> hSetFileSize handle (fromIntegral (BL.length prefix))
+              pure (Right ())
 
 loadTaskLogs :: FilePath -> TaskId -> Store -> IO (Either StoreError Store)
 loadTaskLogs root tid store = do
@@ -260,7 +316,34 @@ loadTaskLogs root tid store = do
     _ <- getTask tid store
     parsed <- entries
     validateLogOrder tid parsed
-    pure store {storeLogs = Map.insert tid (fromList parsed) (storeLogs store)}
+    setTaskLogs tid parsed store
+
+loadTaskLogsInto :: LogWriter -> FilePath -> TaskId -> TVar Store -> IO (Either StoreError ())
+loadTaskLogsInto (LogWriter lock) root tid storeVar =
+  withMVar lock $ \_ -> do
+    let path = taskLogPath root tid
+    repaired <- repairLogTail path
+    entries <-
+      case repaired of
+        Left err -> pure (Left err)
+        Right () -> readLogEntries path
+    case entries of
+      Left err -> pure (Left err)
+      Right parsed ->
+        case validateLogOrder tid parsed of
+          Left err -> pure (Left err)
+          Right () ->
+            atomically $ do
+              store <- readTVar storeVar
+              case setTaskLogs tid parsed store of
+                Left err -> pure (Left err)
+                Right updated -> writeTVar storeVar updated >> pure (Right ())
+
+setTaskLogs :: TaskId -> [LogEntry] -> Store -> Either StoreError Store
+setTaskLogs tid entries store = do
+  _ <- getTask tid store
+  let kept = drop (max 0 (length entries - maxLogEntriesPerTask)) entries
+  pure store {storeLogs = Map.insert tid (fromList kept) (storeLogs store)}
 
 validateLogOrder :: TaskId -> [LogEntry] -> Either StoreError ()
 validateLogOrder tid entries =

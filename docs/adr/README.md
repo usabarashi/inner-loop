@@ -23,8 +23,9 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0002](./0002-http-mcp-contract.md) | HTTP API and MCP contract | Proposed | Pre-holiday / (a) |
 | [0003](./0003-build-toolchain.md) | Build and toolchain | Proposed | Pre-holiday / (a) |
 | [0004](./0004-github-token-and-resource-defaults.md) | GitHub token and resource defaults | Proposed | Pre-holiday / (b)(d) |
+| [0005](./0005-pi-invocation.md) | Pi invocation contract | Proposed | (a) / M1-0 |
 
-Add 0005 and later when a phase needs them.
+Add 0006 and later when a phase needs them.
 
 ## Template
 
