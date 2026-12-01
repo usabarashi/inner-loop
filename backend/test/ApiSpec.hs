@@ -5,6 +5,7 @@ module Main (main) where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
+import Data.Aeson.Types (Result (..), fromJSON)
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
@@ -158,6 +159,30 @@ spec = describe "HTTP API" $ do
     case tasks of
       [task] -> attemptState (currentAttempt task) `shouldBe` Failed
       _ -> expectationFailure "expected exactly one task"
+
+  it "keeps the newest recent_logs when the response cap trims" $ withApi $ \env -> do
+    started <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody started
+    _ <- waitForTerminal env tid
+    now <- getCurrentTime
+    let message = T.replicate 30000 "x"
+    atomically $ modifyTVar' (envStore env) $ \store ->
+      case foldl
+        (\current _ ->
+           case appendLogMessage tid now RunnerStream InfoLevel message current of
+             Right (_, updated) -> updated
+             Left err -> error (show err))
+        store
+        [1 .. 50 :: Int] of
+        updated -> updated
+    status <- getTaskStatus env tid
+    retained <- logsFor tid <$> readTVarIO (envStore env)
+    let recentSeqs = recentLogSeqs status
+    case retained of
+      Left err -> expectationFailure (show err)
+      Right entries -> do
+        recentSeqs `shouldSatisfy` (not . null)
+        last recentSeqs `shouldBe` logSeq (last entries)
 
   it "rejects an out-of-range log limit" $ withApi $ \env -> do
     started <- startTask env (object ["prompt" .= ("hello" :: Text)])
@@ -417,6 +442,16 @@ waitForFile path = go (100 :: Int)
     go attempts = do
       exists <- doesFileExist path
       if exists then pure () else threadDelay 50000 >> go (attempts - 1)
+
+recentLogSeqs :: Value -> [Int]
+recentLogSeqs (Object objectValue) =
+  case KM.lookup "recent_logs" objectValue of
+    Just value ->
+      case fromJSON value of
+        Success entries -> map logSeq entries
+        Error _ -> []
+    Nothing -> []
+recentLogSeqs _ = []
 
 stateOf :: BL.ByteString -> Maybe Text
 stateOf body =
