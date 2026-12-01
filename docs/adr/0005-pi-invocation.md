@@ -24,7 +24,8 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 - Invoke Pi once per task with `--mode json`, an explicit `--model` (task override or the default), `--`, and the prompt.
 - Do not pass `--no-session`. Use Pi's default session storage for now. A per-task session directory and the import/export format are deferred to phase (e).
 - Store stdout and stderr as raw JSONL log lines. Parsing Pi events into steps and structured results is deferred until the real event contract is observed in M1-0.
-- Treat a non-zero exit code as failure. Treat exit code 0 plus a final assistant message as the success candidate; do not infer success from `agent_settled` alone.
+- Rule (decision): success requires exit code 0 and a final assistant message; `agent_settled` alone is not success.
+- M1-0 implementation gap: the current runner treats exit code 0 as the success candidate until the final-message event is verified.
 - Pass only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, and `TMPDIR` to the task process. Do not inherit the API server's full environment.
 - Set UTF-8 on the child's stdout and stderr handles.
 - Let the runner own timeout, cancellation, process-group cleanup, and the concurrency limit.

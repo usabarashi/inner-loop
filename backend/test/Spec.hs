@@ -2,8 +2,8 @@
 
 module Main (main) where
 
-import Control.Concurrent (ThreadId, forkFinally, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, tryPutMVar)
+import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Exception (finally)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void)
@@ -161,7 +161,7 @@ main = hspec $ do
         let path = taskLogPath directory sampleTaskId
             first = LogEntry 1 t0 AgentStream InfoLevel "first"
             second = LogEntry 2 t1 RunnerStream InfoLevel "second"
-        mapM_ (appendLogEntry path) [first, second]
+        mapM_ (appendTestLog path) [first, second]
         appendFile path "{\"seq\":3"
         case insertTask sampleTask emptyStore of
           Left err -> expectationFailure (show err)
@@ -175,7 +175,7 @@ main = hspec $ do
                   Right (third, finalStore) -> do
                     logSeq third `shouldBe` 3
                     logsSince sampleTaskId (Just 2) finalStore `shouldBe` Right [third]
-                    appendLogEntry path third
+                    appendTestLog path third
                     readLogEntries path `shouldReturn` Right [first, second, third]
 
     it "retains only the newest 10,000 entries when loading a long log" $
@@ -210,6 +210,75 @@ main = hspec $ do
                           Right (nextEntry, _) -> logSeq nextEntry `shouldBe` 10002
                       _ -> expectationFailure "loaded log is empty"
 
+    it "caps in-memory logs on persisted append" $
+      withSystemTempDirectory "inner-loop" $ \directory -> do
+        let path = taskLogPath directory sampleTaskId
+        store <- newTaskStore
+        lock <- newMVar ()
+        let loop number
+              | number > 10001 = pure ()
+              | otherwise = do
+                  result <- appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel (T.pack (show number)) store lock
+                  case result of
+                    Left err -> expectationFailure (show err)
+                    Right _ -> loop (number + 1)
+        loop (1 :: Int)
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right logs ->
+            case (logs, reverse logs) of
+              (firstEntry : _, lastEntry : _) -> do
+                length logs `shouldBe` 10000
+                logSeq firstEntry `shouldBe` 2
+                logSeq lastEntry `shouldBe` 10001
+              _ -> expectationFailure "log cap test produced no entries"
+        persisted <- readLogEntries path
+        case persisted of
+          Left err -> expectationFailure (show err)
+          Right entries -> length entries `shouldBe` 10001
+
+    it "does not leave a partial entry after an interrupted append" $
+      withSystemTempDirectory "inner-loop" $ \directory -> do
+        let path = taskLogPath directory sampleTaskId
+        store <- newTaskStore
+        lock <- newMVar ()
+        done <- newEmptyMVar
+        threadId <- forkFinally
+          (void $ appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel (T.replicate 5000000 "x") store lock)
+          (\_ -> putMVar done ())
+        threadDelay 1000
+        killThread threadId
+        joined <- timeout 2000000 (takeMVar done)
+        joined `shouldBe` Just ()
+        exists <- doesFileExist path
+        rawBefore <- if exists then BS.readFile path else pure BS.empty
+        entriesBefore <- readLogEntries path
+        case entriesBefore of
+          Left err -> expectationFailure (show err)
+          Right parsedBefore -> do
+            if BS.null rawBefore
+              then length parsedBefore `shouldBe` 0
+              else do
+                BS.isSuffixOf "\n" rawBefore `shouldBe` True
+                case parsedBefore of
+                  [entryBefore] -> rawBefore `shouldBe` BL.toStrict (encode entryBefore <> "\n")
+                  _ -> expectationFailure "interrupted append left an unexpected number of entries"
+            result <- appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel "next" store lock
+            case result of
+              Left err -> expectationFailure (show err)
+              Right nextEntry -> do
+                let expected = parsedBefore ++ [nextEntry]
+                logSeq nextEntry `shouldBe` length parsedBefore + 1
+                entriesAfter <- readLogEntries path
+                stored <- readTVarIO store
+                case (entriesAfter, logsFor sampleTaskId stored) of
+                  (Right afterEntries, Right storedLogs) -> do
+                    afterEntries `shouldBe` expected
+                    storedLogs `shouldBe` expected
+                  (Left err, _) -> expectationFailure (show err)
+                  (_, Left err) -> expectationFailure (show err)
+
     it "round-trips JSONL log entries" $
       withSystemTempDirectory "inner-loop" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
@@ -217,7 +286,7 @@ main = hspec $ do
               [ LogEntry 1 t0 AgentStream InfoLevel "first"
               , LogEntry 2 t1 RunnerStream ErrorLevel "second"
               ]
-        mapM_ (appendLogEntry path) entries
+        mapM_ (appendTestLog path) entries
         readLogEntries path `shouldReturn` Right entries
 
     it "ignores a truncated final JSONL record" $
@@ -227,19 +296,30 @@ main = hspec $ do
               [ LogEntry 1 t0 AgentStream InfoLevel "first"
               , LogEntry 2 t1 RunnerStream InfoLevel "second"
               ]
-        mapM_ (appendLogEntry path) entries
+        mapM_ (appendTestLog path) entries
         appendFile path "{\"seq\":3"
         readLogEntries path `shouldReturn` Right entries
 
     it "rejects malformed JSONL" $
       withSystemTempDirectory "inner-loop" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
-        appendLogEntry path (LogEntry 1 t0 AgentStream InfoLevel "valid")
+        appendTestLog path (LogEntry 1 t0 AgentStream InfoLevel "valid")
         appendFile path "{not json}\n"
         entries <- readLogEntries path
         entries `shouldSatisfy` isLeft
 
   describe "runner" $ do
+    it "does not wait the grace period when the process group is already gone" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines ["sleep 0.05", "exit 0"]
+        store <- newTaskStore
+        let config = (testRunnerConfig directory fake 5) { runnerTermGraceSeconds = 2 }
+        runner <- newRunner config store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        result <- timeout 1500000 (waitForTerminal store sampleTaskId)
+        result `shouldBe` Just Succeeded
+
     it "does not pass host secrets to the fake Pi" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         let secret = "inner-loop-secret-value"
@@ -291,7 +371,7 @@ main = hspec $ do
         let logPath = taskLogPath (directory </> "logs") sampleTaskId
             first = LogEntry 1 t0 AgentStream InfoLevel "first"
             second = LogEntry 2 t1 RunnerStream InfoLevel "second"
-        mapM_ (appendLogEntry logPath) [first, second]
+        mapM_ (appendTestLog logPath) [first, second]
         fake <- writeFakePi directory $ unlines
           [ "printf '%s\\n' '{\"type\":\"message\"}'"
           , "exit 0"
@@ -306,6 +386,50 @@ main = hspec $ do
         case persisted of
           Left err -> expectationFailure (show err)
           Right entries -> map logSeq entries `shouldBe` [1, 2, 3]
+
+    it "accepts invalid UTF-8 in output" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "printf '\\377\\n'"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right logs ->
+            logs `shouldSatisfy` any (T.any (== '\xFFFD') . logMessage)
+
+    it "skips blank lines and keeps UTF-8 at the line limit" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "yes a | tr -d '\\n' | head -c 300000"
+          , "echo"
+          , "yes a | tr -d '\\n' | head -c 65535"
+          , "printf 'あ\\n'"
+          , "echo tail"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right logs -> do
+            let messages = map logMessage logs
+            ("tail" `elem` messages) `shouldBe` True
+            (any (\message -> T.length message == 65536 && T.last message == 'あ') messages)
+              `shouldBe` True
+            (any T.null messages) `shouldBe` False
 
     it "completes after a delay" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
@@ -384,7 +508,11 @@ main = hspec $ do
         launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
           `shouldReturn` Right ()
         firstState <- waitForTerminal store sampleTaskId
-        firstState `shouldBe` Succeeded
+        if firstState == Failed
+          then do
+            attempt <- currentAttemptIO store sampleTaskId
+            expectationFailure ("first task failed: " ++ show (attemptReason attempt))
+          else firstState `shouldBe` Succeeded
         insertTaskIO store runnerTask
         launchTask runner runnerTaskId runnerAttemptId directory sampleSpec
           `shouldReturn` Right ()
@@ -533,6 +661,11 @@ newTaskStore =
   case insertTask sampleTask emptyStore of
     Left err -> error (show err)
     Right store -> newTVarIO store
+
+appendTestLog :: FilePath -> LogEntry -> IO ()
+appendTestLog path entry = do
+  lock <- newMVar ()
+  appendLogEntry lock path entry
 
 writeFakePi :: FilePath -> String -> IO FilePath
 writeFakePi directory body = do

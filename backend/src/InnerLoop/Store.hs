@@ -27,7 +27,7 @@ module InnerLoop.Store
 
 import Control.Concurrent.MVar (MVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVar, readTVarIO, writeTVar)
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, catch, mask, onException, try)
 import Data.Aeson (eitherDecodeStrict', encode)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
@@ -42,7 +42,8 @@ import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
 import InnerLoop.StateMachine (TaskEvent (..), TransitionError, transition)
 import InnerLoop.Types
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
+import System.IO (IOMode (AppendMode, ReadMode, ReadWriteMode), hFileSize, hFlush, hSetFileSize, withFile)
 import System.FilePath ((</>), takeDirectory)
 
 data Store = Store
@@ -103,14 +104,16 @@ appendLogMessage tid timestamp stream level message store = do
           else logSeq (Seq.index logs (Seq.length logs - 1)) + 1
       entry = LogEntry nextSeq timestamp stream level message
       appended = logs |> entry
-      trimmed =
-        if Seq.length appended > maxLogEntriesPerTask
-          then Seq.drop (Seq.length appended - maxLogEntriesPerTask) appended
-          else appended
-  pure (entry, store {storeLogs = Map.insert tid trimmed (storeLogs store)})
+  pure (entry, store {storeLogs = Map.insert tid (trimLogEntries appended) (storeLogs store)})
 
 maxLogEntriesPerTask :: Int
 maxLogEntriesPerTask = 10000
+
+trimLogEntries :: Seq LogEntry -> Seq LogEntry
+trimLogEntries entries =
+  if Seq.length entries > maxLogEntriesPerTask
+    then Seq.drop (Seq.length entries - maxLogEntriesPerTask) entries
+    else entries
 
 logsFor :: TaskId -> Store -> Either StoreError [LogEntry]
 logsFor tid store = do
@@ -216,12 +219,12 @@ taskLogPath root tid = root </> "tasks" </> T.unpack (taskIdText tid) </> "event
 
 appendLogMessageToFile :: FilePath -> TaskId -> UTCTime -> LogStream -> LogLevel -> Text -> TVar Store -> MVar () -> IO (Either StoreError LogEntry)
 appendLogMessageToFile path tid timestamp stream level message storeVar lock =
-  withMVar lock $ \_ -> do
+  withMVar lock $ \_ -> mask $ \_ -> do
     store <- readTVarIO storeVar
     case appendLogMessage tid timestamp stream level message store of
       Left err -> pure (Left err)
       Right (entry, _) -> do
-        written <- try (appendLogEntry path entry) :: IO (Either IOException ())
+        written <- try (appendLogEntryUnlocked path entry) :: IO (Either IOException ())
         case written of
           Left exception -> pure (Left (StoreLogWriteError path (show exception)))
           Right () -> do
@@ -230,12 +233,27 @@ appendLogMessageToFile path tid timestamp stream level message storeVar lock =
 
 insertLogEntry :: TaskId -> LogEntry -> Store -> Store
 insertLogEntry tid entry store =
-  store {storeLogs = Map.insert tid (Map.findWithDefault Seq.empty tid (storeLogs store) |> entry) (storeLogs store)}
+  let logs = Map.findWithDefault Seq.empty tid (storeLogs store) |> entry
+   in store {storeLogs = Map.insert tid (trimLogEntries logs) (storeLogs store)}
 
-appendLogEntry :: FilePath -> LogEntry -> IO ()
-appendLogEntry path entry = do
+appendLogEntry :: MVar () -> FilePath -> LogEntry -> IO ()
+appendLogEntry lock path entry = withMVar lock $ \_ -> appendLogEntryUnlocked path entry
+
+appendLogEntryUnlocked :: FilePath -> LogEntry -> IO ()
+appendLogEntryUnlocked path entry = mask $ \restore -> do
   createDirectoryIfMissing True (takeDirectory path)
-  BL.appendFile path (encode entry <> "\n")
+  let bytes = encode entry <> "\n"
+  exists <- doesFileExist path
+  size <- if exists then withFile path ReadMode hFileSize else pure 0
+  let rollback =
+        if exists
+          then ignoreIOException $ withFile path ReadWriteMode $ \handle -> hSetFileSize handle size
+          else ignoreIOException (removeFile path)
+  restore (withFile path AppendMode $ \handle -> BL.hPut handle bytes >> hFlush handle)
+    `onException` rollback
+
+ignoreIOException :: IO () -> IO ()
+ignoreIOException action = action `catch` \(_ :: IOException) -> pure ()
 
 readLogEntries :: FilePath -> IO (Either StoreError [LogEntry])
 readLogEntries path = do
@@ -279,7 +297,9 @@ repairLogTail path = do
                   Just index -> (BL.take (index + 1) content, BL.drop (index + 1) content)
           case eitherDecodeStrict' (BL.toStrict lastLine) :: Either String LogEntry of
             Right _ -> BL.appendFile path "\n" >> pure (Right ())
-            Left _ -> BL.writeFile path prefix >> pure (Right ())
+            Left _ -> do
+              withFile path ReadWriteMode $ \handle -> hSetFileSize handle (fromIntegral (BL.length prefix))
+              pure (Right ())
 
 loadTaskLogs :: FilePath -> TaskId -> Store -> IO (Either StoreError Store)
 loadTaskLogs root tid store = do

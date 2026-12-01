@@ -20,18 +20,22 @@ import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM
 import Control.Exception (IOException, SomeException, bracket_, catch, finally, try)
 import Control.Monad (void)
+import qualified Data.ByteString as BS
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Text.Encoding (decodeUtf8With)
+import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.IO (Handle, hClose, hGetLine, hIsEOF, hSetEncoding, utf8)
-import System.IO.Error (isEOFError)
+import System.IO (Handle, hClose, hSetBinaryMode)
+import System.IO.Error (isDoesNotExistError, isEOFError)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CPid)
 import System.Process
@@ -84,7 +88,21 @@ defaultPiModel :: String
 defaultPiModel = "opencode-go/deepseek-v4.1-flash"
 
 allowedEnvironmentKeys :: [String]
-allowedEnvironmentKeys = ["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"]
+allowedEnvironmentKeys =
+  [ "PATH"
+  , "HOME"
+  , "LANG"
+  , "LC_ALL"
+  , "LC_CTYPE"
+  , "TZ"
+  , "TMPDIR"
+  , "XDG_CONFIG_HOME"
+  , "XDG_CACHE_HOME"
+  , "XDG_DATA_HOME"
+  , "XDG_STATE_HOME"
+  , "SSL_CERT_FILE"
+  , "SSL_CERT_DIR"
+  ]
 
 safeEnvironment :: IO [(String, String)]
 safeEnvironment = filter (\(key, _) -> key `elem` allowedEnvironmentKeys) <$> getEnvironment
@@ -200,8 +218,8 @@ runStarted runner tid cwd spec cancelVar = do
           void $ applyEvent runner failureTime tid (Fail StartupError)
         Right (_, Just outHandle, Just errHandle, processHandle) -> do
           groupId <- getPid processHandle
-          hSetEncoding outHandle utf8
-          hSetEncoding errHandle utf8
+          hSetBinaryMode outHandle True
+          hSetBinaryMode errHandle True
           atomically $ modifyTVar' (runnerProcesses runner) (Map.insert tid processHandle)
           outDone <- newEmptyMVar
           errDone <- newEmptyMVar
@@ -216,7 +234,7 @@ runStarted runner tid cwd spec cancelVar = do
             Left _ -> do
               killProcessGroup runner groupId processHandle
               void $ waitForProcess processHandle
-              _ <- waitReaders runner groupId processHandle outThread errThread outHandle errHandle outDone errDone
+              _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
               state <- currentState runner tid
               case state of
                 Just Cancelling -> do
@@ -238,32 +256,32 @@ runStarted runner tid cwd spec cancelVar = do
                 Nothing -> do
                   killProcessGroup runner groupId processHandle
                   void $ waitForProcess processHandle
-                  _ <- waitReaders runner groupId processHandle outThread errThread outHandle errHandle outDone errDone
+                  _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
                   failureTime <- getCurrentTime
                   void $ applyEvent runner failureTime tid (Fail Timeout)
                 Just CancelRequested -> do
                   killProcessGroup runner groupId processHandle
                   void $ waitForProcess processHandle
-                  _ <- waitReaders runner groupId processHandle outThread errThread outHandle errHandle outDone errDone
+                  _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
                   finishTime <- getCurrentTime
                   void $ applyEvent runner finishTime tid TeardownComplete
                 Just (ReaderFailed _) -> do
                   killProcessGroup runner groupId processHandle
                   void $ waitForProcess processHandle
-                  _ <- waitReaders runner groupId processHandle outThread errThread outHandle errHandle outDone errDone
+                  _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
                   failureTime <- getCurrentTime
                   void $ applyEvent runner failureTime tid (Fail InternalError)
                 Just (ProcessExited ExitSuccess) -> do
-                  killProcessGroupImmediate groupId processHandle
-                  readers <- waitReaders runner groupId processHandle outThread errThread outHandle errHandle outDone errDone
+                  killProcessGroup runner groupId processHandle
+                  readers <- waitReaders outThread errThread outHandle errHandle outDone errDone
                   recordExitCode runner tid 0
                   finishTime <- getCurrentTime
                   case readers of
                     Right () -> finishSuccess runner tid finishTime
                     Left _ -> void $ applyEvent runner finishTime tid (Fail InternalError)
                 Just (ProcessExited (ExitFailure code)) -> do
-                  killProcessGroupImmediate groupId processHandle
-                  _ <- waitReaders runner groupId processHandle outThread errThread outHandle errHandle outDone errDone
+                  killProcessGroup runner groupId processHandle
+                  _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
                   recordExitCode runner tid code
                   finishTime <- getCurrentTime
                   finishFailure runner tid finishTime
@@ -335,28 +353,49 @@ applyEvent runner now tid event =
       Right updated -> writeTVar (runnerStore runner) updated >> pure (Right ())
 
 readLogs :: Runner -> TaskId -> LogStream -> Handle -> IO (Either String ())
-readLogs runner tid stream handle =
-  (loop `catch` handleIOException) `finally` hClose handle
+readLogs runner tid stream handle = do
+  bufferRef <- newIORef BS.empty
+  (loop bufferRef `catch` handleIOException) `finally` hClose handle
   where
-    loop = do
-      eof <- hIsEOF handle
-      if eof
-        then pure (Right ())
-        else do
-          line <- hGetLine handle
-          if null line
-            then loop
-            else do
+    loop bufferRef = do
+      line <- readBoundedLine handle (maxLogLineChars * 4) bufferRef
+      case line of
+        Nothing -> pure (Right ())
+        Just bytes
+          | BS.null bytes -> loop bufferRef
+          | otherwise -> do
               now <- getCurrentTime
-              appended <- appendLog runner tid now stream (T.pack line)
+              appended <- appendLog runner tid now stream (decodeUtf8With lenientDecode bytes)
               case appended of
                 Left err -> pure (Left err)
-                Right () -> loop
+                Right () -> loop bufferRef
 
     handleIOException :: IOException -> IO (Either String ())
     handleIOException exception
       | isEOFError exception = pure (Right ())
       | otherwise = pure (Left (show exception))
+
+readBoundedLine :: Handle -> Int -> IORef BS.ByteString -> IO (Maybe BS.ByteString)
+readBoundedLine handle maxBytes bufferRef = go BS.empty
+  where
+    go accumulated = do
+      buffer <- readIORef bufferRef
+      let (line, rest) = BS.break (== 10) buffer
+      if not (BS.null rest)
+        then do
+          writeIORef bufferRef (BS.drop 1 rest)
+          pure (Just (BS.take maxBytes (accumulated <> line)))
+        else do
+          let room = max 0 (maxBytes - BS.length accumulated)
+              kept = BS.take room line
+              next = accumulated <> kept
+          writeIORef bufferRef BS.empty
+          chunk <- BS.hGetSome handle 4096
+          if BS.null chunk
+            then pure (if BS.null next then Nothing else Just next)
+            else do
+              writeIORef bufferRef chunk
+              go next
 
 appendLog :: Runner -> TaskId -> UTCTime -> LogStream -> Text -> IO (Either String ())
 appendLog runner tid now stream message = do
@@ -386,15 +425,13 @@ killProcessGroup runner groupId processHandle =
   case groupId of
     Nothing -> ignoreException (terminateProcess processHandle)
     Just pid -> do
-      ignoreException (signalProcess sigTERM (negate pid))
-      threadDelay (max 0 (runnerTermGraceSeconds (runnerConfig runner)) * 1000000)
-      ignoreException (signalProcess sigKILL (negate pid))
+      sent <- try (signalProcess sigTERM (negate pid)) :: IO (Either IOError ())
+      case sent of
+        Left err | isDoesNotExistError err -> pure ()
+        _ -> do
+          threadDelay (max 0 (runnerTermGraceSeconds (runnerConfig runner)) * 1000000)
+          ignoreException (signalProcess sigKILL (negate pid))
 
-killProcessGroupImmediate :: Maybe CPid -> ProcessHandle -> IO ()
-killProcessGroupImmediate groupId processHandle =
-  case groupId of
-    Nothing -> ignoreException (terminateProcess processHandle)
-    Just pid -> ignoreException (signalProcess sigKILL (negate pid))
 
 ignoreException :: IO () -> IO ()
 ignoreException action = action `catch` \(_ :: SomeException) -> pure ()
@@ -410,13 +447,12 @@ notifyReader failureVar done result = do
     Left message -> atomically (void (tryPutTMVar failureVar message))
     Right () -> pure ()
 
-waitReaders :: Runner -> Maybe CPid -> ProcessHandle -> ThreadId -> ThreadId -> Handle -> Handle -> MVar (Either String ()) -> MVar (Either String ()) -> IO (Either String ())
-waitReaders runner groupId processHandle outThread errThread outHandle errHandle outDone errDone = do
+waitReaders :: ThreadId -> ThreadId -> Handle -> Handle -> MVar (Either String ()) -> MVar (Either String ()) -> IO (Either String ())
+waitReaders outThread errThread outHandle errHandle outDone errDone = do
   result <- timeout readerTimeoutMicros (collect outDone errDone)
   case result of
     Just value -> pure value
     Nothing -> do
-      killProcessGroup runner groupId processHandle
       second <- timeout readerTimeoutMicros (collect outDone errDone)
       case second of
         Just value -> pure value
