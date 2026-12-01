@@ -21,7 +21,7 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
-import System.Directory (createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist)
+import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist)
 import System.Environment (setEnv, unsetEnv)
 import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, hGetLine, hIsClosed)
@@ -218,10 +218,11 @@ main = hspec $ do
       withSystemTempDirectory "inner-loop" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
         store <- newTaskStore
+        writer <- newLogWriter
         let loop number
               | number > 10001 = pure ()
               | otherwise = do
-                  result <- appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel (T.pack (show number)) store
+                  result <- appendLogMessageToFile writer path sampleTaskId t0 AgentStream InfoLevel (T.pack (show number)) store
                   case result of
                     Left err -> expectationFailure (show err)
                     Right _ -> loop (number + 1)
@@ -245,9 +246,10 @@ main = hspec $ do
       withSystemTempDirectory "inner-loop" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
         store <- newTaskStore
+        writer <- newLogWriter
         done <- newEmptyMVar
         threadId <- forkFinally
-          (void $ appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel (T.replicate 5000000 "x") store)
+          (void $ appendLogMessageToFile writer path sampleTaskId t0 AgentStream InfoLevel (T.replicate 5000000 "x") store)
           (\_ -> putMVar done ())
         threadDelay 1000
         killThread threadId
@@ -266,7 +268,7 @@ main = hspec $ do
                 case parsedBefore of
                   [entryBefore] -> rawBefore `shouldBe` BL.toStrict (encode entryBefore <> "\n")
                   _ -> expectationFailure "interrupted append left an unexpected number of entries"
-            result <- appendLogMessageToFile path sampleTaskId t0 AgentStream InfoLevel "next" store
+            result <- appendLogMessageToFile writer path sampleTaskId t0 AgentStream InfoLevel "next" store
             case result of
               Left err -> expectationFailure (show err)
               Right nextEntry -> do
@@ -377,6 +379,42 @@ main = hspec $ do
           Left (RunnerInvalidWorkingDirectory path _) -> path `shouldBe` link
           other -> expectationFailure (show other)
         readIORef called `shouldReturn` False
+
+    it "passes the canonical working directory to spawn" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        let root = directory </> "workspace"
+            real = root </> "real"
+            link = root </> "link"
+        createDirectoryIfMissing True real
+        createDirectoryLink real link
+        store <- newTaskStore
+        seen <- newIORef Nothing
+        let spawn :: RunnerSpawn
+            spawn _ cwd _ = writeIORef seen (Just cwd) >> pure (Left "stop after recording")
+            config = (testRunnerConfig directory "unused" 5) { runnerSpawn = spawn, runnerWorkspaceRoot = root }
+        runner <- newRunner config store
+        launchTask runner sampleTaskId sampleAttemptId link sampleSpec
+          `shouldReturn` Right ()
+        _ <- waitForTerminal store sampleTaskId
+        canonical <- canonicalizePath real
+        readIORef seen `shouldReturn` Just canonical
+
+    it "logs a spawn failure reason" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        store <- newTaskStore
+        let spawn :: RunnerSpawn
+            spawn _ _ _ = pure (Left "spawn exploded")
+            config = (testRunnerConfig directory "unused" 5) { runnerSpawn = spawn }
+        runner <- newRunner config store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Failed
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right logs ->
+            logs `shouldSatisfy` any (T.isInfixOf "spawn exploded" . logMessage)
 
     it "does not pass host secrets to the fake Pi" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
@@ -716,6 +754,7 @@ testRunnerConfig :: FilePath -> FilePath -> Int -> RunnerConfig
 testRunnerConfig directory executable timeoutSeconds =
   RunnerConfig
     { runnerSpawn = localSpawn executable (const [])
+    , runnerStop = localStop
     , runnerMaxConcurrency = 2
     , runnerDefaultTimeoutSeconds = timeoutSeconds
     , runnerTermGraceSeconds = 0

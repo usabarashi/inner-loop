@@ -18,13 +18,15 @@ module InnerLoop.Store
   , setAttemptExitCode
   , setChangedFiles
   , taskLogPath
+  , LogWriter
+  , newLogWriter
   , appendLogMessageToFile
   , readLogEntries
   , loadTaskLogs
   , loadTaskLogsInto
   ) where
 
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
+import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVar, readTVarIO, writeTVar)
 import Control.Exception (IOException, catch, mask, onException, try)
 import Data.Aeson (eitherDecodeStrict', encode)
@@ -43,7 +45,6 @@ import InnerLoop.StateMachine (TaskEvent (..), TransitionError, transition)
 import InnerLoop.Types
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
 import System.IO (IOMode (AppendMode, ReadMode, ReadWriteMode), hFileSize, hFlush, hSetFileSize, withFile)
-import System.IO.Unsafe (unsafePerformIO)
 import System.FilePath ((</>), takeDirectory)
 
 data Store = Store
@@ -217,23 +218,14 @@ setChangedFiles now tid files store = do
 taskLogPath :: FilePath -> TaskId -> FilePath
 taskLogPath root tid = root </> "tasks" </> T.unpack (taskIdText tid) </> "events.jsonl"
 
-{-# NOINLINE logLocks #-}
-logLocks :: MVar (Map.Map FilePath (MVar ()))
-logLocks = unsafePerformIO (newMVar Map.empty)
+newtype LogWriter = LogWriter (MVar ())
 
-withLogPathLock :: FilePath -> IO a -> IO a
-withLogPathLock path action = do
-  lock <-
-    modifyMVar logLocks $ \locks -> case Map.lookup path locks of
-      Just existing -> pure (locks, existing)
-      Nothing -> do
-        created <- newMVar ()
-        pure (Map.insert path created locks, created)
-  withMVar lock (const action)
+newLogWriter :: IO LogWriter
+newLogWriter = LogWriter <$> newMVar ()
 
-appendLogMessageToFile :: FilePath -> TaskId -> UTCTime -> LogStream -> LogLevel -> Text -> TVar Store -> IO (Either StoreError LogEntry)
-appendLogMessageToFile path tid timestamp stream level message storeVar =
-  withLogPathLock path $ mask $ \_ -> do
+appendLogMessageToFile :: LogWriter -> FilePath -> TaskId -> UTCTime -> LogStream -> LogLevel -> Text -> TVar Store -> IO (Either StoreError LogEntry)
+appendLogMessageToFile (LogWriter lock) path tid timestamp stream level message storeVar =
+  withMVar lock $ \_ -> mask $ \_ -> do
     store <- readTVarIO storeVar
     case appendLogMessage tid timestamp stream level message store of
       Left err -> pure (Left err)
@@ -326,9 +318,9 @@ loadTaskLogs root tid store = do
     validateLogOrder tid parsed
     setTaskLogs tid parsed store
 
-loadTaskLogsInto :: FilePath -> TaskId -> TVar Store -> IO (Either StoreError ())
-loadTaskLogsInto root tid storeVar =
-  withLogPathLock (taskLogPath root tid) $ do
+loadTaskLogsInto :: LogWriter -> FilePath -> TaskId -> TVar Store -> IO (Either StoreError ())
+loadTaskLogsInto (LogWriter lock) root tid storeVar =
+  withMVar lock $ \_ -> do
     let path = taskLogPath root tid
     repaired <- repairLogTail path
     entries <-

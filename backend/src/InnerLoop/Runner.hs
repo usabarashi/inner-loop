@@ -7,6 +7,8 @@ module InnerLoop.Runner
   , defaultRunnerConfig
   , RunnerSpawn
   , localSpawn
+  , RunnerStop
+  , localStop
   , Runner
   , RunnerError (..)
   , runnerErrorText
@@ -47,8 +49,11 @@ import System.Timeout (timeout)
 
 type RunnerSpawn = TaskId -> FilePath -> TaskSpec -> IO (Either String (Maybe Handle, Maybe Handle, ProcessHandle))
 
+type RunnerStop = Int -> Maybe CPid -> ProcessHandle -> IO ()
+
 data RunnerConfig = RunnerConfig
   { runnerSpawn :: RunnerSpawn
+  , runnerStop :: RunnerStop
   , runnerMaxConcurrency :: Int
   , runnerDefaultTimeoutSeconds :: Int
   , runnerTermGraceSeconds :: Int
@@ -59,9 +64,9 @@ data RunnerConfig = RunnerConfig
 data Runner = Runner
   { runnerConfig :: RunnerConfig
   , runnerStore :: TVar Store
-  , runnerProcesses :: TVar (Map TaskId ProcessHandle)
   , runnerCancels :: TVar (Map TaskId (TMVar ()))
   , runnerSlots :: QSem
+  , runnerLogWriter :: LogWriter
   }
 
 data TaskOutcome
@@ -115,17 +120,18 @@ allowedEnvironmentKeys =
 safeEnvironment :: IO [(String, String)]
 safeEnvironment = filter (\(key, _) -> key `elem` allowedEnvironmentKeys) <$> getEnvironment
 
-defaultRunnerConfig :: FilePath -> RunnerConfig
-defaultRunnerConfig executable =
+defaultRunnerConfig :: FilePath -> FilePath -> RunnerConfig
+defaultRunnerConfig executable workspaceRoot =
   RunnerConfig
     { runnerSpawn = localSpawn executable $ \spec ->
         let model = maybe defaultPiModel T.unpack (taskModel spec)
          in ["--mode", "json", "--model", model, "--", T.unpack (taskPrompt spec)]
+    , runnerStop = localStop
     , runnerMaxConcurrency = 2
     , runnerDefaultTimeoutSeconds = 1800
     , runnerTermGraceSeconds = 2
     , runnerLogRoot = "var/inner-loop"
-    , runnerWorkspaceRoot = "."
+    , runnerWorkspaceRoot = workspaceRoot
     }
 
 localSpawn :: FilePath -> (TaskSpec -> [String]) -> RunnerSpawn
@@ -148,16 +154,16 @@ localSpawn executable arguments _tid cwd spec = do
 
 newRunner :: RunnerConfig -> TVar Store -> IO Runner
 newRunner config store = do
-  processes <- newTVarIO Map.empty
   cancels <- newTVarIO Map.empty
   slots <- newQSem (max 1 (runnerMaxConcurrency config))
+  logWriter <- newLogWriter
   pure
     Runner
       { runnerConfig = config
       , runnerStore = store
-      , runnerProcesses = processes
       , runnerCancels = cancels
       , runnerSlots = slots
+      , runnerLogWriter = logWriter
       }
 
 launchTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
@@ -172,8 +178,8 @@ launchTask runner tid aid cwd spec = do
           valid <- validateWorkingDirectory (runnerConfig runner) cwd
           case valid of
             Left err -> pure (Left err)
-            Right () -> do
-              loaded <- loadTaskLogsInto (runnerLogRoot (runnerConfig runner)) tid (runnerStore runner)
+            Right canonicalCwd -> do
+              loaded <- loadTaskLogsInto (runnerLogWriter runner) (runnerLogRoot (runnerConfig runner)) tid (runnerStore runner)
               case loaded of
                 Left err -> pure (Left (RunnerStoreFailure err))
                 Right () -> do
@@ -188,7 +194,7 @@ launchTask runner tid aid cwd spec = do
                           pure True
                   if registered
                     then do
-                      void $ forkFinally (runQueued runner tid aid cwd spec cancelVar) (\_ -> cleanup runner tid)
+                      void $ forkFinally (runQueued runner tid aid canonicalCwd spec cancelVar) (\_ -> cleanup runner tid)
                       pure (Right ())
                     else pure (Left (RunnerAlreadyLaunched tid))
 
@@ -204,7 +210,7 @@ cancelTask runner tid = do
       Cancelling -> cancelLiveOrLocally runner tid
       state -> pure (Left (RunnerTaskNotCancellable state))
 
-validateWorkingDirectory :: RunnerConfig -> FilePath -> IO (Either RunnerError ())
+validateWorkingDirectory :: RunnerConfig -> FilePath -> IO (Either RunnerError FilePath)
 validateWorkingDirectory config cwd = do
   exists <- doesDirectoryExist cwd
   if not exists
@@ -217,7 +223,7 @@ validateWorkingDirectory config cwd = do
             escapes = isAbsolute relative || case splitDirectories relative of
               (".." : _) -> True
               _ -> False
-        pure (if escapes then Left (RunnerInvalidWorkingDirectory cwd "outside workspace root") else Right ())
+        pure (if escapes then Left (RunnerInvalidWorkingDirectory cwd "outside workspace root") else Right target)
       pure $ case result of
         Left exception -> Left (RunnerInvalidWorkingDirectory cwd (show (exception :: SomeException)))
         Right value -> value
@@ -239,83 +245,89 @@ runStarted runner tid cwd spec cancelVar = do
   case dispatched of
     Left _ -> pure ()
     Right () -> do
-      spawned <- runnerSpawn (runnerConfig runner) tid cwd spec
-      case spawned of
+      revalidated <- validateWorkingDirectory (runnerConfig runner) cwd
+      case revalidated of
         Left _ -> do
           failureTime <- getCurrentTime
           void $ applyEvent runner failureTime tid (Fail StartupError)
-        Right (Just outHandle, Just errHandle, processHandle) -> do
-          groupId <- getPid processHandle
-          hSetBinaryMode outHandle True
-          hSetBinaryMode errHandle True
-          atomically $ modifyTVar' (runnerProcesses runner) (Map.insert tid processHandle)
-          outDone <- newEmptyMVar
-          errDone <- newEmptyMVar
-          failureVar <- newEmptyTMVarIO
-          outThread <- forkFinally (readLogs runner tid AgentStream outHandle) (notifyReader failureVar outDone)
-          errThread <- forkFinally (readLogs runner tid RunnerStream errHandle) (notifyReader failureVar errDone)
-          exitVar <- newEmptyTMVarIO
-          void $ forkIO $ waitForProcess processHandle >>= atomically . putTMVar exitVar
-          readyTime <- getCurrentTime
-          ready <- applyEvent runner readyTime tid AgentReady
-          case ready of
-            Left _ -> do
-              killProcessGroup runner groupId processHandle
-              void $ waitForProcess processHandle
-              _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-              state <- currentState runner tid
-              case state of
-                Just Cancelling -> do
-                  finishTime <- getCurrentTime
-                  void $ applyEvent runner finishTime tid TeardownComplete
-                Just Starting -> do
-                  failureTime <- getCurrentTime
-                  void $ applyEvent runner failureTime tid (Fail InternalError)
-                _ -> pure ()
-            Right () -> do
-              let timeoutMicros = fromIntegral (max 1 (taskTimeout runner spec)) * 1000000
-              outcome <-
-                timeout timeoutMicros $
-                  atomically $
-                    (ProcessExited <$> takeTMVar exitVar)
-                      `orElse` (CancelRequested <$ takeTMVar cancelVar)
-                      `orElse` (ReaderFailed <$> takeTMVar failureVar)
-              case outcome of
-                Nothing -> do
-                  killProcessGroup runner groupId processHandle
+        Right spawnCwd -> do
+          spawned <- runnerSpawn (runnerConfig runner) tid spawnCwd spec
+          case spawned of
+            Left message -> do
+              failureTime <- getCurrentTime
+              void $ appendLog runner tid failureTime RunnerStream ("runner spawn failed: " <> T.pack message)
+              void $ applyEvent runner failureTime tid (Fail StartupError)
+            Right (Just outHandle, Just errHandle, processHandle) -> do
+              groupId <- getPid processHandle
+              hSetBinaryMode outHandle True
+              hSetBinaryMode errHandle True
+              outDone <- newEmptyMVar
+              errDone <- newEmptyMVar
+              failureVar <- newEmptyTMVarIO
+              outThread <- forkFinally (readLogs runner tid AgentStream outHandle) (notifyReader failureVar outDone)
+              errThread <- forkFinally (readLogs runner tid RunnerStream errHandle) (notifyReader failureVar errDone)
+              exitVar <- newEmptyTMVarIO
+              void $ forkIO $ waitForProcess processHandle >>= atomically . putTMVar exitVar
+              readyTime <- getCurrentTime
+              ready <- applyEvent runner readyTime tid AgentReady
+              case ready of
+                Left _ -> do
+                  runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) groupId processHandle
                   void $ waitForProcess processHandle
                   _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                  failureTime <- getCurrentTime
-                  void $ applyEvent runner failureTime tid (Fail Timeout)
-                Just CancelRequested -> do
-                  killProcessGroup runner groupId processHandle
-                  void $ waitForProcess processHandle
-                  _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                  finishTime <- getCurrentTime
-                  void $ applyEvent runner finishTime tid TeardownComplete
-                Just (ReaderFailed _) -> do
-                  killProcessGroup runner groupId processHandle
-                  void $ waitForProcess processHandle
-                  _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                  failureTime <- getCurrentTime
-                  void $ applyEvent runner failureTime tid (Fail InternalError)
-                Just (ProcessExited ExitSuccess) -> do
-                  killProcessGroup runner groupId processHandle
-                  readers <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                  recordExitCode runner tid 0
-                  finishTime <- getCurrentTime
-                  case readers of
-                    Right () -> finishSuccess runner tid finishTime
-                    Left _ -> void $ applyEvent runner finishTime tid (Fail InternalError)
-                Just (ProcessExited (ExitFailure code)) -> do
-                  killProcessGroup runner groupId processHandle
-                  _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                  recordExitCode runner tid code
-                  finishTime <- getCurrentTime
-                  finishFailure runner tid finishTime
-        Right _ -> do
-          failureTime <- getCurrentTime
-          void $ applyEvent runner failureTime tid (Fail StartupError)
+                  state <- currentState runner tid
+                  case state of
+                    Just Cancelling -> do
+                      finishTime <- getCurrentTime
+                      void $ applyEvent runner finishTime tid TeardownComplete
+                    Just Starting -> do
+                      failureTime <- getCurrentTime
+                      void $ applyEvent runner failureTime tid (Fail InternalError)
+                    _ -> pure ()
+                Right () -> do
+                  let timeoutMicros = fromIntegral (max 1 (taskTimeout runner spec)) * 1000000
+                  outcome <-
+                    timeout timeoutMicros $
+                      atomically $
+                        (ProcessExited <$> takeTMVar exitVar)
+                          `orElse` (CancelRequested <$ takeTMVar cancelVar)
+                          `orElse` (ReaderFailed <$> takeTMVar failureVar)
+                  case outcome of
+                    Nothing -> do
+                      runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) groupId processHandle
+                      void $ waitForProcess processHandle
+                      _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                      failureTime <- getCurrentTime
+                      void $ applyEvent runner failureTime tid (Fail Timeout)
+                    Just CancelRequested -> do
+                      runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) groupId processHandle
+                      void $ waitForProcess processHandle
+                      _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                      finishTime <- getCurrentTime
+                      void $ applyEvent runner finishTime tid TeardownComplete
+                    Just (ReaderFailed _) -> do
+                      runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) groupId processHandle
+                      void $ waitForProcess processHandle
+                      _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                      failureTime <- getCurrentTime
+                      void $ applyEvent runner failureTime tid (Fail InternalError)
+                    Just (ProcessExited ExitSuccess) -> do
+                      runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) groupId processHandle
+                      readers <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                      recordExitCode runner tid 0
+                      finishTime <- getCurrentTime
+                      case readers of
+                        Right () -> finishSuccess runner tid finishTime
+                        Left _ -> void $ applyEvent runner finishTime tid (Fail InternalError)
+                    Just (ProcessExited (ExitFailure code)) -> do
+                      runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) groupId processHandle
+                      _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                      recordExitCode runner tid code
+                      finishTime <- getCurrentTime
+                      finishFailure runner tid finishTime
+            Right _ -> do
+              failureTime <- getCurrentTime
+              void $ applyEvent runner failureTime tid (Fail StartupError)
 
 currentState :: Runner -> TaskId -> IO (Maybe TaskState)
 currentState runner tid = do
@@ -447,6 +459,7 @@ appendLog :: Runner -> TaskId -> UTCTime -> LogStream -> Text -> IO (Either Stri
 appendLog runner tid now stream message = do
   result <-
     appendLogMessageToFile
+      (runnerLogWriter runner)
       (taskLogPath (runnerLogRoot (runnerConfig runner)) tid)
       tid
       now
@@ -462,11 +475,10 @@ maxLogLineChars = 65536
 cleanup :: Runner -> TaskId -> IO ()
 cleanup runner tid =
   atomically $ do
-    modifyTVar' (runnerProcesses runner) (Map.delete tid)
     modifyTVar' (runnerCancels runner) (Map.delete tid)
 
-killProcessGroup :: Runner -> Maybe CPid -> ProcessHandle -> IO ()
-killProcessGroup runner groupId processHandle =
+localStop :: RunnerStop
+localStop graceSeconds groupId processHandle =
   case groupId of
     Nothing -> ignoreException (terminateProcess processHandle)
     Just pid -> do
@@ -474,7 +486,7 @@ killProcessGroup runner groupId processHandle =
       case sent of
         Left err | isDoesNotExistError err -> pure ()
         _ -> do
-          threadDelay (max 0 (runnerTermGraceSeconds (runnerConfig runner)) * 1000000)
+          threadDelay (max 0 graceSeconds * 1000000)
           ignoreException (signalProcess sigKILL (negate pid))
 
 
