@@ -15,8 +15,8 @@ cleanup() {
   wait "$mcp_pid" 2>/dev/null || true
   wait "$api_pid" 2>/dev/null || true
   if [ "$status" -ne 0 ]; then
-    tail -40 "$tmp/api.log" >&2 || true
-    tail -40 "$tmp/mcp.log" >&2 || true
+    if [ -f "$tmp/api.log" ]; then tail -40 "$tmp/api.log" >&2 || true; fi
+    if [ -f "$tmp/mcp.log" ]; then tail -40 "$tmp/mcp.log" >&2 || true; fi
   fi
   rm -rf "$tmp"
 }
@@ -29,10 +29,21 @@ pi="$tmp/pi"
 printf '#!/bin/sh\nexit 0\n' > "$pi"
 chmod 755 "$pi"
 
+ensure_port_free() {
+  local port="$1"
+  node -e 'const net = require("node:net"); const port = Number(process.argv[1]); const server = net.createServer(); server.once("error", () => { console.error("port " + port + " is already in use"); process.exit(1); }); server.listen(port, "127.0.0.1", () => server.close(() => process.exit(0)));' "$port"
+}
+
 wait_for_http() {
   local url="$1"
+  local pid="$2"
   for _ in $(seq 1 100); do
-    if curl -fsS "$url" >/dev/null 2>&1; then return 0; fi
+    kill -0 "$pid" 2>/dev/null || { echo "process $pid exited before $url" >&2; return 1; }
+    if curl --connect-timeout 1 --max-time 2 -fsS "$url" >/dev/null 2>&1; then
+      sleep 0.2
+      kill -0 "$pid" 2>/dev/null || { echo "process $pid exited after $url" >&2; return 1; }
+      return 0
+    fi
     sleep 0.1
   done
   echo "timed out waiting for $url" >&2
@@ -41,6 +52,7 @@ wait_for_http() {
 
 cabal build -v0 inner-loop-server
 server_bin="$(cabal list-bin inner-loop-server)"
+ensure_port_free "$api_port"
 
 INNER_LOOP_WORKSPACE="$workspace" \
 INNER_LOOP_PI_PATH="$pi" \
@@ -48,13 +60,15 @@ INNER_LOOP_LOG_ROOT="$log_root" \
 INNER_LOOP_PORT="$api_port" \
 "$server_bin" >"$tmp/api.log" 2>&1 &
 api_pid=$!
-wait_for_http "http://127.0.0.1:$api_port/healthz"
+wait_for_http "http://127.0.0.1:$api_port/healthz" "$api_pid"
+
+ensure_port_free "$mcp_port"
 
 (cd mcp-adapter && exec env \
   INNER_LOOP_API_URL="http://127.0.0.1:$api_port" \
   INNER_LOOP_MCP_PORT="$mcp_port" \
   node dist/src/main.js >"$tmp/mcp.log" 2>&1) &
 mcp_pid=$!
-wait_for_http "http://127.0.0.1:$mcp_port/healthz"
+wait_for_http "http://127.0.0.1:$mcp_port/healthz" "$mcp_pid"
 
 (cd mcp-adapter && node test/e2e-client.mjs "http://127.0.0.1:$mcp_port/mcp")

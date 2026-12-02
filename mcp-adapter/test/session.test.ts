@@ -5,7 +5,7 @@ import { createApiClient } from "../src/apiClient.js";
 import { createAdapterApp } from "../src/app.js";
 import type { AdapterConfig } from "../src/config.js";
 
-test("removes expired MCP sessions", async () => {
+test("limits concurrent sessions and removes expired sessions", async () => {
   const config: AdapterConfig = {
     apiUrl: "http://127.0.0.1:8080",
     apiTimeoutMs: 1000,
@@ -24,9 +24,8 @@ test("removes expired MCP sessions", async () => {
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
   };
-
-  try {
-    const initialized = await fetch(url, {
+  const initialize = () =>
+    fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -40,27 +39,19 @@ test("removes expired MCP sessions", async () => {
         },
       }),
     });
-    assert.equal(initialized.status, 200);
-    const sessionId = initialized.headers.get("mcp-session-id");
-    assert.ok(sessionId);
-    await initialized.text();
 
-    const overLimit = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 2,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-03-26",
-          capabilities: {},
-          clientInfo: { name: "second", version: "0.1.0" },
-        },
-      }),
-    });
-    assert.equal(overLimit.status, 503);
-    await overLimit.text();
+  try {
+    const responses = await Promise.all([initialize(), initialize()]);
+    const statuses = responses.map((response) => response.status).sort();
+    assert.deepEqual(statuses, [200, 503]);
+    const successful = responses.find((response) => response.status === 200);
+    assert.ok(successful);
+    const sessionId = successful.headers.get("mcp-session-id");
+    assert.ok(sessionId);
+    await successful.text();
+    const limited = responses.find((response) => response.status === 503);
+    assert.ok(limited);
+    assert.equal((await limited.json() as { error: string }).error, "session_limit_reached");
 
     await new Promise((resolve) => setTimeout(resolve, 120));
     const expired = await fetch(url, {
@@ -69,6 +60,11 @@ test("removes expired MCP sessions", async () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
     });
     assert.equal(expired.status, 400);
+
+    const reused = await initialize();
+    assert.equal(reused.status, 200);
+    assert.ok(reused.headers.get("mcp-session-id"));
+    await reused.text();
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   }

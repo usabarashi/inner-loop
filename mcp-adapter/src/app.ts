@@ -22,6 +22,7 @@ function sessionIdOf(request: { headers: Record<string, string | string[] | unde
 export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express {
   const app = createMcpExpressApp({ host: config.host });
   const sessions = new Map<string, Session>();
+  let pendingSessions = 0;
 
   const cleanupExpiredSessions = (): void => {
     const cutoff = Date.now() - config.sessionTtlMs;
@@ -66,13 +67,14 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
       response.status(400).json({ error: "invalid_mcp_session" });
       return;
     }
-    if (sessions.size >= config.maxSessions) {
+    if (sessions.size + pendingSessions >= config.maxSessions) {
       response.status(503).json({ error: "session_limit_reached" });
       return;
     }
 
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID });
     const server = createMcpServer(api);
+    pendingSessions += 1;
     transport.onclose = () => {
       if (transport.sessionId !== undefined) sessions.delete(transport.sessionId);
     };
@@ -92,6 +94,8 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
           // Preserve the original failure while still responding.
         }
       }
+    } finally {
+      pendingSessions -= 1;
     }
   });
 
