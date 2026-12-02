@@ -50,9 +50,32 @@ cabal update
 cabal test all
 ```
 
+## CI dependencies
+
+GitHub Actions dependencies are pinned in [`.github/workflows/actions.lock`](./.github/workflows/actions.lock). After adding or changing a `uses:` reference, regenerate it from the repository root:
+
+```sh
+gh extension install github/gh-actions-lock
+gh actions-lock
+```
+
+Do not edit the lockfile by hand.
+
 ## Local runner
 
 `InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. Phase (a) uses the host Pi authentication and is limited to trusted local repositories. JSONL logs are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./docs/adr/0005-pi-invocation.md). Success detection currently uses exit code 0; the final-message check remains unverified.
+
+## NixOS module
+
+`nix/module.nix` provides the phase (b) service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, and the runner backend. The nspawn runner is not implemented yet, so `runner = "nspawn"` is rejected.
+
+The module VM test is exposed as a package and runs in the self-hosted `nixos-test` CI job:
+
+```sh
+nix build .#packages.x86_64-linux.nixos-test
+```
+
+The self-hosted job requires a Linux host with KVM. General Haskell and MCP tests remain on GitHub-hosted runners.
 
 ## HTTP API
 

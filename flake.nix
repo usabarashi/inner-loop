@@ -36,10 +36,19 @@
           });
     in
     {
-      packages = forAllSystems (pkgs: {
-        default = haskellPackage pkgs;
-        inner-loop-api = haskellPackage pkgs;
-      });
+      packages = forAllSystems (
+        pkgs:
+        {
+          default = haskellPackage pkgs;
+          inner-loop-api = haskellPackage pkgs;
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          nixos-test = import ./nix/tests/module.nix {
+            inherit pkgs;
+            package = self.packages.${pkgs.system}.default;
+          };
+        }
+      );
 
       nixosModules.default = import ./nix/module.nix;
 
@@ -67,41 +76,32 @@
         };
       });
 
-      checks = forAllSystems (
-        pkgs:
-        {
-          haskell = pkgs.haskell.lib.overrideCabal (haskellPackage pkgs) (drv: {
-            doCheck = true;
-            testTargets = [
-              "spec"
-              "api-spec"
-            ];
-          });
+      checks = forAllSystems (pkgs: {
+        haskell = pkgs.haskell.lib.overrideCabal (haskellPackage pkgs) (drv: {
+          doCheck = true;
+          testTargets = [
+            "spec"
+            "api-spec"
+          ];
+        });
 
-          tla =
-            pkgs.runCommand "inner-loop-tla"
-              {
-                nativeBuildInputs = [
-                  pkgs.nodejs_22
-                  pkgs.tlaplus
-                ];
-              }
-              ''
-                cp -r ${self} source
-                cd source
-                export HOME=$TMPDIR
-                bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg
-                bash scripts/check-tla-mutations.sh
-                touch $out
-              '';
-        }
-        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          nixos = import ./nix/tests/module.nix {
-            inherit pkgs;
-            package = self.packages.${pkgs.system}.default;
-          };
-        }
-      );
+        tla =
+          pkgs.runCommand "inner-loop-tla"
+            {
+              nativeBuildInputs = [
+                pkgs.nodejs_22
+                pkgs.tlaplus
+              ];
+            }
+            ''
+              cp -r ${self} source
+              cd source
+              export HOME=$TMPDIR
+              bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg
+              bash scripts/check-tla-mutations.sh
+              touch $out
+            '';
+      });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };
