@@ -86,6 +86,18 @@ in
       description = "Execution backend. nspawn is not implemented yet.";
     };
 
+    user = lib.mkOption {
+      type = lib.types.str;
+      default = "inner-loop";
+      description = "Dedicated system user for the API and Pi processes.";
+    };
+
+    group = lib.mkOption {
+      type = lib.types.str;
+      default = "inner-loop";
+      description = "Group for the dedicated system user.";
+    };
+
     allowedHosts = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -105,9 +117,17 @@ in
       }
     ];
 
+    users.groups.${cfg.group} = { };
+    users.users.${cfg.user} = {
+      isSystemUser = true;
+      group = cfg.group;
+      home = "/var/lib/inner-loop";
+      createHome = false;
+    };
+
     systemd.tmpfiles.rules = [
-      "d ${cfg.workspaceRoot} 0755 root root -"
-      "d ${cfg.logRoot} 0755 root root -"
+      "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -"
+      "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
     ];
 
     systemd.services.inner-loop = {
@@ -116,8 +136,20 @@ in
       after = [ "network.target" ];
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/inner-loop-server";
-        Restart = "on-failure";
+        User = cfg.user;
+        Group = cfg.group;
         StateDirectory = "inner-loop";
+        Restart = "on-failure";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = true;
+        ProtectSystem = "strict";
+        RestrictSUIDSGID = true;
+        ReadWritePaths = [
+          cfg.workspaceRoot
+          cfg.logRoot
+          "/var/lib/inner-loop"
+        ];
       };
       environment = {
         INNER_LOOP_HOST = cfg.address;
