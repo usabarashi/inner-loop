@@ -6,6 +6,8 @@
 module InnerLoop.Runner
   ( RunnerConfig (..)
   , defaultRunnerConfig
+  , defaultPiModel
+  , piArguments
   , RunnerSpawn
   , RunnerTarget (..)
   , memoizeWait
@@ -124,6 +126,11 @@ runnerErrorText err = case err of
 defaultPiModel :: String
 defaultPiModel = "opencode-go/deepseek-v4.1-flash"
 
+piArguments :: String -> TaskSpec -> [String]
+piArguments defaultModel spec =
+  let model = maybe defaultModel T.unpack (taskModel spec)
+   in ["--mode", "json", "--model", model, "--", T.unpack (taskPrompt spec)]
+
 allowedEnvironmentKeys :: [String]
 allowedEnvironmentKeys =
   [ "PATH"
@@ -153,9 +160,7 @@ safeEnvironment = filter safe <$> getEnvironment
 defaultRunnerConfig :: FilePath -> FilePath -> RunnerConfig
 defaultRunnerConfig executable workspaceRoot =
   RunnerConfig
-    { runnerSpawn = localSpawn executable $ \spec ->
-        let model = maybe defaultPiModel T.unpack (taskModel spec)
-         in ["--mode", "json", "--model", model, "--", T.unpack (taskPrompt spec)]
+    { runnerSpawn = localSpawn executable (piArguments defaultPiModel)
     , runnerStop = localStop
     , runnerMaxConcurrency = 2
     , runnerDefaultTimeoutSeconds = 1800

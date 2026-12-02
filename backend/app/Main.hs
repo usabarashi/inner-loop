@@ -4,10 +4,11 @@ module Main (main) where
 import Control.Concurrent.STM (newTVarIO)
 import Control.Monad (void)
 import qualified Data.ByteString as BS
+import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnv, shutdownApp)
-import InnerLoop.Runner (RunnerConfig (..), defaultRunnerConfig, newRunner)
+import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawn, newRunner, piArguments)
 import InnerLoop.Store (emptyStore)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
 import System.Directory (doesDirectoryExist)
@@ -21,15 +22,25 @@ main :: IO ()
 main = do
   workspace <- requireWorkspace
   port <- maybe 8080 parsePort <$> lookupEnv "INNER_LOOP_PORT"
+  host <- maybe "127.0.0.1" id <$> lookupEnv "INNER_LOOP_HOST"
   extraHosts <- parseAllowedHosts <$> lookupEnv "INNER_LOOP_ALLOWED_HOSTS"
   piPath <- maybe "pi" id <$> lookupEnv "INNER_LOOP_PI_PATH"
   logRoot <- maybe "var/inner-loop" id <$> lookupEnv "INNER_LOOP_LOG_ROOT"
+  model <- maybe defaultPiModel id <$> lookupEnv "INNER_LOOP_MODEL"
+  maxConcurrency <- readPositiveInt "INNER_LOOP_MAX_CONCURRENCY" 2
+  timeoutSeconds <- readPositiveInt "INNER_LOOP_TIMEOUT_SECONDS" 1800
   store <- newTVarIO emptyStore
-  let runnerConfig = (defaultRunnerConfig piPath workspace) {runnerLogRoot = logRoot}
+  let runnerConfig =
+        (defaultRunnerConfig piPath workspace)
+          { runnerSpawn = localSpawn piPath (piArguments model)
+          , runnerMaxConcurrency = maxConcurrency
+          , runnerDefaultTimeoutSeconds = timeoutSeconds
+          , runnerLogRoot = logRoot
+          }
   runner <- newRunner runnerConfig store
   env <- newAppEnv store runner workspace (ApiConfig port extraHosts)
   installShutdown env
-  runSettings (setHost "127.0.0.1" (setPort port defaultSettings)) (apiApp env)
+  runSettings (setHost (fromString host) (setPort port defaultSettings)) (apiApp env)
 
 requireWorkspace :: IO FilePath
 requireWorkspace = do
@@ -53,6 +64,16 @@ parsePort value =
   case readMaybe value of
     Just port -> port
     Nothing -> error ("invalid INNER_LOOP_PORT: " <> value)
+
+readPositiveInt :: String -> Int -> IO Int
+readPositiveInt name fallback = do
+  value <- lookupEnv name
+  case value of
+    Nothing -> pure fallback
+    Just raw ->
+      case readMaybe raw of
+        Just parsed | parsed > 0 -> pure parsed
+        _ -> ioError (userError (name <> " must be a positive integer"))
 
 parseAllowedHosts :: Maybe String -> [BS.ByteString]
 parseAllowedHosts Nothing = []

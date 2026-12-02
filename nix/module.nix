@@ -1,0 +1,135 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.inner-loop;
+  loopbackHost = cfg.address == "127.0.0.1" || cfg.address == "localhost" || cfg.address == "::1";
+in
+{
+  options.services.inner-loop = {
+    enable = lib.mkEnableOption "inner-loop task API";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      description = "inner-loop API package providing bin/inner-loop-server.";
+    };
+
+    address = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1";
+      description = "Address for the Web API. Keep this on loopback unless an authenticating proxy is in front.";
+    };
+
+    port = lib.mkOption {
+      type = lib.types.port;
+      default = 8080;
+      description = "TCP port for the Web API.";
+    };
+
+    workspaceRoot = lib.mkOption {
+      type = lib.types.path;
+      default = "/var/lib/inner-loop/workspace";
+      description = "Working directory containing the repositories tasks may modify.";
+    };
+
+    logRoot = lib.mkOption {
+      type = lib.types.path;
+      default = "/var/lib/inner-loop/logs";
+      description = "Root for per-task JSONL logs.";
+    };
+
+    piPath = lib.mkOption {
+      type = lib.types.str;
+      default = "pi";
+      description = "Pi executable path or command name.";
+    };
+
+    max_concurrency = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 2;
+      description = "Maximum number of concurrently running tasks.";
+    };
+
+    cpu = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 2;
+      description = "CPU limit reserved for the nspawn backend.";
+    };
+
+    memory = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 4096;
+      description = "Memory limit in MiB reserved for the nspawn backend.";
+    };
+
+    timeout = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 1800;
+      description = "Default task timeout in seconds.";
+    };
+
+    model = lib.mkOption {
+      type = lib.types.str;
+      default = "opencode-go/deepseek-v4.1-flash";
+      description = "Default Pi model; a task may override it.";
+    };
+
+    runner = lib.mkOption {
+      type = lib.types.enum [
+        "local"
+        "nspawn"
+      ];
+      default = "local";
+      description = "Execution backend. nspawn is not implemented yet.";
+    };
+
+    allowedHosts = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Additional host:port values for the HTTP Host allowlist.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.runner == "local";
+        message = "The nspawn runner is not implemented yet; set services.inner-loop.runner = \"local\".";
+      }
+      {
+        assertion = loopbackHost || cfg.allowedHosts != [ ];
+        message = "A non-loopback API address requires services.inner-loop.allowedHosts.";
+      }
+    ];
+
+    systemd.tmpfiles.rules = [
+      "d ${cfg.workspaceRoot} 0755 root root -"
+      "d ${cfg.logRoot} 0755 root root -"
+    ];
+
+    systemd.services.inner-loop = {
+      description = "inner-loop task API";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      serviceConfig = {
+        ExecStart = "${cfg.package}/bin/inner-loop-server";
+        Restart = "on-failure";
+        StateDirectory = "inner-loop";
+      };
+      environment = {
+        INNER_LOOP_HOST = cfg.address;
+        INNER_LOOP_PORT = toString cfg.port;
+        INNER_LOOP_WORKSPACE = cfg.workspaceRoot;
+        INNER_LOOP_LOG_ROOT = cfg.logRoot;
+        INNER_LOOP_PI_PATH = cfg.piPath;
+        INNER_LOOP_MODEL = cfg.model;
+        INNER_LOOP_MAX_CONCURRENCY = toString cfg.max_concurrency;
+        INNER_LOOP_TIMEOUT_SECONDS = toString cfg.timeout;
+        INNER_LOOP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
+      };
+    };
+  };
+}
