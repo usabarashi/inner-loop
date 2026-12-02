@@ -67,7 +67,7 @@ Do not edit the lockfile by hand.
 
 ## NixOS module
 
-`nix/module.nix` provides the phase (b) service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, and the runner backend. The nspawn runner is not implemented yet, so `runner = "nspawn"` is rejected.
+`nix/module.nix` provides the phase (b) service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, and the runner backend. The nspawn runner is not implemented yet, so `runner = "nspawn"` is rejected. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication and the 1Password CLI session there, or set `services.inner-loop.home`. Host-user `~/.pi` and 1Password state are not visible because `ProtectHome` is enabled.
 
 The module VM test is exposed as a package and runs in the self-hosted `nixos-test` CI job for `main` pushes and manual `workflow_dispatch` runs:
 

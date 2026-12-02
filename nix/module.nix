@@ -32,7 +32,7 @@ in
     home = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/inner-loop";
-      description = "Home directory and state root for the dedicated service user.";
+      description = "Home directory for the dedicated service user. Put Pi configuration, auth, and the 1Password CLI session here.";
     };
 
     extraPackages = lib.mkOption {
@@ -62,7 +62,7 @@ in
     piPath = lib.mkOption {
       type = lib.types.str;
       default = "pi";
-      description = "Pi executable path or command name.";
+      description = "Absolute Pi executable path, or a command available on the service PATH.";
     };
 
     max_concurrency = lib.mkOption {
@@ -148,6 +148,7 @@ in
     };
 
     systemd.tmpfiles.rules = [
+      "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -"
       "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -"
       "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
     ];
@@ -170,6 +171,7 @@ in
         ReadWritePaths = [
           cfg.workspaceRoot
           cfg.logRoot
+          cfg.home
           "/var/lib/inner-loop"
         ];
       };
