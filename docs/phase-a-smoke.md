@@ -5,6 +5,8 @@ This procedure verifies the real Pi path: MCP Inspector → MCP adapter → HTTP
 ## Prerequisites
 
 - Pi is installed and authenticated for the current OS user.
+- The 1Password CLI is signed in, and `op read "$AGENT_GH_OP_REF"` succeeds for the configured item.
+- `AGENT_GH_OP_REF` is exported before starting the API. It is an `op://` reference, not a token.
 - The target repository is trusted. Phase (a) runs Pi with the host authentication and configuration.
 - The API and adapter bind to loopback.
 
@@ -15,6 +17,7 @@ From the repository root:
 ```sh
 nix develop
 cabal build all
+export AGENT_GH_OP_REF="op://<vault>/<item>/<field>"
 INNER_LOOP_WORKSPACE=/path/to/trusted/repository \
 INNER_LOOP_PI_PATH="$(command -v pi)" \
 INNER_LOOP_LOG_ROOT=/tmp/inner-loop-logs \

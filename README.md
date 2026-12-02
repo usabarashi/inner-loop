@@ -52,7 +52,7 @@ cabal test all
 
 ## Local runner
 
-`InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. Phase (a) uses the host Pi authentication and is limited to trusted local repositories. JSONL logs are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./docs/adr/0005-pi-invocation.md).
+`InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. Phase (a) uses the host Pi authentication and is limited to trusted local repositories. JSONL logs are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./docs/adr/0005-pi-invocation.md). Success detection currently uses exit code 0; the final-message check remains unverified.
 
 ## HTTP API
 
