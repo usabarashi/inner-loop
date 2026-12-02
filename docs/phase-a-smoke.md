@@ -1,0 +1,79 @@
+# Phase (a) smoke test
+
+This procedure verifies the real Pi path: MCP Inspector → MCP adapter → HTTP API → Pi. It runs against a trusted local repository on the host and does not use a container.
+
+## Prerequisites
+
+- Pi is installed and authenticated for the current OS user.
+- The target repository is trusted. Phase (a) runs Pi with the host authentication and configuration.
+- The API and adapter bind to loopback.
+
+## Start the API
+
+From the repository root:
+
+```sh
+nix develop
+cabal build all
+INNER_LOOP_WORKSPACE=/path/to/trusted/repository \
+INNER_LOOP_PI_PATH="$(command -v pi)" \
+INNER_LOOP_LOG_ROOT=/tmp/inner-loop-logs \
+cabal run inner-loop-server
+```
+
+Expected: the server listens on `127.0.0.1:8080` and `GET /healthz` returns `{"status":"ok"}`.
+
+## Start the MCP adapter
+
+In another terminal:
+
+```sh
+cd mcp-adapter
+npm ci
+npm test
+npm run build
+INNER_LOOP_API_URL=http://127.0.0.1:8080 npm start
+```
+
+Expected: the adapter listens on `127.0.0.1:8090/mcp`, and `GET /healthz` returns `{"status":"ok"}`.
+
+## Call the tools from MCP Inspector
+
+1. Open MCP Inspector.
+2. Add a Streamable HTTP server with URL `http://127.0.0.1:8090/mcp`.
+3. Confirm the tool list contains only `start_task` and `get_status`.
+4. Call `start_task`:
+
+   ```json
+   {
+     "prompt": "Inspect this repository and report its test command. Do not modify files."
+   }
+   ```
+
+5. Copy the returned `task_id`.
+6. Call `get_status` with that `task_id` and repeat until the state is terminal.
+
+Expected states: `queued`, `starting`, `running`, then `succeeded`, `failed`, `cancelled`, or `interrupted`. The `recent_logs`, `changed_files`, `exit`, and `reason` fields should reflect the run. JSONL logs are written under `INNER_LOOP_LOG_ROOT`.
+
+## Direct HTTP check
+
+The same flow without MCP:
+
+```sh
+curl -sS -X POST http://127.0.0.1:8080/v1/tasks \
+  -H 'Content-Type: application/json' \
+  -H 'X-Inner-Loop-Client: smoke' \
+  --data '{"prompt":"Inspect this repository and report its test command. Do not modify files."}'
+
+curl -sS http://127.0.0.1:8080/v1/tasks/<task_id>
+```
+
+## Failure checks
+
+- Remove Pi authentication or point `INNER_LOOP_PI_PATH` at a failing executable: the task should end `failed` with `startup_error` or `agent_error`.
+- Stop the API while a task runs: `get_status` should report an unavailable API; `get_status` is the source of truth after recovery.
+- Stop the adapter and restart it: existing task IDs remain readable through the API.
+
+## Cleanup
+
+Stop the adapter and API with Ctrl-C, or send `SIGTERM`/`SIGINT`; the API cancels all tasks before exiting. Remove the temporary workspace and log directory if they are no longer needed.

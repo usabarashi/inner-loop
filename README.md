@@ -52,7 +52,7 @@ cabal test all
 
 ## Local runner
 
-`InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. Phase (a) uses the host Pi authentication and is limited to trusted local repositories. JSONL logs are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./docs/adr/0005-pi-invocation.md). Real Pi invocation still needs the M1-0 smoke test.
+`InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. Phase (a) uses the host Pi authentication and is limited to trusted local repositories. JSONL logs are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./docs/adr/0005-pi-invocation.md).
 
 ## HTTP API
 
@@ -93,7 +93,7 @@ The adapter listens on `http://127.0.0.1:8090/mcp` by default. Configure it with
 - `INNER_LOOP_MCP_SESSION_TTL_MS` (default `300000`)
 - `INNER_LOOP_MCP_MAX_SESSIONS` (default `100`)
 
-Use `http://127.0.0.1:8090/mcp` as the MCP Inspector Streamable HTTP URL. The adapter holds no task state or secrets. Binding `INNER_LOOP_MCP_HOST` to a non-loopback address exposes unauthenticated task submission; put authentication or network restrictions in front of it.
+Use `http://127.0.0.1:8090/mcp` as the MCP Inspector Streamable HTTP URL. The adapter holds no task state or secrets. The end-to-end manual procedure is in [`docs/phase-a-smoke.md`](./docs/phase-a-smoke.md). Binding `INNER_LOOP_MCP_HOST` to a non-loopback address exposes unauthenticated task submission; put authentication or network restrictions in front of it.
 
 ## Model checking
 

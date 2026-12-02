@@ -126,6 +126,7 @@ defaultPiModel = "opencode-go/deepseek-v4.1-flash"
 allowedEnvironmentKeys :: [String]
 allowedEnvironmentKeys =
   [ "PATH"
+  , "AGENT_GH_OP_REF"
   , "HOME"
   , "LANG"
   , "LC_ALL"

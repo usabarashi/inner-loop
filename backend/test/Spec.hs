@@ -442,6 +442,28 @@ main = hspec $ do
           )
           `finally` unsetEnv "INNER_LOOP_TEST_SECRET"
 
+    it "passes the GitHub credential reference to the fake Pi" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        previous <- lookupEnv "AGENT_GH_OP_REF"
+        fake <- writeFakePi directory $ unlines
+          [ "printf '%s\\n' \"$AGENT_GH_OP_REF\""
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        setEnv "AGENT_GH_OP_REF" "op://test/agent"
+        (do
+           launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+             `shouldReturn` Right ()
+           state <- waitForTerminal store sampleTaskId
+           state `shouldBe` Succeeded
+           stored <- readTVarIO store
+           case logsFor sampleTaskId stored of
+             Left err -> expectationFailure (show err)
+             Right entries -> entries `shouldSatisfy` any (T.isInfixOf "op://test/agent" . logMessage)
+          )
+          `finally` maybe (unsetEnv "AGENT_GH_OP_REF") (setEnv "AGENT_GH_OP_REF") previous
+
     it "runs a fake Pi process to success" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
