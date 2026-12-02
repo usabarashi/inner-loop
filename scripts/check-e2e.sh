@@ -50,6 +50,9 @@ wait_for_http() {
   return 1
 }
 
+if [ ! -d mcp-adapter/node_modules ]; then
+  (cd mcp-adapter && npm ci)
+fi
 (cd mcp-adapter && ./node_modules/.bin/tsc -p tsconfig.json)
 cabal build -v0 inner-loop-server
 server_bin="$(cabal list-bin inner-loop-server)"

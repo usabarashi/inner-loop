@@ -54,7 +54,10 @@ jobs:
           nix develop .#default --command bash scripts/check-e2e.sh
 
   nixos-test:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, YN1505AF21679, x86_64-linux]
     timeout-minutes: 60
     permissions:
