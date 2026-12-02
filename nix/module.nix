@@ -35,10 +35,10 @@ in
       description = "Home directory and state root for the dedicated service user.";
     };
 
-    path = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [ "/run/current-system/sw/bin" ];
-      description = "PATH entries for Pi and its tools.";
+    extraPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      description = "Additional packages placed on the service PATH.";
     };
 
     agentGhOpRef = lib.mkOption {
@@ -173,11 +173,17 @@ in
           "/var/lib/inner-loop"
         ];
       };
+      path = [
+        pkgs.coreutils
+        pkgs.bash
+        pkgs.git
+        pkgs.openssh
+      ]
+      ++ cfg.extraPackages;
       environment = {
         INNER_LOOP_HOST = cfg.address;
         INNER_LOOP_PORT = toString cfg.port;
         HOME = cfg.home;
-        PATH = lib.concatStringsSep ":" cfg.path;
         INNER_LOOP_WORKSPACE = cfg.workspaceRoot;
         INNER_LOOP_LOG_ROOT = cfg.logRoot;
         INNER_LOOP_PI_PATH = cfg.piPath;
