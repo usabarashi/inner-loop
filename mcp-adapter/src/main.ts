@@ -1,5 +1,5 @@
 import { createApiClient } from "./apiClient.js";
-import { createAdapterApp } from "./app.js";
+import { closeAdapterSessions, createAdapterApp } from "./app.js";
 import { loadConfig } from "./config.js";
 
 const config = loadConfig();
@@ -11,7 +11,9 @@ const httpServer = app.listen(config.port, config.host, () => {
 });
 
 function shutdown(): void {
-  httpServer.close(() => process.exit(0));
+  void closeAdapterSessions(app).finally(() => {
+    httpServer.close(() => process.exit(0));
+  });
   setTimeout(() => process.exit(1), 5000).unref();
 }
 

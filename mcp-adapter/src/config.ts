@@ -5,6 +5,7 @@ export interface AdapterConfig {
   host: string;
   port: number;
   sessionTtlMs: number;
+  maxSessions: number;
 }
 
 function readInt(name: string, fallback: number, env: NodeJS.ProcessEnv): number {
@@ -30,5 +31,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AdapterConfig 
     host: env.INNER_LOOP_MCP_HOST ?? "127.0.0.1",
     port: readInt("INNER_LOOP_MCP_PORT", 8090, env),
     sessionTtlMs: readInt("INNER_LOOP_MCP_SESSION_TTL_MS", 300000, env),
+    maxSessions: readInt("INNER_LOOP_MCP_MAX_SESSIONS", 100, env),
   };
 }

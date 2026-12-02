@@ -13,6 +13,7 @@ test("removes expired MCP sessions", async () => {
     host: "127.0.0.1",
     port: 8090,
     sessionTtlMs: 50,
+    maxSessions: 1,
   };
   const api = createApiClient(config, (async () => new Response("{}")) as typeof fetch);
   const app = createAdapterApp(config, api);
@@ -43,6 +44,23 @@ test("removes expired MCP sessions", async () => {
     const sessionId = initialized.headers.get("mcp-session-id");
     assert.ok(sessionId);
     await initialized.text();
+
+    const overLimit = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "second", version: "0.1.0" },
+        },
+      }),
+    });
+    assert.equal(overLimit.status, 503);
+    await overLimit.text();
 
     await new Promise((resolve) => setTimeout(resolve, 120));
     const expired = await fetch(url, {

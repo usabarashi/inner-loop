@@ -463,7 +463,7 @@ applyEvent runner now tid event =
   atomically $ do
     store <- readTVar (runnerStore runner)
     case applyTaskEvent now tid event store of
-      Left (StoreTransitionError _) ->
+      Left (StoreTransitionError _) | event == RequestCancel || event == TeardownComplete ->
         case getTask tid store of
           Left err -> pure (Left (RunnerStoreFailure err))
           Right task ->

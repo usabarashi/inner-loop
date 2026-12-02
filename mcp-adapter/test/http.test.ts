@@ -14,6 +14,7 @@ const config: AdapterConfig = {
   host: "127.0.0.1",
   port: 8090,
   sessionTtlMs: 300000,
+  maxSessions: 100,
 };
 
 test("serves MCP over Streamable HTTP", async () => {

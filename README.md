@@ -91,6 +91,7 @@ The adapter listens on `http://127.0.0.1:8090/mcp` by default. Configure it with
 - `INNER_LOOP_CLIENT_LABEL` (sent as `X-Inner-Loop-Client`)
 - `INNER_LOOP_API_TIMEOUT_MS`
 - `INNER_LOOP_MCP_SESSION_TTL_MS` (default `300000`)
+- `INNER_LOOP_MCP_MAX_SESSIONS` (default `100`)
 
 Use `http://127.0.0.1:8090/mcp` as the MCP Inspector Streamable HTTP URL. The adapter holds no task state or secrets. Binding `INNER_LOOP_MCP_HOST` to a non-loopback address exposes unauthenticated task submission; put authentication or network restrictions in front of it.
 

@@ -32,7 +32,14 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
       }
     }
   };
-  setInterval(cleanupExpiredSessions, Math.min(config.sessionTtlMs, 60000)).unref();
+  const cleanupTimer = setInterval(cleanupExpiredSessions, Math.min(config.sessionTtlMs, 60000));
+  cleanupTimer.unref();
+  app.locals.closeSessions = async (): Promise<void> => {
+    clearInterval(cleanupTimer);
+    const active = [...sessions.values()];
+    sessions.clear();
+    await Promise.all(active.map((session) => session.server.close().catch(() => undefined)));
+  };
 
   function touch(session: Session): void {
     session.lastSeen = Date.now();
@@ -57,6 +64,10 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
     }
     if (sessionId !== undefined || !isInitializeRequest(request.body)) {
       response.status(400).json({ error: "invalid_mcp_session" });
+      return;
+    }
+    if (sessions.size >= config.maxSessions) {
+      response.status(503).json({ error: "session_limit_reached" });
       return;
     }
 
@@ -126,4 +137,9 @@ export function failTransportResponse(response: { headersSent: boolean; writable
   } else {
     response.status(500).json({ error: "mcp_request_failed" });
   }
+}
+
+export async function closeAdapterSessions(app: Express): Promise<void> {
+  const close = app.locals.closeSessions as (() => Promise<void>) | undefined;
+  if (close !== undefined) await close();
 }
