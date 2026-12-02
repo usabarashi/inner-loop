@@ -67,7 +67,7 @@ Do not edit the lockfile by hand.
 
 ## NixOS module
 
-`nix/module.nix` provides the phase (b) service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, and the runner backend. The nspawn runner is not implemented yet, so `runner = "nspawn"` is rejected. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication there, or set `services.inner-loop.home`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
+`nix/module.nix` provides the phase (b) service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, and the runner backend. The nspawn runner is not implemented yet, so `runner = "nspawn"` is rejected. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication there, or set `services.inner-loop.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.inner-loop.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
 
 The module VM test is exposed as a package and runs in the self-hosted `nixos-test` CI job for `main` pushes and manual `workflow_dispatch` runs:
 
@@ -85,7 +85,7 @@ Start the phase (a) API on loopback:
 INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
 ```
 
-`INNER_LOOP_WORKSPACE` is required. `INNER_LOOP_HOST` selects the bind address (default `127.0.0.1`), and `INNER_LOOP_PORT` overrides the default port `8080`. `INNER_LOOP_PI_PATH` selects the Pi executable (default `pi`), and `INNER_LOOP_LOG_ROOT` selects the JSONL log root (default `var/inner-loop`). `INNER_LOOP_MODEL` overrides the default model. `INNER_LOOP_MAX_CONCURRENCY` is 1-64 and `INNER_LOOP_TIMEOUT_SECONDS` is a positive integer. `INNER_LOOP_ALLOWED_HOSTS` adds comma-separated `host:port` values to the loopback Host allowlist; it is not authentication. The API exposes:
+`INNER_LOOP_WORKSPACE` is required. `INNER_LOOP_HOST` selects the bind address (default `127.0.0.1`), and `INNER_LOOP_PORT` overrides the default port `8080`. `INNER_LOOP_PI_PATH` selects the Pi executable (default `pi`), and `INNER_LOOP_LOG_ROOT` selects the JSONL log root (default `var/inner-loop`). `INNER_LOOP_MODEL` overrides the default model. `INNER_LOOP_MAX_CONCURRENCY` is 1-64 and `INNER_LOOP_TIMEOUT_SECONDS` is 1-86400 seconds. `INNER_LOOP_ALLOWED_HOSTS` adds comma-separated `host:port` values to the loopback Host allowlist; it is not authentication. The API exposes:
 
 - `GET /healthz`
 - `POST /v1/tasks` with `prompt`, optional `repository`, `model`, and `resources`

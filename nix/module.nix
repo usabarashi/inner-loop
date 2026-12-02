@@ -6,7 +6,11 @@
 }:
 let
   cfg = config.services.inner-loop;
-  loopbackHost = cfg.address == "127.0.0.1" || cfg.address == "localhost" || cfg.address == "::1";
+  loopbackHost =
+    cfg.address == "127.0.0.1"
+    || cfg.address == "localhost"
+    || cfg.address == "::1"
+    || cfg.address == "[::1]";
 in
 {
   options.services.inner-loop = {

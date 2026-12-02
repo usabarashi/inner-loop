@@ -52,6 +52,7 @@ main = hspec $ do
       isLoopbackHost "127.0.0.1" `shouldBe` True
       isLoopbackHost "localhost" `shouldBe` True
       isLoopbackHost "::1" `shouldBe` True
+      isLoopbackHost "[::1]" `shouldBe` True
       isLoopbackHost "0.0.0.0" `shouldBe` False
       isLoopbackHost "example.com" `shouldBe` False
 
