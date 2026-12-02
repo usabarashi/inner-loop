@@ -48,6 +48,13 @@ main = hspec $ do
       parsePositiveIntBounded "VALUE" 64 "nope" `shouldSatisfy` isLeft
       parsePositiveIntBounded "VALUE" 64 "65" `shouldSatisfy` isLeft
 
+    it "recognizes only loopback hosts" $ do
+      isLoopbackHost "127.0.0.1" `shouldBe` True
+      isLoopbackHost "localhost" `shouldBe` True
+      isLoopbackHost "::1" `shouldBe` True
+      isLoopbackHost "0.0.0.0" `shouldBe` False
+      isLoopbackHost "example.com" `shouldBe` False
+
     it "accepts missing or non-empty models and rejects empty ones" $ do
       parseModel "default" Nothing `shouldBe` Right "default"
       parseModel "default" (Just "test/model") `shouldBe` Right "test/model"

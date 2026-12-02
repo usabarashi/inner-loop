@@ -32,7 +32,7 @@ in
     home = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/inner-loop";
-      description = "Home directory for the dedicated service user. Put Pi configuration, auth, and the 1Password CLI session here.";
+      description = "Home directory for the dedicated service user. Pi auth and non-interactive 1Password authentication must be provisioned for this user separately.";
     };
 
     extraPackages = lib.mkOption {
@@ -161,7 +161,6 @@ in
         ExecStart = "${cfg.package}/bin/inner-loop-server";
         User = cfg.user;
         Group = cfg.group;
-        StateDirectory = "inner-loop";
         Restart = "on-failure";
         NoNewPrivileges = true;
         PrivateTmp = true;
@@ -172,7 +171,6 @@ in
           cfg.workspaceRoot
           cfg.logRoot
           cfg.home
-          "/var/lib/inner-loop"
         ];
       };
       path = [
