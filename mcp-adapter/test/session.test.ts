@@ -66,7 +66,10 @@ test("limits concurrent sessions and removes expired sessions", async () => {
     assert.ok(reused.headers.get("mcp-session-id"));
     await reused.text();
   } finally {
-    await closeAdapterSessions(app);
-    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    try {
+      await closeAdapterSessions(app);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    }
   }
 });

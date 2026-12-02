@@ -4,7 +4,7 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createApiClient } from "../src/apiClient.js";
-import { createAdapterApp, failTransportResponse } from "../src/app.js";
+import { closeAdapterSessions, createAdapterApp, failTransportResponse } from "../src/app.js";
 import type { AdapterConfig } from "../src/config.js";
 
 const config: AdapterConfig = {
@@ -40,9 +40,19 @@ test("serves MCP over Streamable HTTP", async () => {
     const content = result.content as Array<{ type: string; text: string }>;
     assert.deepEqual(JSON.parse(content[0].text), { task_id: "task-1" });
   } finally {
-    await client.close();
-    await transport.close();
-    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    try {
+      await client.close();
+    } finally {
+      try {
+        await transport.close();
+      } finally {
+        try {
+          await closeAdapterSessions(app);
+        } finally {
+          await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+        }
+      }
+    }
   }
 });
 
