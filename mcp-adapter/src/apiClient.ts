@@ -35,7 +35,7 @@ export class ApiError extends Error {
 type FetchLike = typeof fetch;
 
 export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fetch): ApiClient {
-  async function request(path: string, init: RequestInit): Promise<unknown> {
+  async function request(path: string, init: RequestInit, timeoutMessage: string): Promise<unknown> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), config.apiTimeoutMs);
     try {
@@ -63,6 +63,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       return await response.json();
     } catch (error) {
       if (error instanceof ApiError) throw error;
+      if (controller.signal.aborted) throw new ApiError("api_timeout", timeoutMessage);
       throw new ApiError("api_unavailable", "inner-loop API is unavailable");
     } finally {
       clearTimeout(timeout);
@@ -71,17 +72,21 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
 
   return {
     async startTask(input) {
-      const body = await request("/v1/tasks", {
-        method: "POST",
-        body: JSON.stringify(input),
-      });
+      const body = await request(
+        "/v1/tasks",
+        {
+          method: "POST",
+          body: JSON.stringify(input),
+        },
+        "inner-loop API request timed out; task start may have succeeded",
+      );
       if (typeof body !== "object" || body === null || typeof (body as StartTaskResponse).task_id !== "string") {
         throw new ApiError("invalid_response", "inner-loop API returned an invalid response");
       }
       return body as StartTaskResponse;
     },
     getStatus(taskId) {
-      return request(`/v1/tasks/${encodeURIComponent(taskId)}`, { method: "GET" });
+      return request(`/v1/tasks/${encodeURIComponent(taskId)}`, { method: "GET" }, "inner-loop API request timed out");
     },
   };
 }

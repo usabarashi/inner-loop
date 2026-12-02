@@ -13,6 +13,7 @@ const config: AdapterConfig = {
   clientLabel: "test-client",
   host: "127.0.0.1",
   port: 8090,
+  sessionTtlMs: 300000,
 };
 
 test("serves MCP over Streamable HTTP", async () => {
