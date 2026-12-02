@@ -24,8 +24,9 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0003](./0003-build-toolchain.md) | Build and toolchain | Proposed | Pre-holiday / (a) |
 | [0004](./0004-github-token-and-resource-defaults.md) | GitHub token and resource defaults | Proposed | Pre-holiday / (b)(d) |
 | [0005](./0005-pi-invocation.md) | Pi invocation contract | Proposed | (a) / M1-0 |
+| [0006](./0006-container-launch-method.md) | Container launch method | Proposed | (b) |
 
-Add 0006 and later when a phase needs them.
+Add later ADRs when a phase needs them.
 
 ## Template
 
