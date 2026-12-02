@@ -1,6 +1,11 @@
 { pkgs, package }:
 let
-  fakePi = pkgs.writeShellScript "fake-pi" "exit 0";
+  fakePi = pkgs.writeShellScript "fake-pi" ''
+    if [ "$1" != "--mode" ] || [ "$2" != "json" ] || [ "$3" != "--model" ] || [ "$4" != "test/model" ]; then
+      exit 1
+    fi
+    exit 0
+  '';
 in
 pkgs.testers.nixosTest {
   name = "inner-loop-module";
@@ -11,6 +16,7 @@ pkgs.testers.nixosTest {
       enable = true;
       inherit package;
       piPath = "${fakePi}";
+      model = "test/model";
     };
   };
 

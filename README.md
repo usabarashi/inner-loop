@@ -75,7 +75,7 @@ The module VM test is exposed as a package and runs in the self-hosted `nixos-te
 nix build .#packages.x86_64-linux.nixos-test
 ```
 
-The self-hosted job requires a Linux host with KVM. General Haskell and MCP tests remain on GitHub-hosted runners.
+The self-hosted job requires a Linux host with KVM. General Haskell and MCP tests remain on GitHub-hosted runners. Only the self-hosted `nixos-test` job is skipped on pull requests. This condition is not access control. Before enabling the runner, restrict it to this workflow on the protected `main` ref, including for manual dispatches.
 
 ## HTTP API
 
