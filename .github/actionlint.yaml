@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - YN1505AF21679
+    - x86_64-linux

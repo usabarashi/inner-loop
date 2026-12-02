@@ -12,11 +12,50 @@
         "x86_64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
+
+      haskellPackage =
+        pkgs:
+        (pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callCabal2nix "inner-loop-api" ./backend { })
+          (drv: {
+            doCheck = false;
+          })
+        ).overrideAttrs
+          (old: {
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+              pkgs.zlib.dev
+              pkgs.zstd
+              pkgs.xz
+              pkgs.bzip2
+            ];
+            buildInputs = (old.buildInputs or [ ]) ++ [
+              pkgs.zlib
+              pkgs.zstd
+              pkgs.xz
+              pkgs.bzip2
+            ];
+          });
     in
     {
+      packages = forAllSystems (
+        pkgs:
+        {
+          default = haskellPackage pkgs;
+          inner-loop-api = haskellPackage pkgs;
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          nixos-test = import ./nix/tests/module.nix {
+            inherit pkgs;
+            package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          };
+        }
+      );
+
+      nixosModules.default = import ./nix/module.nix;
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
+            actionlint
             cabal-install
             ghc
             git
@@ -30,20 +69,22 @@
             xz
             bzip2
           ];
-          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.zstd pkgs.xz pkgs.bzip2 ];
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+            pkgs.zstd
+            pkgs.xz
+            pkgs.bzip2
+          ];
         };
       });
 
       checks = forAllSystems (pkgs: {
-        haskell =
-          (pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callCabal2nix "inner-loop-api" ./backend { })
-            (drv: {
-              doCheck = true;
-              testTargets = [ "spec" "api-spec" ];
-            })).overrideAttrs (old: {
-            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.zlib.dev pkgs.zstd pkgs.xz pkgs.bzip2 ];
-            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zlib pkgs.zstd pkgs.xz pkgs.bzip2 ];
-          });
+        haskell = pkgs.haskell.lib.overrideCabal (haskellPackage pkgs) (drv: {
+          doCheck = true;
+          testTargets = [
+            "spec"
+            "api-spec"
+          ];
+        });
 
         tla =
           pkgs.runCommand "inner-loop-tla"

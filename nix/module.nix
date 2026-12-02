@@ -1,0 +1,204 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.inner-loop;
+  loopbackHost =
+    cfg.address == "127.0.0.1"
+    || cfg.address == "localhost"
+    || cfg.address == "::1"
+    || cfg.address == "[::1]";
+in
+{
+  options.services.inner-loop = {
+    enable = lib.mkEnableOption "inner-loop task API";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      description = "inner-loop API package providing bin/inner-loop-server.";
+    };
+
+    address = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1";
+      description = "Address for the Web API. Host allowlisting mitigates DNS rebinding but is not authentication; a non-loopback binding accepts unauthenticated task submission.";
+    };
+
+    port = lib.mkOption {
+      type = lib.types.port;
+      default = 8080;
+      description = "TCP port for the Web API.";
+    };
+
+    home = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/inner-loop";
+      description = "Home directory for the dedicated service user. Pi auth and non-interactive 1Password authentication must be provisioned for this user separately.";
+    };
+
+    extraPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      description = "Additional packages placed on the service PATH.";
+    };
+
+    agentGhOpRef = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional op:// reference for Pi's GitHub credential wrapper. It is a reference, not a secret.";
+    };
+
+    workspaceRoot = lib.mkOption {
+      type = lib.types.path;
+      default = "/var/lib/inner-loop/workspace";
+      description = "Working directory containing the repositories tasks may modify.";
+    };
+
+    logRoot = lib.mkOption {
+      type = lib.types.path;
+      default = "/var/lib/inner-loop/logs";
+      description = "Root for per-task JSONL logs.";
+    };
+
+    piPath = lib.mkOption {
+      type = lib.types.str;
+      default = "pi";
+      description = "Absolute Pi executable path, or a command available on the service PATH.";
+    };
+
+    max_concurrency = lib.mkOption {
+      type = lib.types.ints.between 1 64;
+      default = 2;
+      description = "Maximum number of concurrently running tasks.";
+    };
+
+    cpu = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 2;
+      description = "CPU limit reserved for the nspawn backend; ignored by the local runner.";
+    };
+
+    memory = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 4096;
+      description = "Memory limit in MiB reserved for the nspawn backend; ignored by the local runner.";
+    };
+
+    timeout = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 1800;
+      description = "Default task timeout in seconds.";
+    };
+
+    model = lib.mkOption {
+      type = lib.types.str;
+      default = "opencode-go/deepseek-v4.1-flash";
+      description = "Default Pi model; a task may override it.";
+    };
+
+    runner = lib.mkOption {
+      type = lib.types.enum [
+        "local"
+        "nspawn"
+      ];
+      default = "local";
+      description = "Execution backend. nspawn is not implemented yet.";
+    };
+
+    user = lib.mkOption {
+      type = lib.types.str;
+      default = "inner-loop";
+      description = "Dedicated system user for the API and Pi processes.";
+    };
+
+    group = lib.mkOption {
+      type = lib.types.str;
+      default = "inner-loop";
+      description = "Group for the dedicated system user.";
+    };
+
+    allowedHosts = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Additional host:port values for the HTTP Host allowlist.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.runner == "local";
+        message = "The nspawn runner is not implemented yet; set services.inner-loop.runner = \"local\".";
+      }
+      {
+        assertion = loopbackHost || cfg.allowedHosts != [ ];
+        message = "A non-loopback API address requires services.inner-loop.allowedHosts.";
+      }
+    ];
+
+    warnings =
+      lib.optional (cfg.runner == "local" && (cfg.cpu != 2 || cfg.memory != 4096))
+        "services.inner-loop.cpu and .memory are ignored by the local runner; they apply to the nspawn backend.";
+
+    users.groups.${cfg.group} = { };
+    users.users.${cfg.user} = {
+      isSystemUser = true;
+      group = cfg.group;
+      home = cfg.home;
+      createHome = false;
+    };
+
+    systemd.tmpfiles.rules = [
+      "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -"
+      "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -"
+      "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
+    ];
+
+    systemd.services.inner-loop = {
+      description = "inner-loop task API";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      serviceConfig = {
+        ExecStart = "${cfg.package}/bin/inner-loop-server";
+        User = cfg.user;
+        Group = cfg.group;
+        Restart = "on-failure";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = true;
+        ProtectSystem = "strict";
+        RestrictSUIDSGID = true;
+        ReadWritePaths = [
+          cfg.workspaceRoot
+          cfg.logRoot
+          cfg.home
+        ];
+      };
+      path = [
+        pkgs.coreutils
+        pkgs.bash
+        pkgs.git
+        pkgs.openssh
+      ]
+      ++ cfg.extraPackages;
+      environment = {
+        INNER_LOOP_HOST = cfg.address;
+        INNER_LOOP_PORT = toString cfg.port;
+        HOME = cfg.home;
+        INNER_LOOP_WORKSPACE = cfg.workspaceRoot;
+        INNER_LOOP_LOG_ROOT = cfg.logRoot;
+        INNER_LOOP_PI_PATH = cfg.piPath;
+        INNER_LOOP_MODEL = cfg.model;
+        INNER_LOOP_MAX_CONCURRENCY = toString cfg.max_concurrency;
+        INNER_LOOP_TIMEOUT_SECONDS = toString cfg.timeout;
+        INNER_LOOP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
+      }
+      // lib.optionalAttrs (cfg.agentGhOpRef != null) {
+        AGENT_GH_OP_REF = cfg.agentGhOpRef;
+      };
+    };
+  };
+}

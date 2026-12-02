@@ -3,27 +3,62 @@ name: ci
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  mcp:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@v5.1.0
+      - uses: actions/setup-node@v5.0.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: mcp-adapter/package-lock.json
       - run: cd mcp-adapter && npm ci && npm test
-      - uses: cachix/install-nix-action@v31
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5.1.0
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cabal/packages
+            ~/.cabal/store
+          key: cabal-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
+          restore-keys: |
+            cabal-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-
+      - uses: cachix/install-nix-action@v31.11.5
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - run: |
-          mkdir -p "$RUNNER_TEMP/cabal"
-          printf 'repository hackage.haskell.org\n  url: https://hackage.haskell.org/\n' > "$RUNNER_TEMP/cabal/config"
-          export CABAL_DIR="$RUNNER_TEMP/cabal"
-          nix develop .#default --command bash -c 'cabal update && cabal test all && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-tla-mutations.sh'
+          mkdir -p "$HOME/.cabal"
+          printf 'repository hackage.haskell.org\n  url: https://hackage.haskell.org/\n' > "$HOME/.cabal/config"
+          export CABAL_DIR="$HOME/.cabal"
+          nix develop .#default --command bash -c 'actionlint .github/workflows/ci.yml && cabal update && cabal test all && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-tla-mutations.sh'
           nix flake check
           nix develop .#default --command bash scripts/check-e2e.sh
+
+  nixos-test:
+    if: >
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: [self-hosted, YN1505AF21679, x86_64-linux]
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5.1.0
+      - run: nix build .#packages.x86_64-linux.nixos-test --print-build-logs

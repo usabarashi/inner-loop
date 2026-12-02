@@ -4,15 +4,18 @@ module Main (main) where
 import Control.Concurrent.STM (newTVarIO)
 import Control.Monad (void)
 import qualified Data.ByteString as BS
+import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnv, shutdownApp)
-import InnerLoop.Runner (RunnerConfig (..), defaultRunnerConfig, newRunner)
+import InnerLoop.Config (isLoopbackHost, parseModel, parsePositiveIntBounded)
+import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawn, newRunner, piArguments)
 import InnerLoop.Store (emptyStore)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
 import System.Directory (doesDirectoryExist)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (ExitSuccess))
+import System.IO (hPutStrLn, stderr)
 import System.Posix.Process (exitImmediately)
 import System.Posix.Signals (Handler (Catch), installHandler, sigINT, sigTERM)
 import Text.Read (readMaybe)
@@ -21,15 +24,26 @@ main :: IO ()
 main = do
   workspace <- requireWorkspace
   port <- maybe 8080 parsePort <$> lookupEnv "INNER_LOOP_PORT"
+  host <- maybe "127.0.0.1" id <$> lookupEnv "INNER_LOOP_HOST"
+  warnIfNonLoopback host
   extraHosts <- parseAllowedHosts <$> lookupEnv "INNER_LOOP_ALLOWED_HOSTS"
   piPath <- maybe "pi" id <$> lookupEnv "INNER_LOOP_PI_PATH"
   logRoot <- maybe "var/inner-loop" id <$> lookupEnv "INNER_LOOP_LOG_ROOT"
+  model <- lookupModel
+  maxConcurrency <- readPositiveIntBounded "INNER_LOOP_MAX_CONCURRENCY" 2 64
+  timeoutSeconds <- readPositiveIntBounded "INNER_LOOP_TIMEOUT_SECONDS" 1800 86400
   store <- newTVarIO emptyStore
-  let runnerConfig = (defaultRunnerConfig piPath workspace) {runnerLogRoot = logRoot}
+  let runnerConfig =
+        (defaultRunnerConfig piPath workspace)
+          { runnerSpawn = localSpawn piPath (piArguments model)
+          , runnerMaxConcurrency = maxConcurrency
+          , runnerDefaultTimeoutSeconds = timeoutSeconds
+          , runnerLogRoot = logRoot
+          }
   runner <- newRunner runnerConfig store
   env <- newAppEnv store runner workspace (ApiConfig port extraHosts)
   installShutdown env
-  runSettings (setHost "127.0.0.1" (setPort port defaultSettings)) (apiApp env)
+  runSettings (setHost (fromString host) (setPort port defaultSettings)) (apiApp env)
 
 requireWorkspace :: IO FilePath
 requireWorkspace = do
@@ -48,11 +62,29 @@ installShutdown env = do
   void $ installHandler sigTERM (Catch shutdown) Nothing
   void $ installHandler sigINT (Catch shutdown) Nothing
 
+warnIfNonLoopback :: String -> IO ()
+warnIfNonLoopback host =
+  if isLoopbackHost host
+    then pure ()
+    else hPutStrLn stderr "warning: INNER_LOOP_HOST is non-loopback; Host allowlisting is not authentication."
+
+lookupModel :: IO String
+lookupModel = do
+  value <- lookupEnv "INNER_LOOP_MODEL"
+  either (ioError . userError) pure (parseModel defaultPiModel value)
+
 parsePort :: String -> Int
 parsePort value =
   case readMaybe value of
     Just port -> port
     Nothing -> error ("invalid INNER_LOOP_PORT: " <> value)
+
+readPositiveIntBounded :: String -> Int -> Int -> IO Int
+readPositiveIntBounded name fallback limit = do
+  value <- lookupEnv name
+  case value of
+    Nothing -> pure fallback
+    Just raw -> either (ioError . userError) pure (parsePositiveIntBounded name limit raw)
 
 parseAllowedHosts :: Maybe String -> [BS.ByteString]
 parseAllowedHosts Nothing = []
