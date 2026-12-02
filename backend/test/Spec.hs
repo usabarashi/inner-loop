@@ -464,6 +464,28 @@ main = hspec $ do
           )
           `finally` maybe (unsetEnv "AGENT_GH_OP_REF") (setEnv "AGENT_GH_OP_REF") previous
 
+    it "does not pass a raw GitHub credential value to the fake Pi" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        previous <- lookupEnv "AGENT_GH_OP_REF"
+        fake <- writeFakePi directory $ unlines
+          [ "printf '%s\\n' \"$AGENT_GH_OP_REF\""
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        setEnv "AGENT_GH_OP_REF" "ghp_raw_secret_value"
+        (do
+           launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+             `shouldReturn` Right ()
+           state <- waitForTerminal store sampleTaskId
+           state `shouldBe` Succeeded
+           stored <- readTVarIO store
+           case logsFor sampleTaskId stored of
+             Left err -> expectationFailure (show err)
+             Right entries -> entries `shouldSatisfy` all (not . T.isInfixOf "ghp_raw_secret_value" . logMessage)
+          )
+          `finally` maybe (unsetEnv "AGENT_GH_OP_REF") (setEnv "AGENT_GH_OP_REF") previous
+
     it "runs a fake Pi process to success" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines

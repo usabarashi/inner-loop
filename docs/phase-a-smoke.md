@@ -56,7 +56,7 @@ Expected: the adapter listens on `127.0.0.1:8090/mcp`, and `GET /healthz` return
 5. Copy the returned `task_id`.
 6. Call `get_status` with that `task_id` and repeat until the state is terminal.
 
-Expected states: `queued`, `starting`, `running`, then `succeeded`, `failed`, `cancelled`, or `interrupted`. The `recent_logs`, `changed_files`, `exit`, and `reason` fields should reflect the run. JSONL logs are written under `INNER_LOOP_LOG_ROOT`.
+Expected states: `queued`, `starting`, `running`, then `succeeded`, `failed`, `cancelled`, or `interrupted`. On success, `changed_files` should be empty for this read-only prompt. The `recent_logs`, `exit`, and `reason` fields should reflect the run. JSONL logs are written under `INNER_LOOP_LOG_ROOT`.
 
 ## Direct HTTP check
 
@@ -73,7 +73,10 @@ curl -sS http://127.0.0.1:8080/v1/tasks/<task_id>
 
 ## Failure checks
 
-- Remove Pi authentication or point `INNER_LOOP_PI_PATH` at a failing executable: the task should end `failed` with `startup_error` or `agent_error`.
+- Point `INNER_LOOP_PI_PATH` at a missing executable or a failing working directory: the task should end `failed` with `startup_error`.
+- Start Pi without usable authentication: the task should end `failed` with `agent_error`.
+- Force a timeout: the task should end `failed` with `timeout`.
+- Fail process teardown: the task should end `failed` with `teardown_error`.
 - Stop the API while a task runs: `get_status` should report an unavailable API; `get_status` is the source of truth after recovery.
 - Stop the adapter and restart it: existing task IDs remain readable through the API.
 
