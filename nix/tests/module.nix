@@ -26,6 +26,7 @@ pkgs.testers.nixosTest {
 
   testScript = ''
     import json
+    import time
 
     machine.wait_for_unit("inner-loop.service")
     machine.wait_for_open_port(8080)
@@ -50,7 +51,7 @@ pkgs.testers.nixosTest {
         ).strip()
         if state == "succeeded":
             break
-        machine.sleep(0.1)
+        time.sleep(0.1)
     assert state == "succeeded", state
   '';
 }
