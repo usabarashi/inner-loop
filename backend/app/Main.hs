@@ -14,6 +14,7 @@ import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
 import System.Directory (doesDirectoryExist)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (ExitSuccess))
+import System.IO (hPutStrLn, stderr)
 import System.Posix.Process (exitImmediately)
 import System.Posix.Signals (Handler (Catch), installHandler, sigINT, sigTERM)
 import Text.Read (readMaybe)
@@ -23,11 +24,12 @@ main = do
   workspace <- requireWorkspace
   port <- maybe 8080 parsePort <$> lookupEnv "INNER_LOOP_PORT"
   host <- maybe "127.0.0.1" id <$> lookupEnv "INNER_LOOP_HOST"
+  warnIfNonLoopback host
   extraHosts <- parseAllowedHosts <$> lookupEnv "INNER_LOOP_ALLOWED_HOSTS"
   piPath <- maybe "pi" id <$> lookupEnv "INNER_LOOP_PI_PATH"
   logRoot <- maybe "var/inner-loop" id <$> lookupEnv "INNER_LOOP_LOG_ROOT"
-  model <- maybe defaultPiModel id <$> lookupEnv "INNER_LOOP_MODEL"
-  maxConcurrency <- readPositiveInt "INNER_LOOP_MAX_CONCURRENCY" 2
+  model <- lookupModel
+  maxConcurrency <- readPositiveIntBounded "INNER_LOOP_MAX_CONCURRENCY" 2 64
   timeoutSeconds <- readPositiveInt "INNER_LOOP_TIMEOUT_SECONDS" 1800
   store <- newTVarIO emptyStore
   let runnerConfig =
@@ -59,11 +61,32 @@ installShutdown env = do
   void $ installHandler sigTERM (Catch shutdown) Nothing
   void $ installHandler sigINT (Catch shutdown) Nothing
 
+warnIfNonLoopback :: String -> IO ()
+warnIfNonLoopback host =
+  if host `elem` ["127.0.0.1", "localhost", "::1", "[::1]"]
+    then pure ()
+    else hPutStrLn stderr "warning: INNER_LOOP_HOST is non-loopback; Host allowlisting is not authentication."
+
+lookupModel :: IO String
+lookupModel = do
+  value <- lookupEnv "INNER_LOOP_MODEL"
+  case value of
+    Nothing -> pure defaultPiModel
+    Just model | not (null model) -> pure model
+    Just _ -> ioError (userError "INNER_LOOP_MODEL must not be empty")
+
 parsePort :: String -> Int
 parsePort value =
   case readMaybe value of
     Just port -> port
     Nothing -> error ("invalid INNER_LOOP_PORT: " <> value)
+
+readPositiveIntBounded :: String -> Int -> Int -> IO Int
+readPositiveIntBounded name fallback limit = do
+  value <- readPositiveInt name fallback
+  if value <= limit
+    then pure value
+    else ioError (userError (name <> " must be at most " <> show limit))
 
 readPositiveInt :: String -> Int -> IO Int
 readPositiveInt name fallback = do

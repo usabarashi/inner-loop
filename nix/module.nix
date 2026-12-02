@@ -20,13 +20,31 @@ in
     address = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1";
-      description = "Address for the Web API. Keep this on loopback unless an authenticating proxy is in front.";
+      description = "Address for the Web API. Host allowlisting mitigates DNS rebinding but is not authentication; a non-loopback binding accepts unauthenticated task submission.";
     };
 
     port = lib.mkOption {
       type = lib.types.port;
       default = 8080;
       description = "TCP port for the Web API.";
+    };
+
+    home = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/inner-loop";
+      description = "Home directory and state root for the dedicated service user.";
+    };
+
+    path = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "/run/current-system/sw/bin" ];
+      description = "PATH entries for Pi and its tools.";
+    };
+
+    agentGhOpRef = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional op:// reference for Pi's GitHub credential wrapper. It is a reference, not a secret.";
     };
 
     workspaceRoot = lib.mkOption {
@@ -48,7 +66,7 @@ in
     };
 
     max_concurrency = lib.mkOption {
-      type = lib.types.ints.positive;
+      type = lib.types.ints.between 1 64;
       default = 2;
       description = "Maximum number of concurrently running tasks.";
     };
@@ -56,13 +74,13 @@ in
     cpu = lib.mkOption {
       type = lib.types.ints.positive;
       default = 2;
-      description = "CPU limit reserved for the nspawn backend.";
+      description = "CPU limit reserved for the nspawn backend; ignored by the local runner.";
     };
 
     memory = lib.mkOption {
       type = lib.types.ints.positive;
       default = 4096;
-      description = "Memory limit in MiB reserved for the nspawn backend.";
+      description = "Memory limit in MiB reserved for the nspawn backend; ignored by the local runner.";
     };
 
     timeout = lib.mkOption {
@@ -117,11 +135,15 @@ in
       }
     ];
 
+    warnings =
+      lib.optional (cfg.runner == "local" && (cfg.cpu != 2 || cfg.memory != 4096))
+        "services.inner-loop.cpu and .memory are ignored by the local runner; they apply to the nspawn backend.";
+
     users.groups.${cfg.group} = { };
     users.users.${cfg.user} = {
       isSystemUser = true;
       group = cfg.group;
-      home = "/var/lib/inner-loop";
+      home = cfg.home;
       createHome = false;
     };
 
@@ -154,6 +176,8 @@ in
       environment = {
         INNER_LOOP_HOST = cfg.address;
         INNER_LOOP_PORT = toString cfg.port;
+        HOME = cfg.home;
+        PATH = lib.concatStringsSep ":" cfg.path;
         INNER_LOOP_WORKSPACE = cfg.workspaceRoot;
         INNER_LOOP_LOG_ROOT = cfg.logRoot;
         INNER_LOOP_PI_PATH = cfg.piPath;
@@ -161,6 +185,9 @@ in
         INNER_LOOP_MAX_CONCURRENCY = toString cfg.max_concurrency;
         INNER_LOOP_TIMEOUT_SECONDS = toString cfg.timeout;
         INNER_LOOP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
+      }
+      // lib.optionalAttrs (cfg.agentGhOpRef != null) {
+        AGENT_GH_OP_REF = cfg.agentGhOpRef;
       };
     };
   };
