@@ -39,7 +39,7 @@ wait_for_http() {
   local pid="$2"
   for _ in $(seq 1 100); do
     kill -0 "$pid" 2>/dev/null || { echo "process $pid exited before $url" >&2; return 1; }
-    if curl --connect-timeout 1 --max-time 2 -fsS "$url" >/dev/null 2>&1; then
+    if node -e 'fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }).then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))' "$url" >/dev/null 2>&1; then
       sleep 0.2
       kill -0 "$pid" 2>/dev/null || { echo "process $pid exited after $url" >&2; return 1; }
       return 0
@@ -50,6 +50,7 @@ wait_for_http() {
   return 1
 }
 
+(cd mcp-adapter && ./node_modules/.bin/tsc -p tsconfig.json)
 cabal build -v0 inner-loop-server
 server_bin="$(cabal list-bin inner-loop-server)"
 ensure_port_free "$api_port"

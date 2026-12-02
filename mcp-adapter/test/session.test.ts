@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { createApiClient } from "../src/apiClient.js";
-import { createAdapterApp } from "../src/app.js";
+import { closeAdapterSessions, createAdapterApp } from "../src/app.js";
 import type { AdapterConfig } from "../src/config.js";
 
 test("limits concurrent sessions and removes expired sessions", async () => {
@@ -66,6 +66,7 @@ test("limits concurrent sessions and removes expired sessions", async () => {
     assert.ok(reused.headers.get("mcp-session-id"));
     await reused.text();
   } finally {
+    await closeAdapterSessions(app);
     await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   }
 });
