@@ -9,17 +9,17 @@
 
 ## Context
 
-Phase (b) replaces the local process runner with an nspawn container per task while keeping the HTTP API and runner contract stable. The container must mount one trusted repository, start Pi, expose logs, stop on cancellation or timeout, and be removed after the task. The module and tests must work on the Mac-hosted aarch64 VM and on the eventual x86_64 server.
+Phase (b) replaces the local process runner with an nspawn container per task while keeping the HTTP API and runner contract stable. The container must mount one trusted task repository, start Pi, expose logs, report Pi's exit, stop on cancellation or timeout, and be removed after the task. The module and tests must work on the Mac-hosted aarch64 VM and on the eventual x86_64 server. The flake evaluated by `nixos-container create --flake` is the managed inner-loop configuration; the task repository is a separate bind mount, not the flake input.
 
 The two candidates have different operational shapes:
 
-- `nixos-container create --flake` asks NixOS to evaluate a flake and create a managed container configuration per task.
+- `nixos-container create --flake` asks NixOS to evaluate the managed inner-loop flake configuration and create a managed container per task; the task repository is only a workspace bind mount.
 - A predefined container template started with `systemd-nspawn` uses a prepared root filesystem and runtime mount/network setup.
 
 ## Confirmed constraints
 
 - Use a NixOS Container (nspawn) as the default isolation environment. Do not introduce microvm.nix in the initial implementation.
-- The repository is a Nix flake and must build for aarch64 and x86_64.
+- The managed inner-loop flake must build for aarch64 and x86_64.
 - Bind-mount the task repository into the container.
 - Do not pass secrets into the container. Credential injection belongs to the egress proxy in phase (d).
 - Container creation and destruction must be covered by an automated VM test where the environment permits.
@@ -29,7 +29,7 @@ The two candidates have different operational shapes:
 
 ### 1. Keep the backend seam
 
-Implement a `ContainerBackend` interface with operations for create, start, stop, destroy, and log collection. The HTTP API and task state machine must not depend on which method is selected. This lets phase (b) compare the methods without changing the persistence or API contracts.
+Implement a `ContainerBackend` interface with operations for create, start, wait for Pi exit with its exit status, stop, destroy, and log collection. The HTTP API and task state machine must not depend on which method is selected. The wait operation returns Pi's exit status or terminating signal. The runner combines that result with its own recorded stop reason (cancellation or timeout) to decide the task result; cancellation and timeout must not be inferred from the wait result alone.
 
 ### 2. Comparison criteria
 
@@ -54,7 +54,7 @@ Until the spike and user decision finish, implement one backend behind the inter
 
 ### 4. Module boundary
 
-The NixOS module owns configuration, service wiring, and the container backend choice. It must not embed secrets. The runner receives only the container identity, wait/stop operations, and log handles through the existing seams.
+The NixOS module owns configuration, service wiring, and the container backend choice. It must not embed secrets. The runner receives only the container identity, the wait operation and exit result, stop/destroy operations, and log handles through the existing seams.
 
 ## Alternatives
 
