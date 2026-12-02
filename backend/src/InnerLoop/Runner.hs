@@ -102,7 +102,8 @@ data RunnerError
   | RunnerAlreadyLaunched TaskId
   | RunnerInvalidWorkingDirectory FilePath String
   | RunnerTaskNotQueued TaskState
-  | RunnerTaskNotCancellable TaskState
+  | RunnerTaskNotCancellable AttemptId TaskState
+  | RunnerCancelConflict AttemptId TaskState
   | RunnerStoreFailure StoreError
   | RunnerSpawnFailure TaskId String
   deriving stock (Eq, Show)
@@ -114,7 +115,8 @@ runnerErrorText err = case err of
   RunnerAlreadyLaunched tid -> "task is already launched: " <> taskIdText tid
   RunnerInvalidWorkingDirectory path message -> "invalid working directory " <> T.pack path <> ": " <> T.pack message
   RunnerTaskNotQueued state -> "task is not queued: " <> stateToText state
-  RunnerTaskNotCancellable state -> "task is not cancellable: " <> stateToText state
+  RunnerTaskNotCancellable _ state -> "task is not cancellable: " <> stateToText state
+  RunnerCancelConflict _ state -> "task is not cancellable: " <> stateToText state
   RunnerStoreFailure storeError -> storeErrorText storeError
   RunnerSpawnFailure tid message -> "cannot spawn " <> taskIdText tid <> ": " <> T.pack message
 
@@ -258,7 +260,7 @@ cancelTask runner tid = do
       Starting -> cancelLiveOrLocally runner tid
       Running -> cancelLiveOrLocally runner tid
       Cancelling -> cancelLiveOrLocally runner tid
-      state -> pure (Left (RunnerTaskNotCancellable state))
+      state -> pure (Left (RunnerTaskNotCancellable (attemptId current) state))
 
 validateWorkingDirectory :: RunnerConfig -> FilePath -> IO (Either RunnerError FilePath)
 validateWorkingDirectory config cwd = do
@@ -461,6 +463,12 @@ applyEvent runner now tid event =
   atomically $ do
     store <- readTVar (runnerStore runner)
     case applyTaskEvent now tid event store of
+      Left (StoreTransitionError _) | event == RequestCancel || event == TeardownComplete ->
+        case getTask tid store of
+          Left err -> pure (Left (RunnerStoreFailure err))
+          Right task ->
+            let attempt = currentAttempt task
+             in pure (Left (RunnerCancelConflict (attemptId attempt) (attemptState attempt)))
       Left err -> pure (Left (RunnerStoreFailure err))
       Right updated -> writeTVar (runnerStore runner) updated >> pure (Right ())
 

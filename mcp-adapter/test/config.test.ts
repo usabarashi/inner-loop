@@ -1,0 +1,29 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createApiClient, ApiError } from "../src/apiClient.js";
+import { loadConfig } from "../src/config.js";
+
+test("loads defaults and validates the client label", () => {
+  const config = loadConfig({});
+  assert.equal(config.clientLabel, "mcp-adapter");
+  assert.equal(config.host, "127.0.0.1");
+  assert.equal(config.port, 8090);
+  assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "x".repeat(65) }));
+  assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "bad\nlabel" }));
+  assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "" }));
+});
+
+test("reports an unknown start result on timeout", async () => {
+  const config = loadConfig({ INNER_LOOP_API_TIMEOUT_MS: "10" });
+  const timeoutFetch = ((_url: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+    })) as typeof fetch;
+  const api = createApiClient(config, timeoutFetch);
+  await assert.rejects(api.startTask({ prompt: "hello" }), (error: unknown) => {
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.code, "api_timeout");
+    assert.match(error.message, /start may have succeeded/);
+    return true;
+  });
+});

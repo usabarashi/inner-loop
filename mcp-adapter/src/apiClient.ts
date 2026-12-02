@@ -1,0 +1,92 @@
+import type { AdapterConfig } from "./config.js";
+
+export interface StartTaskInput {
+  prompt: string;
+  repository?: string;
+  model?: string;
+  resources?: {
+    cpu?: number;
+    memory_mib?: number;
+    timeout_seconds?: number;
+  };
+}
+
+export interface StartTaskResponse {
+  task_id: string;
+}
+
+export interface ApiClient {
+  startTask(input: StartTaskInput): Promise<StartTaskResponse>;
+  getStatus(taskId: string): Promise<unknown>;
+}
+
+export class ApiError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(code: string, message: string, status = 0) {
+    super(message);
+    this.name = "ApiError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+type FetchLike = typeof fetch;
+
+export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fetch): ApiClient {
+  async function request(path: string, init: RequestInit, timeoutMessage: string): Promise<unknown> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), config.apiTimeoutMs);
+    try {
+      const response = await fetchImpl(`${config.apiUrl}${path}`, {
+        ...init,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Inner-Loop-Client": config.clientLabel,
+          ...init.headers,
+        },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        let code = "http_error";
+        let message = "inner-loop API request failed";
+        try {
+          const body = (await response.json()) as { error?: { code?: unknown; message?: unknown } };
+          if (typeof body.error?.code === "string") code = body.error.code;
+          if (typeof body.error?.message === "string") message = body.error.message;
+        } catch {
+          // The API may return a non-JSON error body.
+        }
+        throw new ApiError(code, message, response.status);
+      }
+      return await response.json();
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (controller.signal.aborted) throw new ApiError("api_timeout", timeoutMessage);
+      throw new ApiError("api_unavailable", "inner-loop API is unavailable");
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  return {
+    async startTask(input) {
+      const body = await request(
+        "/v1/tasks",
+        {
+          method: "POST",
+          body: JSON.stringify(input),
+        },
+        "inner-loop API request timed out; task start may have succeeded",
+      );
+      if (typeof body !== "object" || body === null || typeof (body as StartTaskResponse).task_id !== "string") {
+        throw new ApiError("invalid_response", "inner-loop API returned an invalid response");
+      }
+      return body as StartTaskResponse;
+    },
+    getStatus(taskId) {
+      return request(`/v1/tasks/${encodeURIComponent(taskId)}`, { method: "GET" }, "inner-loop API request timed out");
+    },
+  };
+}
