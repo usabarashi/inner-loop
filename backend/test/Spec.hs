@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (IOException, catch, finally)
+import Control.Exception (IOException, bracket, catch, finally)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void)
 import Data.Aeson (eitherDecode, encode)
@@ -24,6 +24,7 @@ import InnerLoop.Store
 import InnerLoop.Types
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
+import qualified System.Posix.Env as Posix
 import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
@@ -462,29 +463,28 @@ main = hspec $ do
              Left err -> expectationFailure (show err)
              Right entries -> entries `shouldSatisfy` any (T.isInfixOf "op://test/agent" . logMessage)
           )
-          `finally` maybe (unsetEnv "AGENT_GH_OP_REF") (setEnv "AGENT_GH_OP_REF") previous
+          `finally` restoreAgentRef previous
 
     it "does not pass a raw GitHub credential value to the fake Pi" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
-        previous <- lookupEnv "AGENT_GH_OP_REF"
         fake <- writeFakePi directory $ unlines
-          [ "printf '%s\\n' \"$AGENT_GH_OP_REF\""
+          [ "if [ \"${AGENT_GH_OP_REF+x}\" = x ]; then exit 1; fi"
           , "exit 0"
           ]
-        store <- newTaskStore
-        runner <- newRunner (testRunnerConfig directory fake 5) store
-        setEnv "AGENT_GH_OP_REF" "ghp_raw_secret_value"
-        (do
-           launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
-             `shouldReturn` Right ()
-           state <- waitForTerminal store sampleTaskId
-           state `shouldBe` Succeeded
-           stored <- readTVarIO store
-           case logsFor sampleTaskId stored of
-             Left err -> expectationFailure (show err)
-             Right entries -> entries `shouldSatisfy` all (not . T.isInfixOf "ghp_raw_secret_value" . logMessage)
+        bracket
+          (do
+             previous <- lookupEnv "AGENT_GH_OP_REF"
+             setEnv "AGENT_GH_OP_REF" "ghp_raw_secret_value"
+             pure previous
           )
-          `finally` maybe (unsetEnv "AGENT_GH_OP_REF") (setEnv "AGENT_GH_OP_REF") previous
+          (\previous -> restoreAgentRef previous)
+          (\_ -> do
+             store <- newTaskStore
+             runner <- newRunner (testRunnerConfig directory fake 5) store
+             launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+               `shouldReturn` Right ()
+             waitForTerminal store sampleTaskId `shouldReturn` Succeeded
+          )
 
     it "runs a fake Pi process to success" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
@@ -840,6 +840,9 @@ waitForTerminal store tid = waitForState store tid isTerminal
 
 waitForRunning :: TVar Store -> TaskId -> IO TaskState
 waitForRunning store tid = waitForState store tid (== Running)
+
+restoreAgentRef :: Maybe String -> IO ()
+restoreAgentRef = maybe (unsetEnv "AGENT_GH_OP_REF") (\value -> Posix.setEnv "AGENT_GH_OP_REF" value True)
 
 testScale :: IO Int
 testScale = do

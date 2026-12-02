@@ -5,7 +5,7 @@ This procedure verifies the real Pi path: MCP Inspector → MCP adapter → HTTP
 ## Prerequisites
 
 - Pi is installed and authenticated for the current OS user.
-- The 1Password CLI is signed in, and `op read "$AGENT_GH_OP_REF"` succeeds for the configured item.
+- The 1Password CLI is signed in, and `op read "$AGENT_GH_OP_REF" >/dev/null` succeeds for the configured item.
 - `AGENT_GH_OP_REF` is exported before starting the API. It is an `op://` reference, not a token.
 - The target repository is trusted. Phase (a) runs Pi with the host authentication and configuration.
 - The API and adapter bind to loopback.
@@ -73,10 +73,10 @@ curl -sS http://127.0.0.1:8080/v1/tasks/<task_id>
 
 ## Failure checks
 
-- Point `INNER_LOOP_PI_PATH` at a missing executable or a failing working directory: the task should end `failed` with `startup_error`.
-- Start Pi without usable authentication: the task should end `failed` with `agent_error`.
-- Force a timeout: the task should end `failed` with `timeout`.
-- Fail process teardown: the task should end `failed` with `teardown_error`.
+- Set `INNER_LOOP_PI_PATH` to a nonexistent executable: the task should end `failed` with `startup_error`.
+- Use a fake Pi that exits 1 after launching: the task should end `failed` with `agent_error`. Authentication failures are one possible cause; confirm the actual cause from `recent_logs`.
+- Set a short timeout and let the task exceed it: the task should end `failed` with `timeout`.
+- A teardown failure is reported as `teardown_error`; the normal smoke procedure does not force it.
 - Stop the API while a task runs: `get_status` should report an unavailable API; `get_status` is the source of truth after recovery.
 - Stop the adapter and restart it: existing task IDs remain readable through the API.
 
