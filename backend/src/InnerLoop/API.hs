@@ -355,12 +355,10 @@ cancelHandler env rawTaskId = do
   case result of
     Left (RunnerTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
     Left (RunnerStoreFailure (StoreTaskNotFound _)) -> throwApiError status404 "task_not_found" "task not found"
-    Left (RunnerTaskNotCancellable _) -> do
-      details <- cancelConflictDetails env tid
-      throwApiErrorWithDetails status409 "task_not_cancellable" "task is not cancellable" details
-    Left (RunnerStoreFailure (StoreTransitionError _)) -> do
-      details <- cancelConflictDetails env tid
-      throwApiErrorWithDetails status409 "task_not_cancellable" "task is not cancellable" details
+    Left (RunnerTaskNotCancellable attempt state) ->
+      throwApiErrorWithDetails status409 "task_not_cancellable" "task is not cancellable" (cancelConflictDetails tid attempt state)
+    Left (RunnerCancelConflict attempt state) ->
+      throwApiErrorWithDetails status409 "task_not_cancellable" "task is not cancellable" (cancelConflictDetails tid attempt state)
     Left _ -> throwApiError status500 "internal_error" "internal server error"
     Right () -> do
       task <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
@@ -408,18 +406,13 @@ parseLogCursor (Just raw) =
     Just cursor | cursor >= 0 -> pure (Just cursor)
     _ -> throwApiError status400 "invalid_request" "invalid log cursor"
 
-cancelConflictDetails :: AppEnv -> TaskId -> Handler Value
-cancelConflictDetails env tid = do
-  store <- liftIO $ atomically $ readTVar (envStore env)
-  pure $ case getTask tid store of
-    Left _ -> object ["task_id" .= tid]
-    Right task ->
-      let attempt = currentAttempt task
-       in object
-            [ "task_id" .= tid
-            , "attempt_id" .= attemptId attempt
-            , "state" .= attemptState attempt
-            ]
+cancelConflictDetails :: TaskId -> AttemptId -> TaskState -> Value
+cancelConflictDetails tid attempt state =
+  object
+    [ "task_id" .= tid
+    , "attempt_id" .= attempt
+    , "state" .= state
+    ]
 
 newIds :: AppEnv -> IO (TaskId, AttemptId)
 newIds env = do

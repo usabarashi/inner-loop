@@ -5,6 +5,7 @@ module Main (main) where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
+import Data.Aeson.Key (fromText)
 import Data.Aeson.Types (Result (..), fromJSON)
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
@@ -70,13 +71,16 @@ spec = describe "HTTP API" $ do
     cancelResponse <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/cancel") (object [])
     simpleStatus cancelResponse `shouldBe` conflict409
     statusMessage (simpleStatus cancelResponse) `shouldBe` "Conflict"
+    status <- getTaskStatus env tid
+    let expectedAttempt = case status of { Object objectValue -> textField "attempt_id" objectValue; _ -> Nothing }
+    expectedAttempt `shouldSatisfy` maybe False (const True)
     errorBody <- decodeBody cancelResponse
     errorCode errorBody `shouldBe` "task_not_cancellable"
     case errorDetails errorBody of
       Object details -> do
-        KM.member "task_id" details `shouldBe` True
-        KM.member "attempt_id" details `shouldBe` True
-        KM.member "state" details `shouldBe` True
+        textField "task_id" details `shouldBe` Just (taskIdText tid)
+        textField "attempt_id" details `shouldBe` expectedAttempt
+        textField "state" details `shouldBe` Just "succeeded"
       _ -> expectationFailure "missing conflict details"
 
   it "records the client label" $ withApi $ \env -> do
@@ -195,6 +199,10 @@ spec = describe "HTTP API" $ do
     StartTaskResponse tid <- decodeBody started
     response <- getLogsPage env tid "not-a-cursor" 10
     simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "invalid_request"
+    overflow <- getLogsPage env tid (T.pack (show (toInteger (maxBound :: Int) + 1))) 10
+    simpleStatus overflow `shouldBe` badRequest400
 
   it "rejects an out-of-range log limit" $ withApi $ \env -> do
     started <- startTask env (object ["prompt" .= ("hello" :: Text)])
@@ -464,6 +472,12 @@ recentLogSeqs (Object objectValue) =
         Error _ -> []
     Nothing -> []
 recentLogSeqs _ = []
+
+textField :: Text -> KM.KeyMap Value -> Maybe Text
+textField name objectValue =
+  case KM.lookup (fromText name) objectValue of
+    Just (String value) -> Just value
+    _ -> Nothing
 
 stateOf :: BL.ByteString -> Maybe Text
 stateOf body =
