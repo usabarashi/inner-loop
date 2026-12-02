@@ -5,7 +5,7 @@
 - Source: Implementation brief sections 5.1, 5.4, 5.5, and M1-0
 - Deciders: User (on acceptance)
 
-> The runner can execute tasks, but the real Pi invocation contract has not been verified against a model. This ADR records the current proposal; it does not settle JSON versus RPC mode, session storage, or success detection.
+> The runner can execute tasks. A real Pi smoke test observed `agent_end`, `agent_settled`, exit code 0, and a succeeded task, but the final-message success rule is still unverified. This ADR records the current proposal; it does not settle JSON versus RPC mode or session storage.
 
 ## Context
 
@@ -26,15 +26,22 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 - Store stdout and stderr as raw JSONL log lines. Parsing Pi events into steps and structured results is deferred until the real event contract is observed in M1-0.
 - Rule (decision): success requires exit code 0 and a final assistant message; `agent_settled` alone is not success.
 - M1-0 implementation gap: the current runner treats exit code 0 as the success candidate until the final-message event is verified.
-- Pass only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `NIX_SSL_CERT_FILE` to the task process. Do not inherit the API server's full environment.
+- Pass only `PATH`, `AGENT_GH_OP_REF`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `NIX_SSL_CERT_FILE` to the task process. Do not inherit the API server's full environment. `AGENT_GH_OP_REF` is only an `op://` item reference, not a token or other secret; Pi's host wrapper needs it to select the configured GitHub credential item.
 - Set UTF-8 on the child's stdout and stderr handles.
 - Let the runner own timeout, cancellation, process-group cleanup, and the concurrency limit.
 - Keep process launch and stop behind `RunnerSpawn` and `RunnerStop` seams so phase (b) can replace the local process and its cleanup with an nspawn launcher.
 - Require `RunnerTarget` wait actions to be idempotent; custom spawners should use `memoizeWait`.
 - Require `runnerWorkspaceRoot`; there is no implicit current-directory default.
-- Treat `AgentReady` as a provisional readiness transition until the real Pi readiness signal is observed in M1-0.
+- Treat `AgentReady` as a provisional readiness transition until the real Pi readiness signal is observed in M1-0. The smoke test observed `agent_settled` but did not establish that it proves readiness or success.
 - Validate that the task working directory exists and stays under the configured workspace root.
 - Assume one runner instance owns a task log root. Recovery and append use the same per-runner log lock; multiple runners sharing one task and root are unsupported until the API enforces task ownership.
+
+## M1-0 smoke observation
+
+- Pi version: 1.7.0.
+- A read-only task through MCP → adapter → API → Pi reached `succeeded` with exit code 0 and no changed files.
+- Observed events included `agent_end` and `agent_settled`.
+- The runner still treats exit code 0 as the success condition. The final assistant-message rule remains unverified, and `AgentReady` remains provisional.
 
 ## Known limitations
 

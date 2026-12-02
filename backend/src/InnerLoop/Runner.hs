@@ -32,6 +32,7 @@ import Control.Exception (IOException, SomeException, bracket_, catch, finally, 
 import Control.Monad (void)
 import qualified Data.ByteString as BS
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -126,6 +127,7 @@ defaultPiModel = "opencode-go/deepseek-v4.1-flash"
 allowedEnvironmentKeys :: [String]
 allowedEnvironmentKeys =
   [ "PATH"
+  , "AGENT_GH_OP_REF"
   , "HOME"
   , "LANG"
   , "LC_ALL"
@@ -142,7 +144,11 @@ allowedEnvironmentKeys =
   ]
 
 safeEnvironment :: IO [(String, String)]
-safeEnvironment = filter (\(key, _) -> key `elem` allowedEnvironmentKeys) <$> getEnvironment
+safeEnvironment = filter safe <$> getEnvironment
+  where
+    safe (key, value) =
+      key `elem` allowedEnvironmentKeys
+        && (key /= "AGENT_GH_OP_REF" || "op://" `isPrefixOf` value)
 
 defaultRunnerConfig :: FilePath -> FilePath -> RunnerConfig
 defaultRunnerConfig executable workspaceRoot =
