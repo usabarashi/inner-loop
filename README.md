@@ -68,9 +68,9 @@ INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
 - `POST /v1/tasks` with `prompt`, optional `repository`, `model`, and `resources`
 - `GET /v1/tasks/{task_id}`
 - `POST /v1/tasks/{task_id}/cancel`
-- `GET /v1/tasks/{task_id}/logs?since=<seq>&limit=<n>`
+- `GET /v1/tasks/{task_id}/logs?since=<cursor>&limit=<n>`
 
-`POST /v1/tasks` returns `202 Accepted` with a task ID. Request bodies are limited to 256 KiB, prompts to 128 KiB, and `limit` on the logs endpoint to 1-1000. Log responses always include `next_cursor`; the memory store retains only the newest 10,000 entries, and log response bodies are capped at 1 MiB. A queued task cancellation returns `200` and `cancelled`; a live cancellation returns `202` and `cancelling`. Tasks run in `INNER_LOOP_WORKSPACE`; the `repository` field is recorded but repository checkout and workspace preparation are not implemented yet. Application errors use the JSON `ErrorResponse` body; malformed JSON and invalid query or header values rejected by Servant use Servant's default error body. SIGINT and SIGTERM cancel all tasks before shutdown.
+`POST /v1/tasks` returns `202 Accepted` with a task ID. Request bodies are limited to 256 KiB, prompts to 128 KiB, and `limit` on the logs endpoint to 1-1000. Log responses always include a string `next_cursor`; the memory store retains only the newest 10,000 entries, and log response bodies are capped at 1 MiB. A queued task cancellation returns `200` and `cancelled`; a live cancellation returns `202` and `cancelling`. Tasks run in `INNER_LOOP_WORKSPACE`; the `repository` field is recorded but repository checkout and workspace preparation are not implemented yet. Application errors use the JSON `ErrorResponse` body; malformed JSON and invalid query or header values rejected by Servant use Servant's default error body. SIGINT and SIGTERM cancel all tasks before shutdown.
 
 ## MCP adapter
 

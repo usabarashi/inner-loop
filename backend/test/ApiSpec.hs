@@ -72,6 +72,12 @@ spec = describe "HTTP API" $ do
     statusMessage (simpleStatus cancelResponse) `shouldBe` "Conflict"
     errorBody <- decodeBody cancelResponse
     errorCode errorBody `shouldBe` "task_not_cancellable"
+    case errorDetails errorBody of
+      Object details -> do
+        KM.member "task_id" details `shouldBe` True
+        KM.member "attempt_id" details `shouldBe` True
+        KM.member "state" details `shouldBe` True
+      _ -> expectationFailure "missing conflict details"
 
   it "records the client label" $ withApi $ \env -> do
     response <- startTaskWithClient env "codex" (object ["prompt" .= ("hello" :: Text)])
@@ -184,10 +190,16 @@ spec = describe "HTTP API" $ do
         recentSeqs `shouldSatisfy` (not . null)
         last recentSeqs `shouldBe` logSeq (last entries)
 
+  it "rejects a malformed log cursor" $ withApi $ \env -> do
+    started <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody started
+    response <- getLogsPage env tid "not-a-cursor" 10
+    simpleStatus response `shouldBe` badRequest400
+
   it "rejects an out-of-range log limit" $ withApi $ \env -> do
     started <- startTask env (object ["prompt" .= ("hello" :: Text)])
     StartTaskResponse tid <- decodeBody started
-    response <- getLogsPage env tid 0 0
+    response <- getLogsPage env tid "0" 0
     simpleStatus response `shouldBe` badRequest400
 
   it "accepts the oldest retained cursor and rejects older cursors" $ withApi $ \env -> do
@@ -208,19 +220,19 @@ spec = describe "HTTP API" $ do
     first <- case entries of
       Right (entry : _) -> pure (logSeq entry)
       _ -> expectationFailure "missing retained logs" >> pure 0
-    atOldest <- getLogsPage env tid (first - 1) 10
+    atOldest <- getLogsPage env tid (T.pack (show (first - 1))) 10
     simpleStatus atOldest `shouldBe` ok200
     oldestPage <- decodeBody atOldest
     case logsEntries oldestPage of
       entry : _ -> logSeq entry `shouldBe` first
       [] -> expectationFailure "oldest retained cursor returned no entries"
-    zeroPage <- getLogsPage env tid 0 10
+    zeroPage <- getLogsPage env tid "0" 10
     simpleStatus zeroPage `shouldBe` ok200
     zeroBody <- decodeBody zeroPage
     case logsEntries zeroBody of
       entry : _ -> logSeq entry `shouldBe` first
       [] -> expectationFailure "since=0 returned no retained entries"
-    tooOld <- getLogsPage env tid (first - 2) 10
+    tooOld <- getLogsPage env tid (T.pack (show (first - 2))) 10
     simpleStatus tooOld `shouldBe` badRequest400
     errorBody <- decodeBody tooOld
     errorCode errorBody `shouldBe` "log_cursor_too_old"
@@ -229,12 +241,12 @@ spec = describe "HTTP API" $ do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])
     StartTaskResponse tid <- decodeBody response
     _ <- waitForTerminal env tid
-    referencePage <- getLogsPage env tid 0 1000
+    referencePage <- getLogsPage env tid "0" 1000
     reference <- decodeBody referencePage
     let expected = logsEntries reference
     length expected `shouldSatisfy` (>= 2)
-    logsNextCursor reference `shouldBe` logSeq (last expected)
-    paginated <- collectLogPages env tid 0 1 []
+    logsNextCursor reference `shouldBe` T.pack (show (logSeq (last expected)))
+    paginated <- collectLogPages env tid "0" 1 []
     map logSeq paginated `shouldBe` map logSeq expected
 
   it "caps log response bytes and continues from the cursor" $ withApi $ \env -> do
@@ -252,14 +264,14 @@ spec = describe "HTTP API" $ do
         store
         [1 .. 1000 :: Int] of
         updated -> updated
-    pageResponse <- getLogsPage env tid 0 1000
+    pageResponse <- getLogsPage env tid "0" 1000
     simpleStatus pageResponse `shouldBe` ok200
     BL.length (simpleBody pageResponse) `shouldSatisfy` (<= 1024 * 1024)
     page <- decodeBody pageResponse
     retained <- logsFor tid <$> readTVarIO (envStore env)
     let firstPage = logsEntries page
     firstPage `shouldSatisfy` (not . null)
-    logsNextCursor page `shouldBe` logSeq (last firstPage)
+    logsNextCursor page `shouldBe` T.pack (show (logSeq (last firstPage)))
     case retained of
       Left err -> expectationFailure (show err)
       Right entries ->
@@ -403,7 +415,7 @@ getTaskStatus env tid = do
   response <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid))
   decodeBody response
 
-getLogsPage :: AppEnv -> TaskId -> Int -> Int -> IO SResponse
+getLogsPage :: AppEnv -> TaskId -> Text -> Int -> IO SResponse
 getLogsPage env tid since limit =
   runSession
     ( request
@@ -413,7 +425,7 @@ getLogsPage env tid since limit =
           , pathInfo = ["v1", "tasks", taskIdText tid, "logs"]
           , requestHeaders = [(hHost, testHost)]
           , queryString =
-              [ ("since", Just (TE.encodeUtf8 (T.pack (show since))))
+              [ ("since", Just (TE.encodeUtf8 since))
               , ("limit", Just (TE.encodeUtf8 (T.pack (show limit))))
               ]
           }
@@ -423,7 +435,7 @@ getLogsPage env tid since limit =
 getLogs :: AppEnv -> TaskId -> IO SResponse
 getLogs env tid = getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/logs")
 
-collectLogPages :: AppEnv -> TaskId -> Int -> Int -> [LogEntry] -> IO [LogEntry]
+collectLogPages :: AppEnv -> TaskId -> Text -> Int -> [LogEntry] -> IO [LogEntry]
 collectLogPages env tid since limit accumulated = go (100 :: Int) since accumulated
   where
     go 0 _ _ = expectationFailure "log pagination did not terminate" >> pure []

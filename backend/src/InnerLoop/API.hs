@@ -24,7 +24,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
 import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
-import Data.Aeson (FromJSON (..), ToJSON (..), encode, object, withObject, (.:), (.:?), (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject, (.:), (.:?), (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
@@ -64,7 +64,7 @@ type API =
     :<|> "v1" :> "tasks" :> ReqBody '[JSON] StartTaskRequest :> Header "X-Inner-Loop-Client" Text :> Verb 'POST 202 '[JSON] StartTaskResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> Get '[JSON] TaskStatus
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "cancel" :> UVerb 'POST '[JSON] CancelResponses
-    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "logs" :> QueryParam "since" Int :> QueryParam "limit" Int :> Get '[JSON] LogsResponse
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "logs" :> QueryParam "since" Text :> QueryParam "limit" Int :> Get '[JSON] LogsResponse
 
 data StartTaskRequest = StartTaskRequest
   { startPrompt :: Text
@@ -111,7 +111,7 @@ instance ToJSON CancelTaskResponse where
 
 data LogsResponse = LogsResponse
   { logsEntries :: [LogEntry]
-  , logsNextCursor :: Int
+  , logsNextCursor :: Text
   }
   deriving stock (Eq, Show)
 
@@ -143,13 +143,14 @@ instance FromJSON Health where
 data ErrorResponse = ErrorResponse
   { errorCode :: Text
   , errorMessage :: Text
+  , errorDetails :: Value
   }
   deriving stock (Eq, Show)
 
 instance ToJSON ErrorResponse where
   toJSON response =
     object
-      [ "error" .= object ["code" .= errorCode response, "message" .= errorMessage response, "details" .= object []]
+      [ "error" .= object ["code" .= errorCode response, "message" .= errorMessage response, "details" .= errorDetails response]
       ]
 
 instance FromJSON ErrorResponse where
@@ -158,6 +159,7 @@ instance FromJSON ErrorResponse where
     ErrorResponse
       <$> errorObject .: "code"
       <*> errorObject .: "message"
+      <*> (maybe (object []) id <$> errorObject .:? "details")
 
 data ApiConfig = ApiConfig
   { apiPort :: Int
@@ -191,7 +193,7 @@ hostGuard env app requestValue sendResponse
         responseLBS
           status400
           [(hContentType, "application/json")]
-          (encode (ErrorResponse "invalid_host" "invalid Host header"))
+          (encode (ErrorResponse "invalid_host" "invalid Host header" (object [])))
 
 allowedHost :: ApiConfig -> Maybe BS.ByteString -> Bool
 allowedHost config host =
@@ -236,7 +238,7 @@ bodyLimitGuard app requestValue sendResponse =
         responseLBS
           status413
           [(hContentType, "application/json")]
-          (encode (ErrorResponse "payload_too_large" "request body is too large"))
+          (encode (ErrorResponse "payload_too_large" "request body is too large" (object [])))
 
 readRequestBody :: Int -> Request -> IO (Either () BS.ByteString)
 readRequestBody limit requestValue = go 0 []
@@ -353,8 +355,12 @@ cancelHandler env rawTaskId = do
   case result of
     Left (RunnerTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
     Left (RunnerStoreFailure (StoreTaskNotFound _)) -> throwApiError status404 "task_not_found" "task not found"
-    Left (RunnerTaskNotCancellable _) -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
-    Left (RunnerStoreFailure (StoreTransitionError _)) -> throwApiError status409 "task_not_cancellable" "task is not cancellable"
+    Left (RunnerTaskNotCancellable _) -> do
+      details <- cancelConflictDetails env tid
+      throwApiErrorWithDetails status409 "task_not_cancellable" "task is not cancellable" details
+    Left (RunnerStoreFailure (StoreTransitionError _)) -> do
+      details <- cancelConflictDetails env tid
+      throwApiErrorWithDetails status409 "task_not_cancellable" "task is not cancellable" details
     Left _ -> throwApiError status500 "internal_error" "internal server error"
     Right () -> do
       task <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
@@ -367,11 +373,10 @@ cancelHandler env rawTaskId = do
             Cancelled -> pure (inject (I (WithStatus response :: WithStatus 200 CancelTaskResponse)))
             _ -> pure (inject (I (WithStatus response :: WithStatus 202 CancelTaskResponse)))
 
-logsHandler :: AppEnv -> Text -> Maybe Int -> Maybe Int -> Handler LogsResponse
-logsHandler env rawTaskId since limit = do
+logsHandler :: AppEnv -> Text -> Maybe Text -> Maybe Int -> Handler LogsResponse
+logsHandler env rawTaskId sinceText limit = do
   tid <- parseTaskId rawTaskId
-  when (maybe False (< 0) since) $
-    throwApiError status400 "invalid_request" "invalid log cursor"
+  since <- parseLogCursor sinceText
   when (maybe False (\value -> value <= 0 || value > maxLogLimit) limit) $
     throwApiError status400 "invalid_request" "invalid log limit"
   entries <- liftIO $ atomically $ logsFor tid <$> readTVar (envStore env)
@@ -396,6 +401,26 @@ parseTaskId raw =
     Left _ -> throwApiError status400 "invalid_request" "invalid task_id"
     Right tid -> pure tid
 
+parseLogCursor :: Maybe Text -> Handler (Maybe Int)
+parseLogCursor Nothing = pure Nothing
+parseLogCursor (Just raw) =
+  case readMaybe (T.unpack raw) of
+    Just cursor | cursor >= 0 -> pure (Just cursor)
+    _ -> throwApiError status400 "invalid_request" "invalid log cursor"
+
+cancelConflictDetails :: AppEnv -> TaskId -> Handler Value
+cancelConflictDetails env tid = do
+  store <- liftIO $ atomically $ readTVar (envStore env)
+  pure $ case getTask tid store of
+    Left _ -> object ["task_id" .= tid]
+    Right task ->
+      let attempt = currentAttempt task
+       in object
+            [ "task_id" .= tid
+            , "attempt_id" .= attemptId attempt
+            , "state" .= attemptState attempt
+            ]
+
 newIds :: AppEnv -> IO (TaskId, AttemptId)
 newIds env = do
   counter <- atomicModifyIORef' (envIdCounter env) $ \value -> (value + 1, value + 1)
@@ -412,10 +437,10 @@ boundedLogsResponse count since entries =
       initialCursor = maybe 0 id since
       cursor = maybe initialCursor logSeq (lastMay limited)
    in if null page
-        then Right (LogsResponse [] initialCursor)
+        then Right (LogsResponse [] (T.pack (show initialCursor)))
         else if null limited
           then Left ()
-          else Right (LogsResponse limited cursor)
+          else Right (LogsResponse limited (T.pack (show cursor)))
 
 maxLogPayloadBytes :: Int
 maxLogPayloadBytes = maxResponseBytes - 2048
@@ -463,11 +488,14 @@ waitForTasks runner attempts = do
     else threadDelay 100000 >> waitForTasks runner (attempts - 1)
 
 throwApiError :: Status -> Text -> Text -> Handler a
-throwApiError status code message =
+throwApiError status code message = throwApiErrorWithDetails status code message (object [])
+
+throwApiErrorWithDetails :: Status -> Text -> Text -> Value -> Handler a
+throwApiErrorWithDetails status code message details =
   throwError
     err400
       { errHTTPCode = statusCode status
       , errReasonPhrase = T.unpack (TE.decodeUtf8 (statusMessage status))
-      , errBody = encode (ErrorResponse code message)
+      , errBody = encode (ErrorResponse code message details)
       , errHeaders = [(hContentType, "application/json")]
       }
