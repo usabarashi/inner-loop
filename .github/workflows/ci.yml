@@ -38,9 +38,9 @@ jobs:
           path: |
             ~/.cabal/packages
             ~/.cabal/store
-          key: cabal-${{ runner.os }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
+          key: cabal-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
           restore-keys: |
-            cabal-${{ runner.os }}-
+            cabal-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-
       - uses: cachix/install-nix-action@v31.11.5
         with:
           extra_nix_config: |
@@ -49,11 +49,12 @@ jobs:
           mkdir -p "$HOME/.cabal"
           printf 'repository hackage.haskell.org\n  url: https://hackage.haskell.org/\n' > "$HOME/.cabal/config"
           export CABAL_DIR="$HOME/.cabal"
-          nix develop .#default --command bash -c 'cabal update && cabal test all && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-tla-mutations.sh'
+          nix develop .#default --command bash -c 'actionlint .github/workflows/ci.yml && cabal update && cabal test all && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-tla-mutations.sh'
           nix flake check
           nix develop .#default --command bash scripts/check-e2e.sh
 
   nixos-test:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, YN1505AF21679, x86_64-linux]
     timeout-minutes: 60
     permissions:

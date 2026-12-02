@@ -69,7 +69,7 @@ Do not edit the lockfile by hand.
 
 `nix/module.nix` provides the phase (b) service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, and the runner backend. The nspawn runner is not implemented yet, so `runner = "nspawn"` is rejected.
 
-The module VM test is exposed as a package and runs in the self-hosted `nixos-test` CI job:
+The module VM test is exposed as a package and runs in the self-hosted `nixos-test` CI job on pushes to `main` only:
 
 ```sh
 nix build .#packages.x86_64-linux.nixos-test

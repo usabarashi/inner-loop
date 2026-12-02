@@ -55,6 +55,7 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
+            actionlint
             cabal-install
             ghc
             git
