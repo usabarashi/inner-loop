@@ -9,7 +9,7 @@ module InnerLoop.Container
   , decodeContainerResponse
   ) where
 
-import Data.Aeson (Value, object, withObject, (.:), (.=))
+import Data.Aeson (Value, object, withObject, (.:), (.:?), (.=))
 import Data.Aeson.Key (toText)
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
@@ -26,7 +26,7 @@ data ContainerRequest
 
 data ContainerResponse
   = ContainerStarted String
-  | ContainerExited Int
+  | ContainerExited Int (Maybe String)
   | ContainerStopped
   | ContainerDestroyed
   | ContainerFailed String
@@ -62,7 +62,7 @@ encodeContainerResponse :: ContainerResponse -> Value
 encodeContainerResponse response =
   case response of
     ContainerStarted containerId -> object ["op" .= ("started" :: Text), "container_id" .= containerId]
-    ContainerExited code -> object ["op" .= ("exited" :: Text), "exit_code" .= code]
+    ContainerExited code signal -> object ["op" .= ("exited" :: Text), "exit_code" .= code, "exit_signal" .= signal]
     ContainerStopped -> object ["op" .= ("stopped" :: Text)]
     ContainerDestroyed -> object ["op" .= ("destroyed" :: Text)]
     ContainerFailed message -> object ["op" .= ("failed" :: Text), "message" .= message]
@@ -72,10 +72,21 @@ decodeContainerResponse = parseEither parse
   where
     parse = withObject "ContainerResponse" $ \value -> do
       operation <- value .: "op" :: Parser Text
+      onlyKeys (responseKeys operation) value
       case operation of
         "started" -> ContainerStarted <$> value .: "container_id"
-        "exited" -> ContainerExited <$> value .: "exit_code"
+        "exited" -> ContainerExited <$> value .: "exit_code" <*> value .:? "exit_signal"
         "stopped" -> pure ContainerStopped
         "destroyed" -> pure ContainerDestroyed
         "failed" -> ContainerFailed <$> value .: "message"
         _ -> fail "unknown container response"
+
+responseKeys :: Text -> [Text]
+responseKeys operation =
+  case operation of
+    "started" -> ["op", "container_id"]
+    "exited" -> ["op", "exit_code", "exit_signal"]
+    "stopped" -> ["op"]
+    "destroyed" -> ["op"]
+    "failed" -> ["op", "message"]
+    _ -> []

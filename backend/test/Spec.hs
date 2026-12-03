@@ -357,7 +357,8 @@ main = hspec $ do
           ]
         responses =
           [ ContainerStarted "container-1"
-          , ContainerExited 0
+          , ContainerExited 0 Nothing
+          , ContainerExited 143 (Just "SIGTERM")
           , ContainerStopped
           , ContainerDestroyed
           , ContainerFailed "failed"
@@ -370,6 +371,15 @@ main = hspec $ do
       decodeContainerRequest (object ["op" .= ("exec" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
     it "rejects extra request fields" $
       decodeContainerRequest (object ["op" .= ("start" :: T.Text), "task_id" .= sampleTaskId, "path" .= ("/tmp" :: T.Text)]) `shouldSatisfy` isLeft
+    it "rejects invalid task IDs" $ do
+      decodeContainerRequest (object ["op" .= ("start" :: T.Text), "task_id" .= ("" :: T.Text)]) `shouldSatisfy` isLeft
+      decodeContainerRequest (object ["op" .= ("start" :: T.Text), "task_id" .= ("../escape" :: T.Text)]) `shouldSatisfy` isLeft
+      decodeContainerRequest (object ["op" .= ("start" :: T.Text), "task_id" .= T.replicate 129 "a"]) `shouldSatisfy` isLeft
+    it "rejects missing required fields" $ do
+      decodeContainerRequest (object ["op" .= ("start" :: T.Text)]) `shouldSatisfy` isLeft
+      decodeContainerResponse (object ["op" .= ("started" :: T.Text)]) `shouldSatisfy` isLeft
+    it "rejects extra response fields" $
+      decodeContainerResponse (object ["op" .= ("started" :: T.Text), "container_id" .= ("c" :: T.Text), "path" .= ("/tmp" :: T.Text)]) `shouldSatisfy` isLeft
 
   describe "runner" $ do
     it "reconciles a running task to cancelled when no live runner exists after restart" $

@@ -83,6 +83,22 @@ This is a proposal for phase (b), not a selection of the launch method.
 - The lifecycle order is stop when needed, wait, collect logs, destroy, then `TeardownComplete`. A destroy failure is `teardown_error`; the task must not be reported as cleanly cancelled while the container remains.
 - The nspawn backend stays disabled by default until the VM test covers unauthorized-UID rejection, workspace substitution rejection, blocked egress, cancellation, and cleanup after helper restart.
 
+### Helper wire protocol
+
+The helper accepts newline-delimited JSON objects. A request contains exactly `op` and `task_id`; `op` is one of `start`, `wait`, `stop`, or `destroy`. Unknown operations, extra fields, and invalid task IDs are rejected.
+
+Responses use `op` and only the fields for that operation:
+
+| `op` | Fields |
+| --- | --- |
+| `started` | `container_id` |
+| `exited` | `exit_code`, optional `exit_signal` |
+| `stopped` | none |
+| `destroyed` | none |
+| `failed` | `message` |
+
+`container_id` and `failed.message` are opaque values. They must not contain host paths, environment values, command lines, or other internal details.
+
 ## Alternatives
 
 - Run Pi directly in a local directory for phase (b). This does not meet the isolation goal and is only the phase (a) path.
