@@ -1,11 +1,7 @@
 { pkgs, system, ... }:
 let
-  fakePi = pkgs.writeShellScriptBin "fake-pi" ''
-    if [ "$1" = "--mode" ] && [ "$2" = "json" ]; then
-      exit 0
-    fi
-    exit 1
-  '';
+  # The VM test also checks HOME and model; this image checks only the invocation shape.
+  fakePi = pkgs.writeShellScriptBin "fake-pi" (import ./fake-pi.nix { });
 in
 {
   nixpkgs.hostPlatform = system;

@@ -66,6 +66,15 @@ test("starts a task and returns its ID", async () => {
   });
 });
 
+test("rejects invalid tool input", async () => {
+  await withMcpClient(fakeApi(), async (client) => {
+    const missingPrompt = await client.callTool({ name: "start_task", arguments: {} });
+    assert.equal(missingPrompt.isError, true);
+    const emptyTaskId = await client.callTool({ name: "get_status", arguments: { task_id: "" } });
+    assert.equal(emptyTaskId.isError, true);
+  });
+});
+
 test("returns MCP tool errors without HTTP details", async () => {
   const api = fakeApi({
     async getStatus() {

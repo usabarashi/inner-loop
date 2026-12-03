@@ -9,6 +9,7 @@ module InnerLoop.Runner
   , defaultPiModel
   , piArguments
   , RunnerSpawn
+  , RunnerTargetBackend (..)
   , RunnerTarget (..)
   , memoizeWait
   , localSpawn
@@ -58,7 +59,7 @@ import System.Timeout (timeout)
 
 data RunnerTargetBackend
   = LocalProcess ProcessHandle (Maybe CPid)
-  | ContainerProcess String
+  | ContainerProcess String -- ^ Identifier assigned by the container backend.
 
 data RunnerTarget = RunnerTarget
   { runnerTargetId :: String

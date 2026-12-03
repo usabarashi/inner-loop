@@ -25,6 +25,7 @@ import InnerLoop.Store
 import InnerLoop.Types
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
+import System.Exit (ExitCode (..))
 import qualified System.Posix.Env as Posix
 import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, hGetLine, hIsClosed)
@@ -42,6 +43,15 @@ main = hspec $ do
   describe "config validation" $ do
     it "accepts a bounded positive integer" $
       parsePositiveIntBounded "VALUE" 64 "7" `shouldBe` Right 7
+
+    it "rejects ports outside 1-65535" $ do
+      parsePort "65535" `shouldBe` Right 65535
+      parsePort "0" `shouldSatisfy` isLeft
+      parsePort "65536" `shouldSatisfy` isLeft
+
+    it "recognizes IPv6 loopback literals" $ do
+      isLoopbackHost "::1" `shouldBe` True
+      isLoopbackHost "[::1]" `shouldBe` True
 
     it "rejects zero, non-numeric, and oversized integers" $ do
       parsePositiveIntBounded "VALUE" 64 "0" `shouldSatisfy` isLeft
@@ -354,6 +364,10 @@ main = hspec $ do
         cancelTask runner sampleTaskId `shouldReturn` Right ()
         attempt <- currentAttemptIO store sampleTaskId
         attemptState attempt `shouldBe` Cancelled
+
+    it "refuses to stop a container target through the local stop seam" $ do
+      let target = RunnerTarget "task-1" (pure (ExitFailure 1)) (ContainerProcess "container-1")
+      localStop 0 target `shouldThrow` (const True :: IOException -> Bool)
 
     it "does not wait the grace period when the process group is already gone" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
