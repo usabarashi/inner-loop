@@ -95,6 +95,24 @@ test("returns MCP tool errors without HTTP details", async () => {
   });
 });
 
+test("returns start_task errors without HTTP details", async () => {
+  const api = fakeApi({
+    async startTask() {
+      throw new ApiError("invalid_request", "prompt is invalid", 400);
+    },
+  });
+  await withMcpClient(api, async (client) => {
+    const result = await client.callTool({
+      name: "start_task",
+      arguments: { prompt: "hello" },
+    });
+    assert.equal(result.isError, true);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.match(content[0].text, /invalid_request/);
+    assert.doesNotMatch(content[0].text, /400/);
+  });
+});
+
 test("sends the client label and maps API errors", async () => {
   const requests: Array<{ url: string; init: RequestInit }> = [];
   const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {

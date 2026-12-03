@@ -196,6 +196,8 @@ spec = describe "HTTP API" $ do
       Left err -> expectationFailure (show err)
       Right entries -> do
         recentSeqs `shouldSatisfy` (not . null)
+        length recentSeqs `shouldSatisfy` (< length entries)
+        recentSeqs `shouldBe` map logSeq (drop (length entries - length recentSeqs) entries)
         last recentSeqs `shouldBe` logSeq (last entries)
 
   it "rejects a malformed log cursor" $ withApi $ \env -> do
