@@ -26,7 +26,7 @@ data ContainerRequest
 
 data ContainerResponse
   = ContainerStarted String
-  | ContainerExited Int (Maybe String)
+  | ContainerExited Int (Maybe Int)
   | ContainerStopped
   | ContainerDestroyed
   | ContainerFailed String
@@ -58,14 +58,21 @@ onlyKeys :: [Text] -> KM.KeyMap Value -> Parser ()
 onlyKeys allowed value =
   unless (all (\key -> toText key `elem` allowed) (KM.keys value)) (fail "unexpected container request field")
 
-encodeContainerResponse :: ContainerResponse -> Value
+encodeContainerResponse :: ContainerResponse -> Either String Value
 encodeContainerResponse response =
   case response of
-    ContainerStarted containerId -> object ["op" .= ("started" :: Text), "container_id" .= containerId]
-    ContainerExited code signal -> object ["op" .= ("exited" :: Text), "exit_code" .= code, "exit_signal" .= signal]
-    ContainerStopped -> object ["op" .= ("stopped" :: Text)]
-    ContainerDestroyed -> object ["op" .= ("destroyed" :: Text)]
-    ContainerFailed message -> object ["op" .= ("failed" :: Text), "message" .= message]
+    ContainerStarted containerId -> Right (object ["op" .= ("started" :: Text), "container_id" .= containerId])
+    ContainerExited code signal -> do
+      mapM_ validSignal signal
+      Right (object ["op" .= ("exited" :: Text), "exit_code" .= code, "exit_signal" .= signal])
+    ContainerStopped -> Right (object ["op" .= ("stopped" :: Text)])
+    ContainerDestroyed -> Right (object ["op" .= ("destroyed" :: Text)])
+    ContainerFailed message -> Right (object ["op" .= ("failed" :: Text), "message" .= message])
+
+validSignal :: Int -> Either String ()
+validSignal signal
+  | signal >= 1 && signal <= 64 = Right ()
+  | otherwise = Left "invalid exit signal"
 
 decodeContainerResponse :: Value -> Either String ContainerResponse
 decodeContainerResponse = parseEither parse
@@ -75,7 +82,11 @@ decodeContainerResponse = parseEither parse
       onlyKeys (responseKeys operation) value
       case operation of
         "started" -> ContainerStarted <$> value .: "container_id"
-        "exited" -> ContainerExited <$> value .: "exit_code" <*> value .:? "exit_signal"
+        "exited" -> do
+          code <- value .: "exit_code"
+          signal <- value .:? "exit_signal"
+          either fail pure (mapM_ validSignal signal)
+          pure (ContainerExited code signal)
         "stopped" -> pure ContainerStopped
         "destroyed" -> pure ContainerDestroyed
         "failed" -> ContainerFailed <$> value .: "message"

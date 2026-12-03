@@ -358,7 +358,7 @@ main = hspec $ do
         responses =
           [ ContainerStarted "container-1"
           , ContainerExited 0 Nothing
-          , ContainerExited 143 (Just "SIGTERM")
+          , ContainerExited 143 (Just 15)
           , ContainerStopped
           , ContainerDestroyed
           , ContainerFailed "failed"
@@ -366,7 +366,7 @@ main = hspec $ do
     it "round-trips fixed requests" $
       map (decodeContainerRequest . encodeContainerRequest) requests `shouldBe` map Right requests
     it "round-trips fixed responses" $
-      map (decodeContainerResponse . encodeContainerResponse) responses `shouldBe` map Right responses
+      map (either Left decodeContainerResponse . encodeContainerResponse) responses `shouldBe` map Right responses
     it "rejects unknown operations" $
       decodeContainerRequest (object ["op" .= ("exec" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
     it "rejects extra request fields" $
@@ -380,6 +380,13 @@ main = hspec $ do
       decodeContainerResponse (object ["op" .= ("started" :: T.Text)]) `shouldSatisfy` isLeft
     it "rejects extra response fields" $
       decodeContainerResponse (object ["op" .= ("started" :: T.Text), "container_id" .= ("c" :: T.Text), "path" .= ("/tmp" :: T.Text)]) `shouldSatisfy` isLeft
+    it "rejects a non-numeric exit signal" $
+      decodeContainerResponse (object ["op" .= ("exited" :: T.Text), "exit_code" .= (143 :: Int), "exit_signal" .= ("/tmp/secret" :: T.Text)]) `shouldSatisfy` isLeft
+    it "rejects out-of-range exit signals" $ do
+      mapM_ (\(signal :: Int) -> decodeContainerResponse (object ["op" .= ("exited" :: T.Text), "exit_code" .= (143 :: Int), "exit_signal" .= signal]) `shouldSatisfy` isLeft) [0, -1, 65]
+      encodeContainerResponse (ContainerExited 143 (Just 0)) `shouldSatisfy` isLeft
+      encodeContainerResponse (ContainerExited 143 (Just (-1))) `shouldSatisfy` isLeft
+      encodeContainerResponse (ContainerExited 143 (Just 65)) `shouldSatisfy` isLeft
 
   describe "runner" $ do
     it "reconciles a running task to cancelled when no live runner exists after restart" $

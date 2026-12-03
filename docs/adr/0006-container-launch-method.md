@@ -85,14 +85,14 @@ This is a proposal for phase (b), not a selection of the launch method.
 
 ### Helper wire protocol
 
-The helper accepts newline-delimited JSON objects. A request contains exactly `op` and `task_id`; `op` is one of `start`, `wait`, `stop`, or `destroy`. Unknown operations, extra fields, and invalid task IDs are rejected.
+The helper protocol is a JSON object contract. A request contains exactly `op` and `task_id`; `op` is one of `start`, `wait`, `stop`, or `destroy`. Unknown operations, extra fields, and invalid task IDs are rejected. Newline-delimited framing is a socket-layer decision, not part of this object contract.
 
 Responses use `op` and only the fields for that operation:
 
 | `op` | Fields |
 | --- | --- |
 | `started` | `container_id` |
-| `exited` | `exit_code`, optional `exit_signal` |
+| `exited` | `exit_code`, optional numeric `exit_signal` (Linux signal number 1-64; `null` for normal exit) |
 | `stopped` | none |
 | `destroyed` | none |
 | `failed` | `message` |
