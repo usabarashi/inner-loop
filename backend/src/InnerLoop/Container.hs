@@ -1,0 +1,73 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module InnerLoop.Container
+  ( ContainerRequest (..)
+  , ContainerResponse (..)
+  , encodeContainerRequest
+  , decodeContainerRequest
+  , encodeContainerResponse
+  , decodeContainerResponse
+  ) where
+
+import Data.Aeson (Value, object, withObject, (.:), (.=))
+import Data.Aeson.Types (Parser, parseEither)
+import Data.Text (Text)
+import InnerLoop.Types (TaskId)
+
+data ContainerRequest
+  = StartContainer TaskId
+  | WaitContainer TaskId
+  | StopContainer TaskId
+  | DestroyContainer TaskId
+  deriving (Eq, Show)
+
+data ContainerResponse
+  = ContainerStarted String
+  | ContainerExited Int
+  | ContainerStopped
+  | ContainerDestroyed
+  | ContainerFailed String
+  deriving (Eq, Show)
+
+encodeContainerRequest :: ContainerRequest -> Value
+encodeContainerRequest request =
+  case request of
+    StartContainer tid -> object ["op" .= ("start" :: Text), "task_id" .= tid]
+    WaitContainer tid -> object ["op" .= ("wait" :: Text), "task_id" .= tid]
+    StopContainer tid -> object ["op" .= ("stop" :: Text), "task_id" .= tid]
+    DestroyContainer tid -> object ["op" .= ("destroy" :: Text), "task_id" .= tid]
+
+decodeContainerRequest :: Value -> Either String ContainerRequest
+decodeContainerRequest = parseEither parse
+  where
+    parse = withObject "ContainerRequest" $ \value -> do
+      operation <- value .: "op" :: Parser Text
+      tid <- value .: "task_id"
+      case operation of
+        "start" -> pure (StartContainer tid)
+        "wait" -> pure (WaitContainer tid)
+        "stop" -> pure (StopContainer tid)
+        "destroy" -> pure (DestroyContainer tid)
+        _ -> fail "unknown container operation"
+
+encodeContainerResponse :: ContainerResponse -> Value
+encodeContainerResponse response =
+  case response of
+    ContainerStarted containerId -> object ["op" .= ("started" :: Text), "container_id" .= containerId]
+    ContainerExited code -> object ["op" .= ("exited" :: Text), "exit_code" .= code]
+    ContainerStopped -> object ["op" .= ("stopped" :: Text)]
+    ContainerDestroyed -> object ["op" .= ("destroyed" :: Text)]
+    ContainerFailed message -> object ["op" .= ("failed" :: Text), "message" .= message]
+
+decodeContainerResponse :: Value -> Either String ContainerResponse
+decodeContainerResponse = parseEither parse
+  where
+    parse = withObject "ContainerResponse" $ \value -> do
+      operation <- value .: "op" :: Parser Text
+      case operation of
+        "started" -> ContainerStarted <$> value .: "container_id"
+        "exited" -> ContainerExited <$> value .: "exit_code"
+        "stopped" -> pure ContainerStopped
+        "destroyed" -> pure ContainerDestroyed
+        "failed" -> ContainerFailed <$> value .: "message"
+        _ -> fail "unknown container response"

@@ -9,6 +9,7 @@ library
   exposed-modules:
       InnerLoop.Types
       InnerLoop.Config
+      InnerLoop.Container
       InnerLoop.StateMachine
       InnerLoop.Store
       InnerLoop.Runner
