@@ -32,7 +32,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 - Keep process launch and stop behind `RunnerSpawn` and `RunnerStop` seams so phase (b) can replace the local process and its cleanup with an nspawn launcher.
 - Require `RunnerTarget` wait actions to be idempotent; custom spawners should use `memoizeWait`.
 - Require `runnerWorkspaceRoot`; there is no implicit current-directory default.
-- Emit `AgentReady` when the process starts because Pi has no separate readiness signal. The smoke test observed `agent_settled` but did not establish that it proves readiness or success.
+- The runner emits `AgentReady` at process start; it does not wait for a separate Pi readiness signal. The smoke test did not establish that process start or `agent_settled` means Pi is ready to accept requests.
 - Validate that the task working directory exists and stays under the configured workspace root.
 - Assume one runner instance owns a task log root. Recovery and append use the same per-runner log lock; multiple runners sharing one task and root are unsupported until the API enforces task ownership.
 
@@ -41,7 +41,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 - Pi version: 1.7.0.
 - A read-only task through MCP → adapter → API → Pi reached `succeeded` with exit code 0 and no changed files.
 - Observed events included `agent_end` and `agent_settled`.
-- The runner still treats exit code 0 as the success condition. The final assistant-message rule and the meaning of `AgentReady` remain unverified.
+- The runner still treats exit code 0 as the success condition. The final assistant-message rule and whether `AgentReady` means Pi can accept requests remain unverified.
 
 ## Known limitations
 
