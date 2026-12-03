@@ -7,11 +7,11 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Exception (IOException, bracket, catch, finally)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void)
-import Data.Aeson (eitherDecode, encode)
+import Data.Aeson (eitherDecode, encode, object, (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
-import Data.Either (isLeft)
+import Data.Either (isLeft, isRight)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
@@ -19,6 +19,7 @@ import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import GHC.Conc (ThreadStatus (..), threadStatus)
 import InnerLoop.Config
+import InnerLoop.Container
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
@@ -347,6 +348,61 @@ main = hspec $ do
         entries <- readLogEntries path
         entries `shouldSatisfy` isLeft
 
+  describe "container helper protocol" $ do
+    let requests =
+          [ StartContainer sampleTaskId
+          , WaitContainer sampleTaskId
+          , StopContainer sampleTaskId
+          , DestroyContainer sampleTaskId
+          ]
+        responses =
+          [ ContainerStarted "container-1"
+          , ContainerExited 0 Nothing
+          , ContainerExited 143 (Just 15)
+          , ContainerStopped
+          , ContainerDestroyed
+          , ContainerFailed "failed"
+          ]
+    it "round-trips fixed requests" $
+      map (decodeContainerRequest . encodeContainerRequest) requests `shouldBe` map Right requests
+    it "round-trips fixed responses" $
+      map (either Left decodeContainerResponse . encodeContainerResponse) responses `shouldBe` map Right responses
+    it "rejects unknown operations" $
+      decodeContainerRequest (object ["op" .= ("exec" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
+    it "rejects extra request fields" $
+      decodeContainerRequest (object ["op" .= ("start" :: T.Text), "task_id" .= sampleTaskId, "path" .= ("/tmp" :: T.Text)]) `shouldSatisfy` isLeft
+    it "rejects invalid task IDs" $ do
+      decodeContainerRequest (object ["op" .= ("start" :: T.Text), "task_id" .= ("" :: T.Text)]) `shouldSatisfy` isLeft
+      decodeContainerRequest (object ["op" .= ("start" :: T.Text), "task_id" .= ("../escape" :: T.Text)]) `shouldSatisfy` isLeft
+      decodeContainerRequest (object ["op" .= ("start" :: T.Text), "task_id" .= T.replicate 129 "a"]) `shouldSatisfy` isLeft
+    it "rejects missing required fields" $ do
+      decodeContainerRequest (object ["op" .= ("start" :: T.Text)]) `shouldSatisfy` isLeft
+      decodeContainerResponse (object ["op" .= ("started" :: T.Text)]) `shouldSatisfy` isLeft
+    it "rejects extra response fields" $
+      decodeContainerResponse (object ["op" .= ("started" :: T.Text), "container_id" .= ("c" :: T.Text), "path" .= ("/tmp" :: T.Text)]) `shouldSatisfy` isLeft
+    it "rejects paths in opaque response fields" $ do
+      decodeContainerResponse (object ["op" .= ("started" :: T.Text), "container_id" .= ("/tmp/container" :: T.Text)]) `shouldSatisfy` isLeft
+      decodeContainerResponse (object ["op" .= ("failed" :: T.Text), "message" .= ("/tmp/secret" :: T.Text)]) `shouldSatisfy` isLeft
+    it "enforces the failure-code contract" $ do
+      let accepted = T.replicate 64 "a"
+          rejected = T.replicate 65 "a"
+      decodeContainerResponse (object ["op" .= ("failed" :: T.Text), "message" .= accepted]) `shouldSatisfy` isRight
+      decodeContainerResponse (object ["op" .= ("failed" :: T.Text), "message" .= rejected]) `shouldSatisfy` isLeft
+      decodeContainerResponse (object ["op" .= ("failed" :: T.Text), "message" .= ("launch failed" :: T.Text)]) `shouldSatisfy` isLeft
+      encodeContainerResponse (ContainerFailed (T.unpack accepted)) `shouldSatisfy` isRight
+      encodeContainerResponse (ContainerFailed (T.unpack rejected)) `shouldSatisfy` isLeft
+      encodeContainerResponse (ContainerFailed "launch failed") `shouldSatisfy` isLeft
+    it "reports unknown response operations" $ do
+      let result = decodeContainerResponse (object ["op" .= ("other" :: T.Text), "extra" .= ("value" :: T.Text)])
+      either (\message -> message `shouldContain` "unknown container response") (const (expectationFailure "unknown response operation accepted")) result
+    it "rejects a non-numeric exit signal" $
+      decodeContainerResponse (object ["op" .= ("exited" :: T.Text), "exit_code" .= (143 :: Int), "exit_signal" .= ("/tmp/secret" :: T.Text)]) `shouldSatisfy` isLeft
+    it "rejects out-of-range exit signals" $ do
+      mapM_ (\(signal :: Int) -> decodeContainerResponse (object ["op" .= ("exited" :: T.Text), "exit_code" .= (143 :: Int), "exit_signal" .= signal]) `shouldSatisfy` isLeft) [0, -1, 65]
+      encodeContainerResponse (ContainerExited 143 (Just 0)) `shouldSatisfy` isLeft
+      encodeContainerResponse (ContainerExited 143 (Just (-1))) `shouldSatisfy` isLeft
+      encodeContainerResponse (ContainerExited 143 (Just 65)) `shouldSatisfy` isLeft
+
   describe "runner" $ do
     it "reconciles a running task to cancelled when no live runner exists after restart" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
@@ -455,6 +511,21 @@ main = hspec $ do
           Left err -> expectationFailure (show err)
           Right logs ->
             logs `shouldSatisfy` any (T.isInfixOf "spawn exploded" . logMessage)
+
+    it "fails the task when the Pi executable cannot start" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        store <- newTaskStore
+        let missingPi = directory </> "missing-pi"
+        runner <- newRunner (testRunnerConfig directory missingPi 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Failed
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right logs ->
+            logs `shouldSatisfy` any (\entry -> "runner spawn failed:" `T.isInfixOf` logMessage entry && T.pack missingPi `T.isInfixOf` logMessage entry)
 
     it "does not pass host secrets to the fake Pi" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
