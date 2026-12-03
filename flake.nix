@@ -57,6 +57,7 @@
           packages = with pkgs; [
             actionlint
             cabal-install
+            curl
             ghc
             git
             jq
