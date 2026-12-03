@@ -47,10 +47,20 @@
             inherit pkgs;
             package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
           };
+          container-system =
+            self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel;
         }
       );
 
       nixosModules.default = import ./nix/module.nix;
+
+      nixosConfigurations = nixpkgs.lib.genAttrs [ "aarch64-linux" "x86_64-linux" ] (
+        system:
+        nixpkgs.lib.nixosSystem {
+          modules = [ ./nix/container-system.nix ];
+          specialArgs = { inherit system; };
+        }
+      );
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {

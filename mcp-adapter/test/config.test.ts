@@ -11,6 +11,9 @@ test("loads defaults and validates the client label", () => {
   assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "x".repeat(65) }));
   assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "bad\nlabel" }));
   assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "" }));
+  assert.throws(() => loadConfig({ INNER_LOOP_MCP_PORT: "0" }));
+  assert.throws(() => loadConfig({ INNER_LOOP_MCP_PORT: "65536" }));
+  assert.equal(loadConfig({ INNER_LOOP_MCP_PORT: "65535" }).port, 65535);
 });
 
 test("reports an unknown start result on timeout", async () => {

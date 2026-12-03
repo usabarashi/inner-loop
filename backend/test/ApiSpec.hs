@@ -119,6 +119,10 @@ spec = describe "HTTP API" $ do
     errorBody <- decodeBody response
     errorCode errorBody `shouldBe` "invalid_host"
 
+  it "accepts the IPv6 loopback Host header" $ withApi $ \env -> do
+    response <- getPathWithHost env "/healthz" "[::1]:8080"
+    simpleStatus response `shouldBe` ok200
+
   it "rejects a Host header with invalid UTF-8" $ withApi $ \env -> do
     response <- getPathWithHost env "/healthz" (BS.pack [0xff, 0xfe])
     simpleStatus response `shouldBe` badRequest400
@@ -192,6 +196,8 @@ spec = describe "HTTP API" $ do
       Left err -> expectationFailure (show err)
       Right entries -> do
         recentSeqs `shouldSatisfy` (not . null)
+        length recentSeqs `shouldSatisfy` (< length entries)
+        recentSeqs `shouldBe` map logSeq (drop (length entries - length recentSeqs) entries)
         last recentSeqs `shouldBe` logSeq (last entries)
 
   it "rejects a malformed log cursor" $ withApi $ \env -> do

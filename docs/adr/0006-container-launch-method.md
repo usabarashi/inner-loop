@@ -71,6 +71,18 @@ The workspace mount is task-specific. If a declarative `bindMounts` entry is use
 
 Mount the log directory only for the task being run, not the entire log root. The host runner currently writes JSONL logs; a container mount is needed only if the container produces files that the host cannot collect through the wait/log stream.
 
+## Security-first helper contract
+
+This is a proposal for phase (b), not a selection of the launch method.
+
+- The API and runner remain the unprivileged `inner-loop` user. Only a root-owned helper creates, starts, waits for, stops, and destroys containers.
+- The helper is socket-activated on a root-owned Unix socket. It checks the peer UID with `SO_PEERCRED`; only the `inner-loop` UID may connect.
+- Requests contain only a fixed operation and a validated task ID. The helper derives the workspace from a root-managed parent directory; the API cannot supply an arbitrary host path. The path used for validation and the path passed to the mount must be the same already-open directory entry, not a re-resolved string.
+- The rootfs, systemd-nspawn flags, network profile, and resource limits come from a root-managed fixed profile. Requests cannot override mounts, environment, capabilities, or command arguments. The fixed profile uses `privateNetwork`; containers must not start with the host network or unrestricted outbound access, even before the phase (d) egress proxy exists.
+- Normal Pi exit is observed by `wait` first; cleanup does not call `stop` first. Cancellation uses `stop` then `wait`. Both paths drain stdout/stderr before destroy.
+- The lifecycle order is stop when needed, wait, collect logs, destroy, then `TeardownComplete`. A destroy failure is `teardown_error`; the task must not be reported as cleanly cancelled while the container remains.
+- The nspawn backend stays disabled by default until the VM test covers unauthorized-UID rejection, workspace substitution rejection, blocked egress, cancellation, and cleanup after helper restart.
+
 ## Alternatives
 
 - Run Pi directly in a local directory for phase (b). This does not meet the isolation goal and is only the phase (a) path.

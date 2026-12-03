@@ -18,6 +18,14 @@ function readInt(name: string, fallback: number, env: NodeJS.ProcessEnv): number
   return value;
 }
 
+function readPort(name: string, fallback: number, env: NodeJS.ProcessEnv): number {
+  const value = readInt(name, fallback, env);
+  if (value > 65535) {
+    throw new Error(`${name} must be between 1 and 65535`);
+  }
+  return value;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AdapterConfig {
   const apiUrl = (env.INNER_LOOP_API_URL ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
   const clientLabel = env.INNER_LOOP_CLIENT_LABEL ?? "mcp-adapter";
@@ -29,7 +37,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AdapterConfig 
     apiTimeoutMs: readInt("INNER_LOOP_API_TIMEOUT_MS", 10000, env),
     clientLabel,
     host: env.INNER_LOOP_MCP_HOST ?? "127.0.0.1",
-    port: readInt("INNER_LOOP_MCP_PORT", 8090, env),
+    port: readPort("INNER_LOOP_MCP_PORT", 8090, env),
     sessionTtlMs: readInt("INNER_LOOP_MCP_SESSION_TTL_MS", 300000, env),
     maxSessions: readInt("INNER_LOOP_MCP_MAX_SESSIONS", 100, env),
   };

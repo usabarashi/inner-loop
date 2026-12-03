@@ -66,6 +66,15 @@ test("starts a task and returns its ID", async () => {
   });
 });
 
+test("rejects invalid tool input", async () => {
+  await withMcpClient(fakeApi(), async (client) => {
+    const missingPrompt = await client.callTool({ name: "start_task", arguments: {} });
+    assert.equal(missingPrompt.isError, true);
+    const emptyTaskId = await client.callTool({ name: "get_status", arguments: { task_id: "" } });
+    assert.equal(emptyTaskId.isError, true);
+  });
+});
+
 test("returns MCP tool errors without HTTP details", async () => {
   const api = fakeApi({
     async getStatus() {
@@ -83,6 +92,24 @@ test("returns MCP tool errors without HTTP details", async () => {
     assert.equal(text.type, "text");
     assert.match(text.text, /task_not_found/);
     assert.doesNotMatch(text.text, /404/);
+  });
+});
+
+test("returns start_task errors without HTTP details", async () => {
+  const api = fakeApi({
+    async startTask() {
+      throw new ApiError("invalid_request", "prompt is invalid", 400);
+    },
+  });
+  await withMcpClient(api, async (client) => {
+    const result = await client.callTool({
+      name: "start_task",
+      arguments: { prompt: "hello" },
+    });
+    assert.equal(result.isError, true);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.match(content[0].text, /invalid_request/);
+    assert.doesNotMatch(content[0].text, /400/);
   });
 });
 

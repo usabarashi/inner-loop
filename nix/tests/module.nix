@@ -1,14 +1,11 @@
 { pkgs, package }:
 let
-  fakePi = pkgs.writeShellScript "fake-pi" ''
-    if [ "$HOME" != "/var/lib/inner-loop-test-home" ]; then
-      exit 1
-    fi
-    if [ "$1" != "--mode" ] || [ "$2" != "json" ] || [ "$3" != "--model" ] || [ "$4" != "test/model" ]; then
-      exit 1
-    fi
-    exit 0
-  '';
+  fakePi = pkgs.writeShellScript "fake-pi" (
+    import ../fake-pi.nix {
+      expectedHome = "/var/lib/inner-loop-test-home";
+      expectedModel = "test/model";
+    }
+  );
 in
 pkgs.testers.nixosTest {
   name = "inner-loop-module";

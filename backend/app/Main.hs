@@ -8,7 +8,7 @@ import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnv, shutdownApp)
-import InnerLoop.Config (isLoopbackHost, parseModel, parsePositiveIntBounded)
+import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded)
 import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawn, newRunner, piArguments)
 import InnerLoop.Store (emptyStore)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
@@ -18,12 +18,12 @@ import System.Exit (ExitCode (ExitSuccess))
 import System.IO (hPutStrLn, stderr)
 import System.Posix.Process (exitImmediately)
 import System.Posix.Signals (Handler (Catch), installHandler, sigINT, sigTERM)
-import Text.Read (readMaybe)
 
 main :: IO ()
 main = do
   workspace <- requireWorkspace
-  port <- maybe 8080 parsePort <$> lookupEnv "INNER_LOOP_PORT"
+  portEnv <- lookupEnv "INNER_LOOP_PORT"
+  port <- either (ioError . userError) pure (maybe (Right 8080) parsePort portEnv)
   host <- maybe "127.0.0.1" id <$> lookupEnv "INNER_LOOP_HOST"
   warnIfNonLoopback host
   extraHosts <- parseAllowedHosts <$> lookupEnv "INNER_LOOP_ALLOWED_HOSTS"
@@ -73,11 +73,6 @@ lookupModel = do
   value <- lookupEnv "INNER_LOOP_MODEL"
   either (ioError . userError) pure (parseModel defaultPiModel value)
 
-parsePort :: String -> Int
-parsePort value =
-  case readMaybe value of
-    Just port -> port
-    Nothing -> error ("invalid INNER_LOOP_PORT: " <> value)
 
 readPositiveIntBounded :: String -> Int -> Int -> IO Int
 readPositiveIntBounded name fallback limit = do

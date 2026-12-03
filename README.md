@@ -69,7 +69,15 @@ Do not edit the lockfile by hand.
 
 `nix/module.nix` provides the phase (b) service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, and the runner backend. The nspawn runner is not implemented yet, so `runner = "nspawn"` is rejected. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication there, or set `services.inner-loop.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.inner-loop.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
 
-The module VM test is exposed as a package and runs in the self-hosted `nixos-test` CI job for `main` pushes and manual `workflow_dispatch` runs:
+The managed container system closure is built from the flake with the fake Pi used by the VM test:
+
+```sh
+nix build .#packages.x86_64-linux.container-system
+```
+
+This is a NixOS system closure, not yet a directly bootable nspawn rootfs. The helper/rootfs assembly and Linux nspawn execution test remain pending.
+
+The container system closure and module VM test are built by the self-hosted `nixos-test` CI job on `main` pushes and manual `workflow_dispatch` runs:
 
 ```sh
 nix build .#packages.x86_64-linux.nixos-test
@@ -93,7 +101,7 @@ INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
 - `POST /v1/tasks/{task_id}/cancel`
 - `GET /v1/tasks/{task_id}/logs?since=<cursor>&limit=<n>`
 
-`POST /v1/tasks` returns `202 Accepted` with a task ID. Request bodies are limited to 256 KiB, prompts to 128 KiB, and `limit` on the logs endpoint to 1-1000. Log responses always include a string `next_cursor`; the memory store retains only the newest 10,000 entries, and log response bodies are capped at 1 MiB. A queued task cancellation returns `200` and `cancelled`; a live cancellation returns `202` and `cancelling`. Tasks run in `INNER_LOOP_WORKSPACE`; the `repository` field is recorded but repository checkout and workspace preparation are not implemented yet. Application errors use the JSON `ErrorResponse` body; malformed JSON and invalid query or header values rejected by Servant use Servant's default error body. SIGINT and SIGTERM cancel all tasks before shutdown.
+Tasks and attempts are held in memory; restarting the API loses them, although their JSONL logs remain on disk. `POST /v1/tasks` returns `202 Accepted` with a task ID. Request bodies are limited to 256 KiB, prompts to 128 KiB, and `limit` on the logs endpoint to 1-1000. Log responses always include a string `next_cursor`; the memory store retains only the newest 10,000 entries, and log response bodies are capped at 1 MiB. A queued task cancellation returns `200` and `cancelled`; a live cancellation returns `202` and `cancelling`. Tasks run in `INNER_LOOP_WORKSPACE`; the `repository` field is recorded but repository checkout and workspace preparation are not implemented yet. Application errors use the JSON `ErrorResponse` body; malformed JSON and invalid query or header values rejected by Servant use Servant's default error body. SIGINT and SIGTERM cancel all tasks before shutdown.
 
 ## MCP adapter
 
