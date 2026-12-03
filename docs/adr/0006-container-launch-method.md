@@ -85,7 +85,11 @@ This is a proposal for phase (b), not a selection of the launch method.
 
 ### Helper wire protocol
 
-The helper protocol is a JSON object contract. A request contains exactly `op` and `task_id`; `op` is one of `start`, `wait`, `stop`, or `destroy`. Unknown operations, extra fields, and invalid task IDs are rejected. Newline-delimited framing is a socket-layer decision, not part of this object contract.
+The helper protocol is a JSON object contract. A request contains exactly `op` and `task_id`; `op` is one of `start`, `wait`, `stop`, or `destroy`. Unknown operations, extra fields, and invalid task IDs are rejected.
+
+Each Unix stream connection carries one newline-delimited JSON request. The helper checks the peer UID before reading it; unavailable or mismatched credentials close the connection without a response. Lines longer than 64 KiB are refused, concurrent connections are bounded, and a request read has a deadline.
+
+The socket is root-owned with mode `0660`; the containing directory must be root-owned and not group- or world-writable. Failures use fixed codes such as `invalid_request`, `not_found`, `not_ready`, `already_started`, `start_failed`, `wait_failed`, `stop_failed`, and `destroy_failed`. A start reserves its task ID before running the external start action, so concurrent starts cannot launch two containers. A `Left` result means the start action definitely did not launch a container; only then is clearing the reservation safe. If `helperStart` throws or is cancelled, the outcome is ambiguous: the reservation stays in `not_ready` and later starts are refused for the lifetime of this helper process, while the exception is rethrown. The reservation is in memory, so a helper restart loses it. A subsequent start for the same task ID can launch a second container if the first survived; startup reconciliation is not implemented. Destroy removes an entry only if it still owns the same container ID.
 
 Responses use `op` and only the fields for that operation:
 

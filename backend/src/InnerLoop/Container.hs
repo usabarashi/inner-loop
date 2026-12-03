@@ -7,6 +7,8 @@ module InnerLoop.Container
   , decodeContainerRequest
   , encodeContainerResponse
   , decodeContainerResponse
+  , validContainerId
+  , validSignal
   ) where
 
 import Data.Aeson (Value, object, withObject, (.:), (.:?), (.=))
