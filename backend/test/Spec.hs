@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (IOException, bracket, catch, finally)
+import Control.Exception (IOException, bracket, catch, finally, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
@@ -12,7 +12,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Either (isLeft, isRight)
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -34,7 +34,7 @@ import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
-import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isUserError)
+import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
 import System.Posix.Signals (nullSignal, signalProcess)
 import System.Posix.User (getEffectiveUserID)
 import System.Process (callProcess)
@@ -468,6 +468,36 @@ main = hspec $ do
            case encodeContainerResponse (ContainerStarted "container-1") of
              Left err -> expectationFailure err
              Right expected -> response `shouldBe` Just expected
+           close connection
+          )
+          `finally` killThread serverThread
+
+  describe "container helper server" $ do
+    it "rejects a peer with an unapproved UID" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        calls <- newIORef (0 :: Int)
+        let actions =
+              HelperActions
+                { helperStart = \_ -> modifyIORef' calls (+ 1) >> pure (Right "container-1")
+                , helperWait = \_ -> pure (Right (0, Nothing))
+                , helperStop = \_ -> pure (Right ())
+                , helperDestroy = \_ -> pure (Right ())
+                }
+            config = HelperConfig path (uid + 1) actions
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        (do
+           connection <- socket AF_UNIX Stream defaultProtocol
+           connect connection (SockAddrUnix path)
+           received <- timeout 2000000 (try (NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n") >> NSB.recv connection 4096))
+           case received of
+             Just (Right bytes) -> bytes `shouldBe` BS.empty
+             Just (Left err) | isResourceVanishedError err -> pure ()
+             Just (Left err) -> expectationFailure (show err)
+             Nothing -> expectationFailure "unauthorized peer was not rejected"
+           readIORef calls `shouldReturn` 0
            close connection
           )
           `finally` killThread serverThread
