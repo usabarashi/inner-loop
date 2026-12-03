@@ -10,7 +10,10 @@ module InnerLoop.Container
   ) where
 
 import Data.Aeson (Value, object, withObject, (.:), (.=))
+import Data.Aeson.Key (toText)
+import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
+import Control.Monad (unless)
 import Data.Text (Text)
 import InnerLoop.Types (TaskId)
 
@@ -41,6 +44,7 @@ decodeContainerRequest :: Value -> Either String ContainerRequest
 decodeContainerRequest = parseEither parse
   where
     parse = withObject "ContainerRequest" $ \value -> do
+      onlyKeys ["op", "task_id"] value
       operation <- value .: "op" :: Parser Text
       tid <- value .: "task_id"
       case operation of
@@ -49,6 +53,10 @@ decodeContainerRequest = parseEither parse
         "stop" -> pure (StopContainer tid)
         "destroy" -> pure (DestroyContainer tid)
         _ -> fail "unknown container operation"
+
+onlyKeys :: [Text] -> KM.KeyMap Value -> Parser ()
+onlyKeys allowed value =
+  unless (all (\key -> toText key `elem` allowed) (KM.keys value)) (fail "unexpected container request field")
 
 encodeContainerResponse :: ContainerResponse -> Value
 encodeContainerResponse response =

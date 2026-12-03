@@ -368,6 +368,8 @@ main = hspec $ do
       map (decodeContainerResponse . encodeContainerResponse) responses `shouldBe` map Right responses
     it "rejects unknown operations" $
       decodeContainerRequest (object ["op" .= ("exec" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
+    it "rejects extra request fields" $
+      decodeContainerRequest (object ["op" .= ("start" :: T.Text), "task_id" .= sampleTaskId, "path" .= ("/tmp" :: T.Text)]) `shouldSatisfy` isLeft
 
   describe "runner" $ do
     it "reconciles a running task to cancelled when no live runner exists after restart" $
