@@ -65,7 +65,7 @@ handleContainerRequest containers actions request =
             Left _ -> finishStart tid Nothing (ContainerFailed "start_failed")
             Right containerId ->
               case validContainerId containerId of
-                Left _ -> finishStart tid Nothing (ContainerFailed "start_failed")
+                Left _ -> pure (ContainerFailed "start_failed")
                 Right () -> do
                   published <- modifyMVar containers $ \latest ->
                     case Map.lookup tid latest of
@@ -124,7 +124,7 @@ serveContainerHelper config = do
   bracket (socket AF_UNIX Stream defaultProtocol) close $ \listener -> do
     bind listener (SockAddrUnix (helperSocketPath config))
     protectSocketPath config
-    listen listener (max 1 (helperMaxConnections config))
+    listen listener (max 1 (helperMaxConnections config + 1))
     containers <- newMVar Map.empty
     slots <- newQSem (max 1 (helperMaxConnections config))
     forever $ do

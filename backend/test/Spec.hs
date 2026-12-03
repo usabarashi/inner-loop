@@ -11,6 +11,7 @@ import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
+import Data.Bits ((.&.))
 import Data.Either (isLeft, isRight)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
@@ -35,6 +36,7 @@ import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
+import System.Posix.Files (fileMode, getFileStatus)
 import System.Posix.Signals (nullSignal, signalProcess)
 import System.Posix.User (getEffectiveUserID)
 import System.Process (callProcess)
@@ -468,6 +470,33 @@ main = hspec $ do
       readIORef calls `shouldReturn` 1
       void (killThread threadId)
 
+    it "keeps the reservation when start returns an invalid ID" $ do
+      containers <- newMVar Map.empty
+      calls <- newIORef (0 :: Int)
+      destroys <- newIORef (0 :: Int)
+      let invalidFirst =
+            actions
+              { helperStart = \_ -> do
+                  modifyIORef' calls (+ 1)
+                  n <- readIORef calls
+                  pure (Right (if n == 1 then "/invalid" else "container-1"))
+              , helperDestroy = \_ -> modifyIORef' destroys (+ 1) >> pure (Right ())
+              }
+      handleContainerRequest containers invalidFirst (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "start_failed"
+      readIORef destroys `shouldReturn` 0
+      handleContainerRequest containers invalidFirst (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_ready"
+
+    it "returns wait_failed for an out-of-range exit signal" $ do
+      containers <- newMVar Map.empty
+      let badWait = actions { helperWait = \_ -> pure (Right (0, Just 999)) }
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId)
+      handleContainerRequest containers badWait (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "wait_failed"
+      handleContainerRequest containers actions (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 0 Nothing
+
     it "keeps an ambiguous reservation when the start action throws" $ do
       containers <- newMVar Map.empty
       let throwing =
@@ -547,6 +576,8 @@ main = hspec $ do
                   }
         serverThread <- forkIO (serveContainerHelper config)
         waitForFile path
+        status <- getFileStatus path
+        fileMode status .&. 0o777 `shouldBe` 0o660
         (do
            connection <- socket AF_UNIX Stream defaultProtocol
            connect connection (SockAddrUnix path)
@@ -597,6 +628,22 @@ main = hspec $ do
            close connection
           )
           `finally` killThread serverThread
+
+  describe "container helper socket protection" $ do
+    it "refuses an unprotected socket directory" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        uid <- fromIntegral <$> getEffectiveUserID
+        let config =
+              HelperConfig
+                { helperSocketPath = directory </> "helper.sock"
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = True
+                , helperMaxConnections = 16
+                , helperRequestTimeoutMicros = 2000000
+                , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ()))
+                }
+        serveContainerHelper config `shouldThrow` (\(_ :: IOException) -> True)
 
   describe "container helper socket limits" $ do
     let actions =
@@ -654,6 +701,68 @@ main = hspec $ do
            received <- timeout 2000000 (NSB.recv connection 4096)
            received `shouldBe` Just BS.empty
            close connection
+          )
+          `finally` killThread serverThread
+    it "times out a connection that sends no request" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        let config =
+              HelperConfig
+                { helperSocketPath = path
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = False
+                , helperMaxConnections = 16
+                , helperRequestTimeoutMicros = 100000
+                , helperActions = actions
+                }
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        (do
+           connection <- socket AF_UNIX Stream defaultProtocol
+           connect connection (SockAddrUnix path)
+           received <- timeout 2000000 (NSB.recv connection 4096)
+           received `shouldBe` Just BS.empty
+           close connection
+          )
+          `finally` killThread serverThread
+    it "limits concurrent connections" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        let config =
+              HelperConfig
+                { helperSocketPath = path
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = False
+                , helperMaxConnections = 1
+                , helperRequestTimeoutMicros = 2000000
+                , helperActions = actions
+                }
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        threadDelay 100000
+        let connectFresh = go (100 :: Int)
+              where
+                go 0 = ioError (userError "could not connect to helper")
+                go remaining = do
+                  connection <- socket AF_UNIX Stream defaultProtocol
+                  (connect connection (SockAddrUnix path) >> pure connection)
+                    `catch` \(_ :: IOException) -> close connection >> threadDelay 10000 >> go (remaining - 1)
+        (do
+           first <- connectFresh
+           second <- connectFresh
+           NSB.sendAll second (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+           blocked <- timeout 200000 (NSB.recv second 4096)
+           blocked `shouldBe` Nothing
+           close first
+           response <- recvLine second
+           case encodeContainerResponse (ContainerStarted "container-1") of
+             Left err -> expectationFailure err
+             Right expected -> response `shouldBe` Just expected
+           close second
           )
           `finally` killThread serverThread
   describe "runner" $ do
