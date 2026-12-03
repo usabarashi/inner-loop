@@ -69,7 +69,13 @@ Do not edit the lockfile by hand.
 
 `nix/module.nix` provides the phase (b) service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, and the runner backend. The nspawn runner is not implemented yet, so `runner = "nspawn"` is rejected. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication there, or set `services.inner-loop.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.inner-loop.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
 
-The module VM test is exposed as a package and runs in the self-hosted `nixos-test` CI job for `main` pushes and manual `workflow_dispatch` runs:
+The container rootfs is built from the managed flake with the fake Pi used by the VM test:
+
+```sh
+nix build .#packages.x86_64-linux.container-rootfs
+```
+
+The rootfs and module VM test are built by the self-hosted `nixos-test` CI job on `main` pushes and manual `workflow_dispatch` runs:
 
 ```sh
 nix build .#packages.x86_64-linux.nixos-test

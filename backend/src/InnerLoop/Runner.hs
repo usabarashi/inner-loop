@@ -56,10 +56,14 @@ import System.Posix.Types (CPid)
 import System.Process
 import System.Timeout (timeout)
 
+data RunnerTargetBackend
+  = LocalProcess ProcessHandle (Maybe CPid)
+  | ContainerProcess String
+
 data RunnerTarget = RunnerTarget
   { runnerTargetId :: String
   , runnerTargetWait :: IO ExitCode
-  , runnerTargetLocal :: Maybe (ProcessHandle, Maybe CPid)
+  , runnerTargetBackend :: RunnerTargetBackend
   }
 
 type RunnerSpawn = TaskId -> FilePath -> TaskSpec -> IO (Either String (Maybe Handle, Maybe Handle, RunnerTarget))
@@ -190,7 +194,7 @@ localSpawn executable arguments tid cwd spec = do
         (do
            groupId <- getPid processHandle
            wait <- memoizeWait (waitForProcess processHandle)
-           pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) wait (Just (processHandle, groupId))))
+           pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
           )
           `onException` cleanupOnError
       Right (stdinHandle, outHandle, errHandle, processHandle) -> do
@@ -199,7 +203,7 @@ localSpawn executable arguments tid cwd spec = do
            mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [stdinHandle, outHandle, errHandle]
            groupId <- getPid processHandle
            wait <- memoizeWait (waitForProcess processHandle)
-           pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) wait (Just (processHandle, groupId))))
+           pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
           )
           `onException` cleanupOnError
 
@@ -210,7 +214,7 @@ cleanupLocalSpawn tid processHandle handles =
         mapM_ (maybe (pure ()) (ignoreIOException . hClose)) handles
         groupIdResult <- try (getPid processHandle) :: IO (Either SomeException (Maybe CPid))
         let groupId = either (const Nothing) id groupIdResult
-            target = RunnerTarget (T.unpack (taskIdText tid)) (waitForProcess processHandle) (Just (processHandle, groupId))
+            target = RunnerTarget (T.unpack (taskIdText tid)) (waitForProcess processHandle) (LocalProcess processHandle groupId)
         localStop 0 target
       )
       `finally` void (waitForProcess processHandle)
@@ -574,9 +578,9 @@ cleanup runner tid =
 
 localStop :: RunnerStop
 localStop graceSeconds target =
-  case runnerTargetLocal target of
-    Nothing -> pure ()
-    Just (processHandle, groupId) -> case groupId of
+  case runnerTargetBackend target of
+    ContainerProcess _ -> pure ()
+    LocalProcess processHandle groupId -> case groupId of
       Nothing -> ignoreException (terminateProcess processHandle)
       Just pid -> do
         sent <- try (signalProcess sigTERM (negate pid)) :: IO (Either IOError ())
