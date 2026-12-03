@@ -97,7 +97,7 @@ Responses use `op` and only the fields for that operation:
 | `destroyed` | none |
 | `failed` | `message` |
 
-`container_id` and `failed.message` are opaque values. They must not contain host paths, environment values, command lines, or other internal details.
+`container_id` is a container identifier with a restricted character set. `failed.message` is a short opaque failure code, not a free-form error message. Both must not contain host paths, environment values, command lines, or other internal details.
 
 ## Alternatives
 

@@ -11,7 +11,7 @@ import Data.Aeson (eitherDecode, encode, object, (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
-import Data.Either (isLeft)
+import Data.Either (isLeft, isRight)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
@@ -380,6 +380,22 @@ main = hspec $ do
       decodeContainerResponse (object ["op" .= ("started" :: T.Text)]) `shouldSatisfy` isLeft
     it "rejects extra response fields" $
       decodeContainerResponse (object ["op" .= ("started" :: T.Text), "container_id" .= ("c" :: T.Text), "path" .= ("/tmp" :: T.Text)]) `shouldSatisfy` isLeft
+    it "rejects paths in opaque response fields" $ do
+      decodeContainerResponse (object ["op" .= ("started" :: T.Text), "container_id" .= ("/tmp/container" :: T.Text)]) `shouldSatisfy` isLeft
+      decodeContainerResponse (object ["op" .= ("failed" :: T.Text), "message" .= ("/tmp/secret" :: T.Text)]) `shouldSatisfy` isLeft
+    it "enforces the failure-code contract" $ do
+      let accepted = T.replicate 64 "a"
+          rejected = T.replicate 65 "a"
+      decodeContainerResponse (object ["op" .= ("failed" :: T.Text), "message" .= accepted]) `shouldSatisfy` isRight
+      decodeContainerResponse (object ["op" .= ("failed" :: T.Text), "message" .= rejected]) `shouldSatisfy` isLeft
+      decodeContainerResponse (object ["op" .= ("failed" :: T.Text), "message" .= ("launch failed" :: T.Text)]) `shouldSatisfy` isLeft
+      encodeContainerResponse (ContainerFailed (T.unpack accepted)) `shouldSatisfy` isRight
+      encodeContainerResponse (ContainerFailed (T.unpack rejected)) `shouldSatisfy` isLeft
+      encodeContainerResponse (ContainerFailed "launch failed") `shouldSatisfy` isLeft
+    it "reports unknown response operations" $ do
+      let result = decodeContainerResponse (object ["op" .= ("other" :: T.Text)])
+      result `shouldSatisfy` isLeft
+      either (\message -> message `shouldContain` "unknown container response") (const (pure ())) result
     it "rejects a non-numeric exit signal" $
       decodeContainerResponse (object ["op" .= ("exited" :: T.Text), "exit_code" .= (143 :: Int), "exit_signal" .= ("/tmp/secret" :: T.Text)]) `shouldSatisfy` isLeft
     it "rejects out-of-range exit signals" $ do

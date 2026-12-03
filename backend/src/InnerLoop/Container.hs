@@ -44,7 +44,7 @@ decodeContainerRequest :: Value -> Either String ContainerRequest
 decodeContainerRequest = parseEither parse
   where
     parse = withObject "ContainerRequest" $ \value -> do
-      onlyKeys ["op", "task_id"] value
+      onlyKeys "request" ["op", "task_id"] value
       operation <- value .: "op" :: Parser Text
       tid <- value .: "task_id"
       case operation of
@@ -54,20 +54,38 @@ decodeContainerRequest = parseEither parse
         "destroy" -> pure (DestroyContainer tid)
         _ -> fail "unknown container operation"
 
-onlyKeys :: [Text] -> KM.KeyMap Value -> Parser ()
-onlyKeys allowed value =
-  unless (all (\key -> toText key `elem` allowed) (KM.keys value)) (fail "unexpected container request field")
+onlyKeys :: String -> [Text] -> KM.KeyMap Value -> Parser ()
+onlyKeys label allowed value =
+  unless (all (\key -> toText key `elem` allowed) (KM.keys value)) (fail ("unexpected container " <> label <> " field"))
 
 encodeContainerResponse :: ContainerResponse -> Either String Value
 encodeContainerResponse response =
   case response of
-    ContainerStarted containerId -> Right (object ["op" .= ("started" :: Text), "container_id" .= containerId])
+    ContainerStarted containerId -> do
+      validContainerId containerId
+      Right (object ["op" .= ("started" :: Text), "container_id" .= containerId])
     ContainerExited code signal -> do
       mapM_ validSignal signal
       Right (object ["op" .= ("exited" :: Text), "exit_code" .= code, "exit_signal" .= signal])
     ContainerStopped -> Right (object ["op" .= ("stopped" :: Text)])
     ContainerDestroyed -> Right (object ["op" .= ("destroyed" :: Text)])
-    ContainerFailed message -> Right (object ["op" .= ("failed" :: Text), "message" .= message])
+    ContainerFailed message -> do
+      validMessage message
+      Right (object ["op" .= ("failed" :: Text), "message" .= message])
+
+validContainerId :: String -> Either String ()
+validContainerId value
+  | not (null value) && length value <= 128 && all valid value = Right ()
+  | otherwise = Left "invalid container id"
+  where
+    valid c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+
+validMessage :: String -> Either String ()
+validMessage value
+  | not (null value) && length value <= 64 && all valid value = Right ()
+  | otherwise = Left "invalid container message"
+  where
+    valid c = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 
 validSignal :: Int -> Either String ()
 validSignal signal
@@ -79,25 +97,23 @@ decodeContainerResponse = parseEither parse
   where
     parse = withObject "ContainerResponse" $ \value -> do
       operation <- value .: "op" :: Parser Text
-      onlyKeys (responseKeys operation) value
       case operation of
-        "started" -> ContainerStarted <$> value .: "container_id"
+        "started" -> do
+          onlyKeys "response" ["op", "container_id"] value
+          containerId <- value .: "container_id"
+          either fail pure (validContainerId containerId)
+          pure (ContainerStarted containerId)
         "exited" -> do
+          onlyKeys "response" ["op", "exit_code", "exit_signal"] value
           code <- value .: "exit_code"
           signal <- value .:? "exit_signal"
           either fail pure (mapM_ validSignal signal)
           pure (ContainerExited code signal)
-        "stopped" -> pure ContainerStopped
-        "destroyed" -> pure ContainerDestroyed
-        "failed" -> ContainerFailed <$> value .: "message"
+        "stopped" -> onlyKeys "response" ["op"] value >> pure ContainerStopped
+        "destroyed" -> onlyKeys "response" ["op"] value >> pure ContainerDestroyed
+        "failed" -> do
+          onlyKeys "response" ["op", "message"] value
+          message <- value .: "message"
+          either fail pure (validMessage message)
+          pure (ContainerFailed message)
         _ -> fail "unknown container response"
-
-responseKeys :: Text -> [Text]
-responseKeys operation =
-  case operation of
-    "started" -> ["op", "container_id"]
-    "exited" -> ["op", "exit_code", "exit_signal"]
-    "stopped" -> ["op"]
-    "destroyed" -> ["op"]
-    "failed" -> ["op", "message"]
-    _ -> []
