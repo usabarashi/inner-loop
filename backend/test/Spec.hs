@@ -393,9 +393,8 @@ main = hspec $ do
       encodeContainerResponse (ContainerFailed (T.unpack rejected)) `shouldSatisfy` isLeft
       encodeContainerResponse (ContainerFailed "launch failed") `shouldSatisfy` isLeft
     it "reports unknown response operations" $ do
-      let result = decodeContainerResponse (object ["op" .= ("other" :: T.Text)])
-      result `shouldSatisfy` isLeft
-      either (\message -> message `shouldContain` "unknown container response") (const (pure ())) result
+      let result = decodeContainerResponse (object ["op" .= ("other" :: T.Text), "extra" .= ("value" :: T.Text)])
+      either (\message -> message `shouldContain` "unknown container response") (const (expectationFailure "unknown response operation accepted")) result
     it "rejects a non-numeric exit signal" $
       decodeContainerResponse (object ["op" .= ("exited" :: T.Text), "exit_code" .= (143 :: Int), "exit_signal" .= ("/tmp/secret" :: T.Text)]) `shouldSatisfy` isLeft
     it "rejects out-of-range exit signals" $ do
