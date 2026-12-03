@@ -15,6 +15,7 @@ concurrency:
 
 jobs:
   mcp:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, YN1505AF21679, x86_64-linux]
     timeout-minutes: 15
     steps:
@@ -22,6 +23,8 @@ jobs:
       - run: nix develop .#default --command bash -c 'cd mcp-adapter && npm ci && npm test'
 
   test:
+    needs: mcp
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, YN1505AF21679, x86_64-linux]
     timeout-minutes: 45
     steps:
@@ -29,20 +32,21 @@ jobs:
       - uses: actions/cache@v6.1.0
         with:
           path: |
-            ~/.cabal/packages
-            ~/.cabal/store
+            ~/.cache/inner-loop-cabal/packages
+            ~/.cache/inner-loop-cabal/store
           key: cabal-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
           restore-keys: |
             cabal-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-
       - run: |
-          mkdir -p "$HOME/.cabal"
-          printf 'repository hackage.haskell.org\n  url: https://hackage.haskell.org/\n' > "$HOME/.cabal/config"
-          export CABAL_DIR="$HOME/.cabal"
+          export CABAL_DIR="$HOME/.cache/inner-loop-cabal"
+          mkdir -p "$CABAL_DIR"
+          printf 'repository hackage.haskell.org\n  url: https://hackage.haskell.org/\n' > "$CABAL_DIR/config"
           nix develop .#default --command bash -c 'cabal update && cabal test all && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-tla-mutations.sh'
           nix flake check
           nix develop .#default --command bash scripts/check-e2e.sh
 
   nixos-test:
+    needs: test
     if: >
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
