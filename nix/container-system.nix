@@ -1,6 +1,6 @@
 { pkgs, system, ... }:
 let
-  fakePi = pkgs.writeShellScript "fake-pi" ''
+  fakePi = pkgs.writeShellScriptBin "fake-pi" ''
     if [ "$1" = "--mode" ] && [ "$2" = "json" ]; then
       exit 0
     fi

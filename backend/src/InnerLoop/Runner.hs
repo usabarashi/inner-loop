@@ -579,7 +579,7 @@ cleanup runner tid =
 localStop :: RunnerStop
 localStop graceSeconds target =
   case runnerTargetBackend target of
-    ContainerProcess _ -> pure ()
+    ContainerProcess _ -> ioError (userError "localStop cannot stop a container target")
     LocalProcess processHandle groupId -> case groupId of
       Nothing -> ignoreException (terminateProcess processHandle)
       Just pid -> do
