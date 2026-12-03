@@ -337,7 +337,7 @@ runStarted runner tid cwd spec cancelVar = do
               exitVar <- newEmptyTMVarIO
               void $ forkIO $ runnerTargetWait target >>= atomically . putTMVar exitVar
               readyTime <- getCurrentTime
-              -- AgentReady is provisional until M1-0 verifies Pi readiness.
+              -- Pi has no readiness signal; the started process is treated as agent-ready.
               ready <- applyEvent runner readyTime tid AgentReady
               case ready of
                 Left _ -> do
