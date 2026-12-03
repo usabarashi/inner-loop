@@ -2,24 +2,26 @@
 
 module Main (main) where
 
-import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Exception (IOException, bracket, catch, finally)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void)
-import Data.Aeson (eitherDecode, encode, object, (.=))
+import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Either (isLeft, isRight)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import GHC.Conc (ThreadStatus (..), threadStatus)
 import InnerLoop.Config
 import InnerLoop.Container
+import InnerLoop.Container.Helper
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
@@ -34,9 +36,12 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isUserError)
 import System.Posix.Signals (nullSignal, signalProcess)
+import System.Posix.User (getEffectiveUserID)
 import System.Process (callProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
+import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
+import qualified Network.Socket.ByteString as NSB
 import Test.Hspec
 
 main :: IO ()
@@ -402,6 +407,70 @@ main = hspec $ do
       encodeContainerResponse (ContainerExited 143 (Just 0)) `shouldSatisfy` isLeft
       encodeContainerResponse (ContainerExited 143 (Just (-1))) `shouldSatisfy` isLeft
       encodeContainerResponse (ContainerExited 143 (Just 65)) `shouldSatisfy` isLeft
+
+  describe "container helper actions" $ do
+    let actions =
+          HelperActions
+            { helperStart = \_ -> pure (Right "container-1")
+            , helperWait = \_ -> pure (Right (0, Nothing))
+            , helperStop = \_ -> pure (Right ())
+            , helperDestroy = \_ -> pure (Right ())
+            }
+        failedStart =
+          actions
+            { helperStart = \_ -> pure (Left "failed")
+            }
+    it "tracks start and destroy by task ID" $ do
+      containers <- newMVar Map.empty
+      handleContainerRequest containers actions (StartContainer sampleTaskId)
+        `shouldReturn` ContainerStarted "container-1"
+      handleContainerRequest containers actions (DestroyContainer sampleTaskId)
+        `shouldReturn` ContainerDestroyed
+      handleContainerRequest containers actions (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_found"
+    it "reports duplicate starts and action failures" $ do
+      containers <- newMVar Map.empty
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId)
+      handleContainerRequest containers actions (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "already_started"
+      handleContainerRequest containers failedStart (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "already_started"
+      handleContainerRequest containers failedStart (StartContainer (rightOrFail (mkTaskId "task-3")))
+        `shouldReturn` ContainerFailed "start_failed"
+    it "returns wait and stop action results" $ do
+      containers <- newMVar Map.empty
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId)
+      handleContainerRequest containers actions (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 0 Nothing
+      handleContainerRequest containers actions (StopContainer sampleTaskId)
+        `shouldReturn` ContainerStopped
+
+  describe "container helper server" $ do
+    it "serves requests over a peer-checked Unix socket" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        let actions =
+              HelperActions
+                { helperStart = \_ -> pure (Right "container-1")
+                , helperWait = \_ -> pure (Right (0, Nothing))
+                , helperStop = \_ -> pure (Right ())
+                , helperDestroy = \_ -> pure (Right ())
+                }
+            config = HelperConfig path uid actions
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        (do
+           connection <- socket AF_UNIX Stream defaultProtocol
+           connect connection (SockAddrUnix path)
+           NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+           response <- recvLine connection
+           case encodeContainerResponse (ContainerStarted "container-1") of
+             Left err -> expectationFailure err
+             Right expected -> response `shouldBe` Just expected
+           close connection
+          )
+          `finally` killThread serverThread
 
   describe "runner" $ do
     it "reconciles a running task to cancelled when no live runner exists after restart" $
@@ -839,6 +908,19 @@ main = hspec $ do
         case logsFor sampleTaskId stored of
           Left err -> expectationFailure (show err)
           Right entries -> length entries `shouldSatisfy` (>= 300)
+
+recvLine :: Socket -> IO (Maybe Value)
+recvLine connection = go BS.empty
+  where
+    go accumulated = do
+      chunk <- NSB.recv connection 4096
+      if BS.null chunk
+        then pure Nothing
+        else
+          let (line, rest) = BS.break (== 10) (accumulated <> chunk)
+           in if BS.null rest
+                then go line
+                else pure (either (const Nothing) Just (eitherDecodeStrict' line))
 
 validTransitions :: [(TaskState, TaskEvent, TaskState)]
 validTransitions =
