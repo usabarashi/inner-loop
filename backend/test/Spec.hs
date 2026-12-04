@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
 import Control.Concurrent.MVar (modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
-import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, catch, finally, fromException, throwTo, try)
+import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, catch, evaluate, finally, fromException, throwIO, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
@@ -34,10 +34,10 @@ import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import qualified System.Posix.Env as Posix
 import System.FilePath ((</>), takeDirectory)
-import System.IO (hClose, hGetLine, hIsClosed)
+import System.IO (hClose, hGetChar, hGetContents, hGetLine, hIsClosed, hIsEOF, IOMode (ReadMode), openFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
-import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
+import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isEOFError, isResourceVanishedError, isUserError)
 import System.Posix.Files (fileMode, getFileStatus)
 import System.Posix.Process (getProcessGroupIDOf)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
@@ -1106,13 +1106,14 @@ main = hspec $ do
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
         createDirectoryIfMissing True workspace
-        writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
+        writeFile script "#!/bin/sh\ntrap '' TERM\nmkfifo .pipe\ntouch .ready\nexec 3>.pipe\nwhile :; do printf x >&3; sleep 1; done\n"
         callProcess "chmod" ["755", script]
         handleRef <- newEmptyMVar
         entered <- newEmptyMVar
         release <- newEmptyMVar
         gate <- newMVar True
         workerRef <- newIORef Nothing
+        pipeRef <- newIORef Nothing
         cleanupErrors <- newIORef ([] :: [String])
         let addCleanupError message = modifyIORef' cleanupErrors (message :)
         let cleanup = do
@@ -1167,13 +1168,17 @@ main = hspec $ do
           (do
             helperStart actions runnerTaskId `shouldReturn` Right "task-2"
             waitForFile (taskDirectory </> ".ready")
+            pipe <- openFile (taskDirectory </> ".pipe") ReadMode
+            writeIORef pipeRef (Just pipe)
+            handshake <- timeout 2000000 (hGetChar pipe)
+            handshake `shouldBe` Just 'x'
             done <- newEmptyMVar
             worker <- forkFinally (helperDestroy actions "task-2") (putMVar done)
             writeIORef workerRef (Just worker)
             timeout 2000000 (readMVar entered) >>= \value -> value `shouldSatisfy` isJust
             void (timeout 2000000 (killThread worker))
             void (timeout 2000000 (readMVar done))
-            expectationFailure "injected")
+            throwIO InjectedFailure)
           `finally` do
             void (tryPutMVar release ())
             worker <- readIORef workerRef
@@ -1182,10 +1187,19 @@ main = hspec $ do
               Nothing -> pure ()
             cleanup
         case result of
-          Left (_ :: SomeException) -> pure ()
+          Left err | Just InjectedFailure <- fromException err -> pure ()
+          Left err -> expectationFailure ("unexpected failure: " <> show err)
           Right () -> expectationFailure "injected failure did not propagate"
         errors <- readIORef cleanupErrors
         unless (null errors) (expectationFailure (intercalate "; " (reverse errors)))
+        pipe <- readIORef pipeRef
+        case pipe of
+          Just handle -> do
+            eof <- timeout 10000000 (try (hGetChar handle))
+            case eof of
+              Just (Left err) | isEOFError err -> pure ()
+              other -> expectationFailure ("expected pipe EOF, got " <> show other)
+          Nothing -> expectationFailure "pipe was not opened"
         seen <- readMVar handleRef
         case seen of
           Just (handle, Just _) -> do
@@ -2220,6 +2234,10 @@ waitForProcessGone pid = do
       if alive
         then threadDelay 10000 >> go (remaining - 1)
         else pure ()
+
+data InjectedFailure = InjectedFailure deriving (Show)
+
+instance Exception InjectedFailure
 
 processAlive :: Int -> IO Bool
 processAlive pid =
