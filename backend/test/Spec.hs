@@ -523,7 +523,7 @@ main = hspec $ do
       handleContainerRequest containers throwingStop (StopContainer sampleTaskId)
         `shouldReturn` ContainerFailed "stop_failed"
       handleContainerRequest containers actions (WaitContainer sampleTaskId)
-        `shouldReturn` ContainerFailed "not_ready"
+        `shouldReturn` ContainerExited 0 Nothing
       handleContainerRequest containers throwingStop (StopContainer sampleTaskId)
         `shouldReturn` ContainerFailed "not_ready"
       readIORef stopCalls `shouldReturn` 1
@@ -597,6 +597,14 @@ main = hspec $ do
       handleContainerRequest containers actions (StartContainer sampleTaskId)
         `shouldReturn` ContainerFailed "not_ready"
       readIORef calls `shouldReturn` 1
+
+    it "waits for the exit code after a successful stop" $ do
+      containers <- newMVar Map.empty
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId)
+      handleContainerRequest containers actions (StopContainer sampleTaskId)
+        `shouldReturn` ContainerStopped
+      handleContainerRequest containers actions (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 0 Nothing
 
     it "keeps the task mapping after wait, stop, and destroy failures" $ do
       let failingWait = actions { helperWait = \_ -> pure (Left "failed") }

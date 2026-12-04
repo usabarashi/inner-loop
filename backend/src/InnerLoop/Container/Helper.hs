@@ -102,15 +102,19 @@ handleContainerRequest containers actions request =
                       pure (ContainerFailed "already_started")
     WaitContainer tid -> do
       current <- readState containers tid
-      case current of
-        Just (Running containerId) -> do
-          result <- safeAction (helperWait actions containerId)
-          pure $ case result of
-            Left _ -> ContainerFailed "wait_failed"
-            Right (code, signal) -> case mapM_ validSignal signal of
+      let waitFor containerId = do
+            result <- safeAction (helperWait actions containerId)
+            pure $ case result of
               Left _ -> ContainerFailed "wait_failed"
-              Right () -> ContainerExited code signal
-        Just _ -> pure (ContainerFailed "not_ready")
+              Right (code, signal) -> case mapM_ validSignal signal of
+                Left _ -> ContainerFailed "wait_failed"
+                Right () -> ContainerExited code signal
+      case current of
+        Just state -> case state of
+          Running containerId -> waitFor containerId
+          Stopping containerId -> waitFor containerId
+          Stopped containerId -> waitFor containerId
+          _ -> pure (ContainerFailed "not_ready")
         Nothing -> pure (ContainerFailed "not_found")
     StopContainer tid -> do
       transition <- modifyMVar containers $ \current ->
