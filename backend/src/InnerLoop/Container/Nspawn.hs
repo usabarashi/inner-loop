@@ -8,7 +8,6 @@ module InnerLoop.Container.Nspawn
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
-import Control.Monad (void)
 import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
@@ -219,8 +218,12 @@ prepareWorkspace path = do
     else pure ()
 
 removeWorkspaceQuietly :: FilePath -> IO ()
-removeWorkspaceQuietly path =
-  void (try (removeDirectoryRecursive path) :: IO (Either IOException ()))
+removeWorkspaceQuietly path = do
+  removed <- try (removeDirectoryRecursive path) :: IO (Either IOException ())
+  case removed of
+    Left err | isDoesNotExistError err -> pure ()
+    Left err -> ioError err
+    Right () -> pure ()
 
 workspaceUid :: CUid
 workspaceUid = 1000
@@ -256,7 +259,7 @@ stopContainer config containers containerId = do
       if reaped then pure (Right ()) else ioError (userError "stop_failed")
 
 destroyContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> IO (Either String ())
-destroyContainer config containers containerId = do
+destroyContainer config containers containerId = mask $ \restore -> do
   transition <- modifyMVar containers $ \current ->
     case Map.lookup containerId current of
       Nothing -> pure (current, Left "not_found")
@@ -265,24 +268,28 @@ destroyContainer config containers containerId = do
   case transition of
     Left code -> pure (Left code)
     Right (generation, container) -> do
+      result <- try (restore (destroyOwned generation container)) :: IO (Either SomeException (Either String ()))
+      case result of
+        Right value -> pure value
+        Left err -> do
+          restoreActive containers containerId generation container
+          case fromException err :: Maybe SomeAsyncException of
+            Just _ -> throwIO err
+            Nothing -> pure (Left "destroy_failed")
+  where
+    destroyOwned generation container = do
       reaped <- terminateHandle config (containerProcess container)
       if not reaped
-        then do
-          restoreActive containers containerId generation container
-          pure (Left "destroy_failed")
+        then pure (Left "destroy_failed")
         else do
           exited <- timeout 2000000 (containerWait container)
           case exited of
-            Nothing -> do
-              restoreActive containers containerId generation container
-              pure (Left "destroy_failed")
+            Nothing -> pure (Left "destroy_failed")
             Just _ -> do
               let workspace = nspawnWorkspaceRoot config </> containerId
               removed <- try (removeDirectoryRecursive workspace) :: IO (Either IOException ())
               case removed of
-                Left err | not (isDoesNotExistError err) -> do
-                  restoreActive containers containerId generation container
-                  pure (Left "destroy_failed")
+                Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
                 _ -> do
                   removeIfSame containers containerId generation
                   pure (Right ())
