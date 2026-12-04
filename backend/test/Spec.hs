@@ -663,7 +663,7 @@ main = hspec $ do
         lines <$> readFile argsFile `shouldReturn`
           [ "--quiet"
           , "--settings=no"
-          , "--user"
+          , "--uid"
           , "1000"
           , "--directory"
           , directory </> "rootfs"

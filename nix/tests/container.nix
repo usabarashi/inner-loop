@@ -21,7 +21,7 @@ pkgs.testers.nixosTest {
     machine.succeed("mkdir -p /tmp/inner-loop-workspace")
     machine.succeed("chown 1000:1000 /tmp/inner-loop-workspace")
     machine.succeed(
-        "systemd-nspawn --quiet --settings=no --user=1000 "
+        "systemd-nspawn --quiet --settings=no --uid=1000 "
         "--directory ${rootfs} --read-only "
         "--private-network --tmpfs /tmp --tmpfs /run "
         "--bind-ro /nix/store:/nix/store "

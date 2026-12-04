@@ -100,7 +100,7 @@ startContainer config containers generations tid = mask $ \restore -> do
           let args =
                 [ "--quiet"
                 , "--settings=no"
-                , "--user"
+                , "--uid"
                 , nspawnUser config
                 , "--directory"
                 , nspawnRootfs config
