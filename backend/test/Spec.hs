@@ -28,7 +28,7 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
-import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist, removeDirectoryRecursive)
+import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, removeDirectoryRecursive)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import qualified System.Posix.Env as Posix
@@ -649,6 +649,7 @@ main = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
@@ -715,6 +716,7 @@ main = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
@@ -751,6 +753,7 @@ main = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Just hook
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
@@ -787,6 +790,7 @@ main = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Just hook
           , nspawnTerminate = Nothing
@@ -836,6 +840,7 @@ main = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Just hook
           , nspawnTerminate = Just $ \handle -> do
@@ -959,6 +964,7 @@ main = hspec $ do
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
@@ -984,6 +990,7 @@ main = hspec $ do
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Just $ \handle -> do
@@ -1010,6 +1017,35 @@ main = hspec $ do
           Just (Right (Right ())) -> pure ()
           _ -> expectationFailure ("destroy returned " <> show result)
 
+  describe "nspawn workspace ownership failure" $ do
+    it "rolls back the workspace and allows a retry" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        let config hook =
+              NspawnConfig
+                { nspawnExecutable = script
+                , nspawnRootfs = directory </> "rootfs"
+                , nspawnWorkspaceRoot = workspace
+                , nspawnPiPath = "/bin/fake-pi"
+                , nspawnModel = "test/model"
+                , nspawnStore = "/nix/store"
+                , nspawnSetOwner = hook
+                , nspawnBeforeSpawn = Nothing
+                , nspawnAfterSpawn = Nothing
+                , nspawnTerminate = Nothing
+                }
+        failing <- nspawnActions (config (Just (\_ -> ioError (userError "chown failed"))))
+        helperStart failing runnerTaskId `shouldReturn` Left "workspace_ownership_failed"
+        doesDirectoryExist taskDirectory `shouldReturn` False
+        actions <- nspawnActions (config Nothing)
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
@@ -1028,6 +1064,7 @@ main = hspec $ do
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing

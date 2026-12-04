@@ -30,6 +30,7 @@ main = do
         , nspawnPiPath = piPath
         , nspawnModel = model
         , nspawnStore = store
+        , nspawnSetOwner = Nothing
         , nspawnBeforeSpawn = Nothing
         , nspawnAfterSpawn = Nothing
         , nspawnTerminate = Nothing

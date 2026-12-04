@@ -36,6 +36,7 @@ data NspawnConfig = NspawnConfig
   , nspawnPiPath :: FilePath
   , nspawnModel :: String
   , nspawnStore :: FilePath
+  , nspawnSetOwner :: Maybe (FilePath -> IO ())
   , nspawnBeforeSpawn :: Maybe (IO ())
   , nspawnAfterSpawn :: Maybe (ProcessHandle -> IO ())
   , nspawnTerminate :: Maybe (ProcessHandle -> IO Bool)
@@ -112,7 +113,7 @@ startContainer config containers generations tid = mask $ \restore -> do
                 else pure (Left "cleanup_pending")
         Left Nothing -> pure (Left "already_started")
         Right () -> do
-          prepareWorkspace directory
+          prepareWorkspace config directory
             `onException` removeIfGeneration containers containerId generation
           let cleanupWorkspace = removeDirectoryRecursive directory
           (restore (maybe (pure ()) id (nspawnBeforeSpawn config)))
@@ -198,8 +199,8 @@ startContainer config containers generations tid = mask $ \restore -> do
       let relative = makeRelative root workspace
        in null relative || (not (".." `elem` splitDirectories relative) && not ("/" `isPrefixOf` relative))
 
-prepareWorkspace :: FilePath -> IO ()
-prepareWorkspace path = do
+prepareWorkspace :: NspawnConfig -> FilePath -> IO ()
+prepareWorkspace config path = do
   uid <- getEffectiveUserID
   created <- try (Posix.createDirectory path 0o700) :: IO (Either IOException ())
   case created of
@@ -207,15 +208,23 @@ prepareWorkspace path = do
       | isAlreadyExistsError err -> throwIO WorkspaceExists
       | otherwise -> throwIO WorkspaceCreateFailed
     Right () -> pure ()
-  if uid == 0
-    then do
-      owned <- try (setOwnerAndGroup path workspaceUid workspaceGid) :: IO (Either IOException ())
+  case nspawnSetOwner config of
+    Just setOwner -> do
+      owned <- try (setOwner path) :: IO (Either IOException ())
       case owned of
         Left _ -> do
           _ <- try (removeDirectory path) :: IO (Either IOException ())
           throwIO WorkspaceOwnershipFailed
         Right () -> pure ()
-    else pure ()
+    Nothing -> if uid == 0
+      then do
+        owned <- try (setOwnerAndGroup path workspaceUid workspaceGid) :: IO (Either IOException ())
+        case owned of
+          Left _ -> do
+            _ <- try (removeDirectory path) :: IO (Either IOException ())
+            throwIO WorkspaceOwnershipFailed
+          Right () -> pure ()
+      else pure ()
 
 removeWorkspaceQuietly :: FilePath -> IO ()
 removeWorkspaceQuietly path = do
