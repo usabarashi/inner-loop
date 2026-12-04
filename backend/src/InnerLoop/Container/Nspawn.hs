@@ -101,8 +101,6 @@ startContainer config containers generations tid = mask $ \restore -> do
           let args =
                 [ "--quiet"
                 , "--settings=no"
-                , "--uid"
-                , nspawnUser config
                 , "--directory"
                 , nspawnRootfs config
                 , "--volatile=overlay"
@@ -117,6 +115,10 @@ startContainer config containers generations tid = mask $ \restore -> do
                 , "--chdir"
                 , "/workspace"
                 , "--"
+                , "/bin/setpriv"
+                , "--reuid=1000"
+                , "--regid=1000"
+                , "--clear-groups"
                 , nspawnPiPath config
                 , "--mode"
                 , "json"
