@@ -25,14 +25,17 @@ jobs:
         env:
           COMMIT: ${{ inputs.commit }}
         run: '[[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]'
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Check out reviewed commit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: ${{ inputs.commit }}
           persist-credentials: false
-      - run: git clean -ffdx
+      - name: Clean checkout
+        run: git clean -ffdx
       - name: Verify checked-out commit
         shell: bash
         env:
           COMMIT: ${{ inputs.commit }}
         run: test "$(git rev-parse HEAD)" = "$COMMIT"
-      - run: nix build .#packages.x86_64-linux.container-test --print-build-logs
+      - name: Build container VM test
+        run: nix build .#packages.x86_64-linux.container-test --print-build-logs
