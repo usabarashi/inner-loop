@@ -47,8 +47,18 @@
             inherit pkgs;
             package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
           };
+          container-test = import ./nix/tests/container.nix {
+            inherit pkgs;
+            rootfs = self.packages.${pkgs.stdenv.hostPlatform.system}.container-rootfs;
+          };
           container-system =
             self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel;
+          container-rootfs = pkgs.runCommand "inner-loop-container-rootfs" { } ''
+            mkdir -p $out/nix/store $out/run $out/tmp $out/var $out/workspace
+            cp -a ${
+              self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel
+            }/. $out/
+          '';
         }
       );
 
