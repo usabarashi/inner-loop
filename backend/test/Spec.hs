@@ -1019,14 +1019,21 @@ main = hspec $ do
               case seen of
                 Just (Just (handle, pid)) -> do
                   case pid of
-                    Just value -> void (try (signalProcess sigKILL (negate value)) :: IO (Either IOException ()))
+                    Just value -> do
+                      killed <- try (signalProcess sigKILL (negate value)) :: IO (Either IOException ())
+                      case killed of
+                        Left err | isDoesNotExistError err -> pure ()
+                        Left err -> expectationFailure ("cleanup could not kill process group: " <> show err)
+                        Right () -> pure ()
                     Nothing -> pure ()
                   exitCode <- getProcessExitCode handle
                   case exitCode of
                     Just _ -> pure ()
                     Nothing -> do
                       reaped <- timeout 2000000 (try (waitForProcess handle) :: IO (Either IOException ExitCode))
-                      when (isNothing reaped) (expectationFailure "cleanup could not reap fake nspawn")
+                      case reaped of
+                        Just (Right _) -> pure ()
+                        _ -> expectationFailure "cleanup could not reap fake nspawn"
                 _ -> pure ()
         actions <- nspawnActions NspawnConfig
           { nspawnExecutable = script
