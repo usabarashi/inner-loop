@@ -21,7 +21,7 @@ import qualified System.Posix.Directory as Posix
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), makeRelative, splitDirectories)
 import System.IO (Handle)
-import System.IO.Error (isAlreadyExistsError)
+import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Files (setOwnerAndGroup)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CGid, CUid)
@@ -155,7 +155,7 @@ startContainer config containers generations tid = mask $ \restore -> do
                   , env = Just environment
                   }
           spawned <- (try (uninterruptibleMask_ (createProcess process)) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)))
-            `onException` (removeIfGeneration containers containerId generation >> removeDirectoryRecursive directory)
+            `onException` (removeDirectoryRecursive directory >> removeIfGeneration containers containerId generation)
           case spawned of
             Left err -> do
               cleanupWorkspace
@@ -181,7 +181,9 @@ startContainer config containers generations tid = mask $ \restore -> do
                      let cleanedContainer = RunningContainer handle wait
                      claimCleanup containers containerId generation cleanedContainer
                      reaped <- runCleanup config containers containerId generation cleanedContainer
-                     if reaped then pure (Left "already_started") else pure (Left "start_failed")
+                     if reaped
+                       then removeDirectoryRecursive directory >> pure (Left "already_started")
+                       else pure (Left "start_failed")
                 )
                 `onException` cleanupStart
   where
@@ -265,8 +267,13 @@ destroyContainer config containers containerId = do
           case exited of
             Nothing -> ioError (userError "destroy_failed")
             Just _ -> do
-              removeIfSame containers containerId generation
-              pure (Right ())
+              let workspace = nspawnWorkspaceRoot config </> containerId
+              removed <- try (removeDirectoryRecursive workspace) :: IO (Either IOException ())
+              case removed of
+                Left err | not (isDoesNotExistError err) -> ioError (userError "destroy_failed")
+                _ -> do
+                  removeIfSame containers containerId generation
+                  pure (Right ())
 
 removeIfSame :: MVar (Map String ContainerSlot) -> String -> Integer -> IO ()
 removeIfSame = removeIfGeneration

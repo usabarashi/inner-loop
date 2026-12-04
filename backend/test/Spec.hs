@@ -692,6 +692,8 @@ main = hspec $ do
         repeated `shouldBe` maybe (Left "timeout") id stopped
         helperDestroy actions "task-2" `shouldReturn` Right ()
         helperWait actions "task-2" `shouldReturn` Left "not_found"
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
         _ <- helperStart actions (rightOrFail (mkTaskId "task-3"))
         waitForFile (otherDirectory </> ".ready")
         helperDestroy actions "task-3" `shouldReturn` Right ()
