@@ -104,6 +104,7 @@
               cd source
               export HOME=$TMPDIR
               bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg
+              bash scripts/check-container-helper-tla.sh
               bash scripts/check-tla-mutations.sh
               touch $out
             '';

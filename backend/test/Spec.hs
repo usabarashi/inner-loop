@@ -891,6 +891,31 @@ main = hspec $ do
               Nothing -> killThread retryThread >> void (timeout 2000000 (readMVar retryDone))
             helperDestroy actions "task-2" `catch` \(_ :: SomeException) -> pure (Left "destroy_failed")
 
+  describe "container helper trace replay" $ do
+    it "replays the start-stop-wait-destroy contract" $ do
+      trace <- lines <$> readFile "../specs/ContainerHelper.trace"
+      containers <- newMVar Map.empty
+      let actions =
+            HelperActions
+              { helperStart = \_ -> pure (Right "container-1")
+              , helperWait = \_ -> pure (Right (143, Just 15))
+              , helperStop = \_ -> pure (Right ())
+              , helperDestroy = \_ -> pure (Right ())
+              }
+          step action = case action of
+            "start" -> handleContainerRequest containers actions (StartContainer sampleTaskId)
+            "stop" -> handleContainerRequest containers actions (StopContainer sampleTaskId)
+            "wait" -> handleContainerRequest containers actions (WaitContainer sampleTaskId)
+            "destroy" -> handleContainerRequest containers actions (DestroyContainer sampleTaskId)
+            _ -> pure (ContainerFailed "unknown_trace_action")
+      responses :: [ContainerResponse] <- mapM step trace
+      responses `shouldBe`
+        [ ContainerStarted "container-1"
+        , ContainerStopped
+        , ContainerExited 143 (Just 15)
+        , ContainerDestroyed
+        ]
+
   describe "container helper server" $ do
     it "serves requests over a peer-checked Unix socket" $
       withSystemTempDirectory "inner-loop-helper" $ \directory -> do
