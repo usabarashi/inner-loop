@@ -606,6 +606,8 @@ main = hspec $ do
         `shouldReturn` ContainerStopped
       handleContainerRequest containers stoppedWait (WaitContainer sampleTaskId)
         `shouldReturn` ContainerExited 143 (Just 15)
+      handleContainerRequest containers stoppedWait (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 143 (Just 15)
 
     it "keeps the task mapping after wait, stop, and destroy failures" $ do
       let failingWait = actions { helperWait = \_ -> pure (Left "failed") }
