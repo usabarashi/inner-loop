@@ -1188,7 +1188,9 @@ main = hspec $ do
         unless (null errors) (expectationFailure (intercalate "; " (reverse errors)))
         seen <- readMVar handleRef
         case seen of
-          Just (_, Just _) -> pure ()
+          Just (_, Just value) -> do
+            alive <- try (signalProcess nullSignal (negate value)) :: IO (Either IOException ())
+            alive `shouldSatisfy` isLeft
           _ -> expectationFailure "fake nspawn was not tracked"
 
   describe "nspawn destroy failure state" $ do
