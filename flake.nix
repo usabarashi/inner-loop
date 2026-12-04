@@ -58,7 +58,7 @@
             cp -a ${
               self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel
             }/. $out/
-            rm -f $out/etc
+            rm -rf $out/etc
             mkdir -p $out/etc
             cp -a ${
               self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel
