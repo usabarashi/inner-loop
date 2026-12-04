@@ -8,7 +8,7 @@ module InnerLoop.Container.Nspawn
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
-import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
+import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, finally, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
 import Data.Map.Strict (Map)
@@ -110,7 +110,7 @@ startContainer config containers generations tid = mask $ \restore -> do
               reaped <- runCleanup config containers containerId pendingGeneration currentContainer
               if reaped
                 then do
-                  removeDirectoryRecursive (nspawnWorkspaceRoot config </> T.unpack (taskIdText tid))
+                  workspaceDirectory config (T.unpack (taskIdText tid)) >>= removeDirectoryRecursive
                   startContainer config containers generations tid
                 else pure (Left "cleanup_pending")
         Left Nothing -> pure (Left "already_started")
@@ -119,7 +119,7 @@ startContainer config containers generations tid = mask $ \restore -> do
             `onException` removeIfGeneration containers containerId generation
           let cleanupWorkspace = removeDirectoryRecursive directory
           (restore (maybe (pure ()) id (nspawnBeforeSpawn config)))
-            `onException` (cleanupWorkspace >> removeIfGeneration containers containerId generation)
+            `onException` (cleanupWorkspace `finally` removeIfGeneration containers containerId generation)
           environment <- minimalEnvironment
           let args =
                 [ "--quiet"
@@ -158,11 +158,10 @@ startContainer config containers generations tid = mask $ \restore -> do
                   , env = Just environment
                   }
           spawned <- (try (uninterruptibleMask_ (createProcess process)) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)))
-            `onException` (removeWorkspaceQuietly directory >> removeIfGeneration containers containerId generation)
+            `onException` (removeWorkspaceQuietly directory `finally` removeIfGeneration containers containerId generation)
           case spawned of
             Left err -> do
-              removeWorkspaceQuietly directory
-              removeIfGeneration containers containerId generation
+              removeWorkspaceQuietly directory `finally` removeIfGeneration containers containerId generation
               pure (Left (show err))
             Right (_, _, _, handle) -> do
               wait <- memoizeWait (waitForProcess handle)
@@ -193,7 +192,7 @@ startContainer config containers generations tid = mask $ \restore -> do
     containerId = T.unpack (taskIdText tid)
     workspacePath tid' = do
       canonicalRoot <- canonicalizePath (nspawnWorkspaceRoot config)
-      let path = canonicalRoot </> T.unpack (taskIdText tid')
+      path <- workspaceDirectory config (T.unpack (taskIdText tid'))
       if validRelative canonicalRoot path
         then pure (Right path)
         else pure (Left "invalid_workspace")
@@ -210,23 +209,21 @@ prepareWorkspace config path = do
       | isAlreadyExistsError err -> throwIO WorkspaceExists
       | otherwise -> throwIO WorkspaceCreateFailed
     Right () -> pure ()
-  case nspawnSetOwner config of
-    Just setOwner -> do
-      owned <- try (setOwner path) :: IO (Either IOException ())
-      case owned of
-        Left _ -> do
-          _ <- try (removeDirectory path) :: IO (Either IOException ())
-          throwIO WorkspaceOwnershipFailed
-        Right () -> pure ()
-    Nothing -> if uid == 0
-      then do
-        owned <- try (setOwnerAndGroup path workspaceUid workspaceGid) :: IO (Either IOException ())
-        case owned of
-          Left _ -> do
-            _ <- try (removeDirectory path) :: IO (Either IOException ())
-            throwIO WorkspaceOwnershipFailed
-          Right () -> pure ()
-      else pure ()
+  owned <- try (applyOwner uid) :: IO (Either IOException ())
+  case owned of
+    Left _ -> do
+      _ <- try (removeDirectory path) :: IO (Either IOException ())
+      throwIO WorkspaceOwnershipFailed
+    Right () -> pure ()
+  where
+    applyOwner uid = case nspawnSetOwner config of
+      Just setOwner -> setOwner path
+      Nothing | uid == 0 -> setOwnerAndGroup path workspaceUid workspaceGid
+      Nothing -> pure ()
+
+workspaceDirectory :: NspawnConfig -> String -> IO FilePath
+workspaceDirectory config containerId =
+  (</> containerId) <$> canonicalizePath (nspawnWorkspaceRoot config)
 
 removeWorkspaceQuietly :: FilePath -> IO ()
 removeWorkspaceQuietly path = do
@@ -305,7 +302,7 @@ destroyContainer config containers containerId = mask $ \restore -> do
           case exited of
             Nothing -> pure (Left "destroy_failed")
             Just _ -> do
-              let workspace = nspawnWorkspaceRoot config </> containerId
+              workspace <- workspaceDirectory config containerId
               removed <- try (removeDirectoryRecursive workspace) :: IO (Either IOException ())
               case removed of
                 Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
