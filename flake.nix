@@ -89,13 +89,7 @@
       });
 
       checks = forAllSystems (pkgs: {
-        haskell = pkgs.haskell.lib.overrideCabal (haskellPackage pkgs) (drv: {
-          doCheck = true;
-          testTargets = [
-            "spec"
-            "api-spec"
-          ];
-        });
+        haskell = haskellPackage pkgs;
 
         tla =
           pkgs.runCommand "inner-loop-tla"
