@@ -926,6 +926,13 @@ main = hspec $ do
       parseId "4294967294" `shouldBe` Right 4294967294
       parseId "4294967295" `shouldSatisfy` isLeft
       parseId "4294967296" `shouldSatisfy` isLeft
+    it "parses only bounded timeout values" $ do
+      parseTimeout "1" `shouldBe` Right 1
+      parseTimeout (show maxTimeoutSeconds) `shouldBe` Right maxTimeoutSeconds
+      parseTimeout "0" `shouldSatisfy` isLeft
+      parseTimeout (show (maxTimeoutSeconds + 1)) `shouldSatisfy` isLeft
+      parseTimeout "" `shouldSatisfy` isLeft
+      parseTimeout "18446744073709551617" `shouldSatisfy` isLeft
 
   describe "container helper server" $ do
     it "serves requests over a peer-checked Unix socket" $

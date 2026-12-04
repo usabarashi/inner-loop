@@ -7,6 +7,8 @@ module InnerLoop.Container.Helper
   , handleContainerRequest
   , serveContainerHelper
   , parseId
+  , parseTimeout
+  , maxTimeoutSeconds
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
@@ -53,6 +55,18 @@ parseId raw
         Just value
           | value >= 0 && value < toInteger (maxBound :: CUInt) -> Right (fromInteger value)
         _ -> Left "identifier is out of range"
+
+parseTimeout :: String -> Either String Int
+parseTimeout raw
+  | null raw || not (all isDigit raw) = Left "timeout must be a decimal integer"
+  | otherwise =
+      case readMaybe raw :: Maybe Integer of
+        Just value
+          | value >= 1 && value <= toInteger maxTimeoutSeconds -> Right (fromInteger value)
+        _ -> Left ("timeout must be between 1 and " <> show maxTimeoutSeconds <> " seconds")
+
+maxTimeoutSeconds :: Int
+maxTimeoutSeconds = min 3600 (maxBound `div` 1000000)
 
 data HelperConfig = HelperConfig
   { helperSocketPath :: FilePath
