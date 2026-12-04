@@ -10,6 +10,7 @@ library
       InnerLoop.Types
       InnerLoop.Config
       InnerLoop.Container
+      InnerLoop.Container.Helper
       InnerLoop.StateMachine
       InnerLoop.Store
       InnerLoop.Runner
@@ -23,6 +24,7 @@ library
     , filepath
     , http-types
     , mtl
+    , network
     , process
     , servant
     , servant-server
@@ -48,6 +50,7 @@ test-suite spec
     , filepath
     , hspec
     , inner-loop-api
+    , network
     , process
     , stm
     , temporary

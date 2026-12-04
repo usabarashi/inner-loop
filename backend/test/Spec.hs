@@ -2,24 +2,27 @@
 
 module Main (main) where
 
-import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (IOException, bracket, catch, finally)
+import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar)
+import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, catch, finally, fromException, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void)
-import Data.Aeson (eitherDecode, encode, object, (.=))
+import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
+import Data.Bits ((.&.))
 import Data.Either (isLeft, isRight)
-import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.Maybe (fromMaybe)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.Maybe (fromMaybe, isJust)
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import GHC.Conc (ThreadStatus (..), threadStatus)
 import InnerLoop.Config
 import InnerLoop.Container
+import InnerLoop.Container.Helper
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
@@ -32,11 +35,15 @@ import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
-import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isUserError)
+import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
+import System.Posix.Files (fileMode, getFileStatus)
 import System.Posix.Signals (nullSignal, signalProcess)
+import System.Posix.User (getEffectiveUserID)
 import System.Process (callProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
+import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
+import qualified Network.Socket.ByteString as NSB
 import Test.Hspec
 
 main :: IO ()
@@ -402,6 +409,584 @@ main = hspec $ do
       encodeContainerResponse (ContainerExited 143 (Just 0)) `shouldSatisfy` isLeft
       encodeContainerResponse (ContainerExited 143 (Just (-1))) `shouldSatisfy` isLeft
       encodeContainerResponse (ContainerExited 143 (Just 65)) `shouldSatisfy` isLeft
+
+  describe "container helper actions" $ do
+    let actions =
+          HelperActions
+            { helperStart = \_ -> pure (Right "container-1")
+            , helperWait = \_ -> pure (Right (0, Nothing))
+            , helperStop = \_ -> pure (Right ())
+            , helperDestroy = \_ -> pure (Right ())
+            }
+        failedStart =
+          actions
+            { helperStart = \_ -> pure (Left "failed")
+            }
+    it "tracks start and destroy by task ID" $ do
+      containers <- newMVar Map.empty
+      handleContainerRequest containers actions (StartContainer sampleTaskId)
+        `shouldReturn` ContainerStarted "container-1"
+      handleContainerRequest containers actions (DestroyContainer sampleTaskId)
+        `shouldReturn` ContainerDestroyed
+      handleContainerRequest containers actions (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_found"
+    it "reports duplicate starts and action failures" $ do
+      containers <- newMVar Map.empty
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId)
+      handleContainerRequest containers actions (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "already_started"
+      handleContainerRequest containers failedStart (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "already_started"
+      handleContainerRequest containers failedStart (StartContainer (rightOrFail (mkTaskId "task-3")))
+        `shouldReturn` ContainerFailed "start_failed"
+    it "returns wait and stop action results" $ do
+      containers <- newMVar Map.empty
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId)
+      handleContainerRequest containers actions (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 0 Nothing
+      handleContainerRequest containers actions (StopContainer sampleTaskId)
+        `shouldReturn` ContainerStopped
+
+    it "reserves a task before starting a container" $ do
+      containers <- newMVar Map.empty
+      entered <- newEmptyMVar
+      release <- newEmptyMVar
+      result <- newEmptyMVar
+      calls <- newIORef (0 :: Int)
+      let slowStart =
+            actions
+              { helperStart = \_ -> do
+                  modifyIORef' calls (+ 1)
+                  putMVar entered ()
+                  takeMVar release
+                  pure (Right "container-1")
+              }
+      threadId <- forkIO (handleContainerRequest containers slowStart (StartContainer sampleTaskId) >>= putMVar result)
+      takeMVar entered
+      handleContainerRequest containers slowStart (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_ready"
+      putMVar release ()
+      takeMVar result `shouldReturn` ContainerStarted "container-1"
+      readIORef calls `shouldReturn` 1
+      void (killThread threadId)
+
+    it "serializes concurrent stop and destroy actions" $ do
+      containers <- newMVar Map.empty
+      stopEntered <- newEmptyMVar
+      stopRelease <- newEmptyMVar
+      destroyEntered <- newEmptyMVar
+      destroyRelease <- newEmptyMVar
+      stopCalls <- newIORef (0 :: Int)
+      destroyCalls <- newIORef (0 :: Int)
+      let serialized =
+            actions
+              { helperStop = \_ -> do
+                  modifyIORef' stopCalls (+ 1)
+                  putMVar stopEntered ()
+                  takeMVar stopRelease
+                  pure (Right ())
+              , helperDestroy = \_ -> do
+                  modifyIORef' destroyCalls (+ 1)
+                  putMVar destroyEntered ()
+                  takeMVar destroyRelease
+                  pure (Right ())
+              }
+      _ <- handleContainerRequest containers serialized (StartContainer sampleTaskId)
+      stopResult <- newEmptyMVar
+      stopWorker <- forkIO (handleContainerRequest containers serialized (StopContainer sampleTaskId) >>= putMVar stopResult)
+      takeMVar stopEntered
+      handleContainerRequest containers serialized (StopContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_ready"
+      putMVar stopRelease ()
+      takeMVar stopResult `shouldReturn` ContainerStopped
+      readIORef stopCalls `shouldReturn` 1
+      destroyResult <- newEmptyMVar
+      destroyWorker <- forkIO (handleContainerRequest containers serialized (DestroyContainer sampleTaskId) >>= putMVar destroyResult)
+      takeMVar destroyEntered
+      handleContainerRequest containers serialized (DestroyContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_ready"
+      putMVar destroyRelease ()
+      takeMVar destroyResult `shouldReturn` ContainerDestroyed
+      readIORef destroyCalls `shouldReturn` 1
+      void (killThread stopWorker)
+      void (killThread destroyWorker)
+    it "maps wait, stop, and destroy exceptions to fixed failures" $ do
+      containers <- newMVar Map.empty
+      stopCalls <- newIORef (0 :: Int)
+      destroyCalls <- newIORef (0 :: Int)
+      let throwingWait = actions { helperWait = \_ -> ioError (userError "wait failed") }
+          throwingStop = actions { helperStop = \_ -> modifyIORef' stopCalls (+ 1) >> ioError (userError "stop failed") }
+          throwingDestroy = actions { helperDestroy = \_ -> modifyIORef' destroyCalls (+ 1) >> ioError (userError "destroy failed") }
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId)
+      handleContainerRequest containers throwingWait (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "wait_failed"
+      handleContainerRequest containers throwingStop (StopContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "stop_failed"
+      handleContainerRequest containers actions (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 0 Nothing
+      handleContainerRequest containers throwingStop (StopContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_ready"
+      readIORef stopCalls `shouldReturn` 1
+      let otherId = rightOrFail (mkTaskId "task-4")
+      _ <- handleContainerRequest containers actions (StartContainer otherId)
+      handleContainerRequest containers throwingDestroy (DestroyContainer otherId)
+        `shouldReturn` ContainerFailed "destroy_failed"
+      handleContainerRequest containers actions (WaitContainer otherId)
+        `shouldReturn` ContainerFailed "not_ready"
+      handleContainerRequest containers throwingDestroy (DestroyContainer otherId)
+        `shouldReturn` ContainerFailed "not_ready"
+      readIORef destroyCalls `shouldReturn` 1
+
+    it "keeps the reservation when start returns an invalid ID" $ do
+      containers <- newMVar Map.empty
+      calls <- newIORef (0 :: Int)
+      destroys <- newIORef (0 :: Int)
+      let invalidFirst =
+            actions
+              { helperStart = \_ -> do
+                  modifyIORef' calls (+ 1)
+                  n <- readIORef calls
+                  pure (Right (if n == 1 then "/invalid" else "container-1"))
+              , helperDestroy = \_ -> modifyIORef' destroys (+ 1) >> pure (Right ())
+              }
+      handleContainerRequest containers invalidFirst (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "start_failed"
+      readIORef destroys `shouldReturn` 0
+      handleContainerRequest containers invalidFirst (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_ready"
+
+    it "returns wait_failed for an out-of-range exit signal" $ do
+      containers <- newMVar Map.empty
+      let badWait = actions { helperWait = \_ -> pure (Right (0, Just 999)) }
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId)
+      handleContainerRequest containers badWait (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "wait_failed"
+      handleContainerRequest containers actions (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 0 Nothing
+
+    it "keeps an ambiguous reservation when the start action throws" $ do
+      containers <- newMVar Map.empty
+      let throwing =
+            actions
+              { helperStart = \_ -> ioError (userError "launch failed")
+              }
+      handleContainerRequest containers throwing (StartContainer sampleTaskId)
+        `shouldThrow` (\(_ :: SomeException) -> True)
+      handleContainerRequest containers actions (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_ready"
+    it "keeps an ambiguous reservation when the start action is cancelled" $ do
+      containers <- newMVar Map.empty
+      entered <- newEmptyMVar
+      done <- newEmptyMVar
+      calls <- newIORef (0 :: Int)
+      let blocking =
+            actions
+              { helperStart = \_ -> do
+                  modifyIORef' calls (+ 1)
+                  putMVar entered ()
+                  threadDelay 10000000
+                  pure (Right "container-1")
+              }
+      worker <- forkFinally
+        (handleContainerRequest containers blocking (StartContainer sampleTaskId))
+        (putMVar done)
+      takeMVar entered
+      killThread worker
+      outcome <- takeMVar done
+      outcome `shouldSatisfy` isLeft
+      handleContainerRequest containers actions (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_ready"
+      readIORef calls `shouldReturn` 1
+
+    it "waits for the exit code after a successful stop" $ do
+      containers <- newMVar Map.empty
+      let stoppedWait = actions { helperWait = \_ -> pure (Right (143, Just 15)) }
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId)
+      handleContainerRequest containers actions (StopContainer sampleTaskId)
+        `shouldReturn` ContainerStopped
+      handleContainerRequest containers stoppedWait (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 143 (Just 15)
+      handleContainerRequest containers stoppedWait (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 143 (Just 15)
+
+    it "keeps the task mapping after wait, stop, and destroy failures" $ do
+      let failingWait = actions { helperWait = \_ -> pure (Left "failed") }
+          failingStop = actions { helperStop = \_ -> pure (Left "failed") }
+          failingDestroy = actions { helperDestroy = \_ -> pure (Left "failed") }
+      containers <- newMVar Map.empty
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId)
+      handleContainerRequest containers failingWait (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "wait_failed"
+      handleContainerRequest containers failingStop (StopContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "stop_failed"
+      handleContainerRequest containers failingDestroy (DestroyContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "destroy_failed"
+      handleContainerRequest containers actions (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 0 Nothing
+    it "reports not_found for wait and stop" $ do
+      containers <- newMVar Map.empty
+      handleContainerRequest containers actions (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_found"
+      handleContainerRequest containers actions (StopContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_found"
+
+  describe "container helper server" $ do
+    it "serves requests over a peer-checked Unix socket" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        let actions =
+              HelperActions
+                { helperStart = \_ -> pure (Right "container-1")
+                , helperWait = \_ -> pure (Right (0, Nothing))
+                , helperStop = \_ -> pure (Right ())
+                , helperDestroy = \_ -> pure (Right ())
+                }
+            config =
+                HelperConfig
+                  { helperSocketPath = path
+                  , helperAllowedUid = uid
+                  , helperSocketOwner = Nothing
+                  , helperRequireProtectedDirectory = False
+                  , helperMaxConnections = 16
+                  , helperRequestTimeoutMicros = 2000000
+                  , helperActions = actions
+                  }
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        status <- getFileStatus path
+        fileMode status .&. 0o777 `shouldBe` 0o660
+        (do
+           connection <- socket AF_UNIX Stream defaultProtocol
+           connect connection (SockAddrUnix path)
+           NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+           response <- recvLine connection
+           case encodeContainerResponse (ContainerStarted "container-1") of
+             Left err -> expectationFailure err
+             Right expected -> response `shouldBe` Just expected
+           close connection
+          )
+          `finally` killThread serverThread
+
+    it "rejects a peer with an unapproved UID" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        calls <- newIORef (0 :: Int)
+        let actions =
+              HelperActions
+                { helperStart = \_ -> modifyIORef' calls (+ 1) >> pure (Right "container-1")
+                , helperWait = \_ -> pure (Right (0, Nothing))
+                , helperStop = \_ -> pure (Right ())
+                , helperDestroy = \_ -> pure (Right ())
+                }
+            config =
+                HelperConfig
+                  { helperSocketPath = path
+                  , helperAllowedUid = uid + 1
+                  , helperSocketOwner = Nothing
+                  , helperRequireProtectedDirectory = False
+                  , helperMaxConnections = 16
+                  , helperRequestTimeoutMicros = 2000000
+                  , helperActions = actions
+                  }
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        (do
+           connection <- socket AF_UNIX Stream defaultProtocol
+           connect connection (SockAddrUnix path)
+           received <- timeout 2000000 (try (NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n") >> NSB.recv connection 4096))
+           case received of
+             Just (Right bytes) -> bytes `shouldBe` BS.empty
+             Just (Left err) | isResourceVanishedError err -> pure ()
+             Just (Left err) -> expectationFailure (show err)
+             Nothing -> expectationFailure "unauthorized peer was not rejected"
+           readIORef calls `shouldReturn` 0
+           close connection
+          )
+          `finally` killThread serverThread
+
+  describe "container helper socket protection" $ do
+    it "refuses to replace a live helper socket" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        let actions =
+              HelperActions
+                { helperStart = \_ -> pure (Right "container-1")
+                , helperWait = \_ -> pure (Right (0, Nothing))
+                , helperStop = \_ -> pure (Right ())
+                , helperDestroy = \_ -> pure (Right ())
+                }
+            config =
+              HelperConfig
+                { helperSocketPath = path
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = False
+                , helperMaxConnections = 16
+                , helperRequestTimeoutMicros = 2000000
+                , helperActions = actions
+                }
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        let sendRequest request = do
+              connection <- socket AF_UNIX Stream defaultProtocol
+              connectRetry connection
+              NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest request)) <> "\n")
+              response <- recvLine connection
+              close connection
+              pure response
+            connectRetry connection = go (100 :: Int)
+              where
+                go 0 = connect connection (SockAddrUnix path)
+                go remaining =
+                  connect connection (SockAddrUnix path)
+                    `catch` \(_ :: IOException) -> threadDelay 10000 >> go (remaining - 1)
+        (do
+           started <- sendRequest (StartContainer sampleTaskId)
+           case encodeContainerResponse (ContainerStarted "container-1") of
+             Left err -> expectationFailure err
+             Right expected -> started `shouldBe` Just expected
+           serveContainerHelper config `shouldThrow` (\(_ :: IOException) -> True)
+           waited <- sendRequest (WaitContainer sampleTaskId)
+           case encodeContainerResponse (ContainerExited 0 Nothing) of
+             Left err -> expectationFailure err
+             Right expected -> waited `shouldBe` Just expected
+          )
+          `finally` killThread serverThread
+
+    it "refuses an unprotected socket directory" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        uid <- fromIntegral <$> getEffectiveUserID
+        let config =
+              HelperConfig
+                { helperSocketPath = directory </> "helper.sock"
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = True
+                , helperMaxConnections = 16
+                , helperRequestTimeoutMicros = 2000000
+                , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ()))
+                }
+        serveContainerHelper config `shouldThrow` (\(_ :: IOException) -> True)
+        doesFileExist (directory </> "helper.sock") `shouldReturn` False
+
+  describe "container helper socket limits" $ do
+    let actions =
+          HelperActions
+            { helperStart = \_ -> pure (Right "container-1")
+            , helperWait = \_ -> pure (Right (0, Nothing))
+            , helperStop = \_ -> pure (Right ())
+            , helperDestroy = \_ -> pure (Right ())
+            }
+    it "returns invalid_request for malformed JSON" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        let config =
+              HelperConfig
+                { helperSocketPath = path
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = False
+                , helperMaxConnections = 16
+                , helperRequestTimeoutMicros = 2000000
+                , helperActions = actions
+                }
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        (do
+           connection <- socket AF_UNIX Stream defaultProtocol
+           connect connection (SockAddrUnix path)
+           NSB.sendAll connection "{bad}\n"
+           response <- recvLine connection
+           response `shouldBe` Just (either error id (encodeContainerResponse (ContainerFailed "invalid_request")))
+           close connection
+          )
+          `finally` killThread serverThread
+    it "closes a connection whose line exceeds the limit" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        let config =
+              HelperConfig
+                { helperSocketPath = path
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = False
+                , helperMaxConnections = 16
+                , helperRequestTimeoutMicros = 2000000
+                , helperActions = actions
+                }
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        (do
+           connection <- socket AF_UNIX Stream defaultProtocol
+           connect connection (SockAddrUnix path)
+           NSB.sendAll connection (BS.replicate 65537 120 <> "\n")
+           received <- timeout 2000000 (NSB.recv connection 4096)
+           received `shouldBe` Just BS.empty
+           close connection
+          )
+          `finally` killThread serverThread
+    it "times out a connection that sends no request" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        let config =
+              HelperConfig
+                { helperSocketPath = path
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = False
+                , helperMaxConnections = 16
+                , helperRequestTimeoutMicros = 100000
+                , helperActions = actions
+                }
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        (do
+           connection <- socket AF_UNIX Stream defaultProtocol
+           connect connection (SockAddrUnix path)
+           received <- timeout 2000000 (NSB.recv connection 4096)
+           received `shouldBe` Just BS.empty
+           close connection
+          )
+          `finally` killThread serverThread
+    it "limits concurrent connections" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        let config =
+              HelperConfig
+                { helperSocketPath = path
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = False
+                , helperMaxConnections = 1
+                , helperRequestTimeoutMicros = 2000000
+                , helperActions = actions
+                }
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        threadDelay 100000
+        let connectFresh = go (100 :: Int)
+              where
+                go 0 = ioError (userError "could not connect to helper")
+                go remaining = do
+                  connection <- socket AF_UNIX Stream defaultProtocol
+                  (connect connection (SockAddrUnix path) >> pure connection)
+                    `catch` \(_ :: IOException) -> close connection >> threadDelay 10000 >> go (remaining - 1)
+        (do
+           first <- connectFresh
+           second <- connectFresh
+           NSB.sendAll second (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+           blocked <- timeout 200000 (NSB.recv second 4096)
+           blocked `shouldBe` Nothing
+           close first
+           response <- recvLine second
+           case encodeContainerResponse (ContainerStarted "container-1") of
+             Left err -> expectationFailure err
+             Right expected -> response `shouldBe` Just expected
+           close second
+          )
+          `finally` killThread serverThread
+    it "times out a blocked wait and frees the slot" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        let waiting = actions { helperWait = \_ -> threadDelay 10000000 >> pure (Right (0, Nothing)) }
+            config =
+              HelperConfig
+                { helperSocketPath = path
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = False
+                , helperMaxConnections = 1
+                , helperRequestTimeoutMicros = 100000
+                , helperActions = waiting
+                }
+            requestOn request = do
+              connection <- socket AF_UNIX Stream defaultProtocol
+              connect connection (SockAddrUnix path)
+              NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest request)) <> "\n")
+              response <- recvLine connection
+              close connection
+              pure response
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile path
+        (do
+           _ <- requestOn (StartContainer sampleTaskId)
+           timedOut <- requestOn (WaitContainer sampleTaskId)
+           case encodeContainerResponse (ContainerFailed "timeout") of
+             Left err -> expectationFailure err
+             Right expected -> timedOut `shouldBe` Just expected
+           destroyed <- requestOn (DestroyContainer sampleTaskId)
+           case encodeContainerResponse ContainerDestroyed of
+             Left err -> expectationFailure err
+             Right expected -> destroyed `shouldBe` Just expected
+          )
+          `finally` killThread serverThread
+
+    it "closes active clients when the helper stops" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        started <- newEmptyMVar
+        let slowStart =
+              actions
+                { helperStart = \_ -> putMVar started () >> threadDelay 10000000 >> pure (Right "container-1")
+                }
+            config =
+              HelperConfig
+                { helperSocketPath = path
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = False
+                , helperMaxConnections = 1
+                , helperRequestTimeoutMicros = 2000000
+                , helperActions = slowStart
+                }
+            withServer cfg action =
+              bracket
+                (do
+                   done <- newEmptyMVar
+                   threadId <- forkIOWithUnmask $ \unmask -> do
+                     result <- try (unmask (serveContainerHelper cfg)) :: IO (Either SomeException ())
+                     putMVar done result
+                   pure (threadId, done))
+                (\(threadId, done) -> do
+                   stopped <- timeout 2000000 (killThread threadId >> readMVar done)
+                   case stopped of
+                     Nothing -> expectationFailure "server cleanup timed out"
+                     Just _ -> pure ())
+                (\(threadId, done) -> do
+                   waitForFile path
+                   action (threadId, done))
+            withConnection action =
+              bracket (socket AF_UNIX Stream defaultProtocol) close $ \connection -> do
+                connect connection (SockAddrUnix path)
+                action connection
+        withServer config $ \(serverThread, serverDone) ->
+          withConnection $ \connection -> do
+            NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+            timeout 2000000 (takeMVar started) >>= \entered -> entered `shouldSatisfy` isJust
+            timedOut <- timeout 2000000 (killThread serverThread >> readMVar serverDone)
+            case timedOut of
+              Just (Left err) | Just ThreadKilled <- fromException err -> pure ()
+              Just (Left err) -> expectationFailure ("server failed with " <> show err)
+              Just (Right ()) -> expectationFailure "server exited without cancellation"
+              Nothing -> expectationFailure "server did not stop"
+            eof <- timeout 2000000 (NSB.recv connection 4096)
+            eof `shouldBe` Just BS.empty
+        withServer (config { helperActions = actions }) $ \_ ->
+          withConnection $ \client -> do
+            NSB.sendAll client (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+            response <- timeout 2000000 (recvLine client)
+            case encodeContainerResponse (ContainerStarted "container-1") of
+              Left err -> expectationFailure err
+              Right expected -> response `shouldBe` Just (Just expected)
 
   describe "runner" $ do
     it "reconciles a running task to cancelled when no live runner exists after restart" $
@@ -839,6 +1424,19 @@ main = hspec $ do
         case logsFor sampleTaskId stored of
           Left err -> expectationFailure (show err)
           Right entries -> length entries `shouldSatisfy` (>= 300)
+
+recvLine :: Socket -> IO (Maybe Value)
+recvLine connection = go BS.empty
+  where
+    go accumulated = do
+      chunk <- NSB.recv connection 4096
+      if BS.null chunk
+        then pure Nothing
+        else
+          let (line, rest) = BS.break (== 10) (accumulated <> chunk)
+           in if BS.null rest
+                then go line
+                else pure (either (const Nothing) Just (eitherDecodeStrict' line))
 
 validTransitions :: [(TaskState, TaskEvent, TaskState)]
 validTransitions =
