@@ -56,6 +56,7 @@ data ContainerSlot
   | Active Integer RunningContainer
   | CleanupPending Integer RunningContainer
   | Cleaning Integer RunningContainer
+  | DestroyFailed Integer RunningContainer
 
 data RunningContainer = RunningContainer
   { containerProcess :: ProcessHandle
@@ -68,6 +69,7 @@ slotGeneration slot = case slot of
   Active generation _ -> generation
   CleanupPending generation _ -> generation
   Cleaning generation _ -> generation
+  DestroyFailed generation _ -> generation
 
 nspawnActions :: NspawnConfig -> IO HelperActions
 nspawnActions config = do
@@ -248,6 +250,7 @@ waitContainer containers containerId = do
     Just (Reserved _) -> pure (Left "not_ready")
     Just (CleanupPending _ _) -> pure (Left "not_ready")
     Just (Cleaning _ _) -> pure (Left "not_ready")
+    Just (DestroyFailed _ _) -> pure (Left "not_ready")
     Just (Active _ container) -> do
       result <- try (containerWait container)
       pure $ case result of
@@ -263,6 +266,7 @@ stopContainer config containers containerId = do
     Just (Reserved _) -> pure (Left "not_ready")
     Just (CleanupPending _ _) -> pure (Left "not_ready")
     Just (Cleaning _ _) -> pure (Left "not_ready")
+    Just (DestroyFailed _ _) -> pure (Left "not_ready")
     Just (Active _ container) -> do
       reaped <- terminateHandle config (containerProcess container)
       if reaped then pure (Right ()) else ioError (userError "stop_failed")
@@ -273,6 +277,7 @@ destroyContainer config containers containerId = mask $ \restore -> do
     case Map.lookup containerId current of
       Nothing -> pure (current, Left "not_found")
       Just (Active generation container) -> pure (Map.insert containerId (Cleaning generation container) current, Right (generation, container))
+      Just (DestroyFailed generation container) -> pure (Map.insert containerId (Cleaning generation container) current, Right (generation, container))
       Just _ -> pure (current, Left "not_ready")
   case transition of
     Left code -> pure (Left code)
@@ -281,7 +286,7 @@ destroyContainer config containers containerId = mask $ \restore -> do
       case result of
         Right value -> pure value
         Left err -> do
-          restoreActive containers containerId generation container
+          restoreDestroyFailed containers containerId generation container
           case fromException err :: Maybe SomeAsyncException of
             Just _ -> throwIO err
             Nothing -> pure (Left "destroy_failed")
@@ -303,12 +308,12 @@ destroyContainer config containers containerId = mask $ \restore -> do
                   removeIfSame containers containerId generation
                   pure (Right ())
 
-restoreActive :: MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO ()
-restoreActive containers containerId generation container =
+restoreDestroyFailed :: MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO ()
+restoreDestroyFailed containers containerId generation container =
   modifyMVar_ containers $ \current ->
     pure $ case Map.lookup containerId current of
       Just (Cleaning currentGeneration _) | currentGeneration == generation ->
-        Map.insert containerId (Active generation container) current
+        Map.insert containerId (DestroyFailed generation container) current
       _ -> current
 
 removeIfSame :: MVar (Map String ContainerSlot) -> String -> Integer -> IO ()

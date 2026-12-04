@@ -3,7 +3,7 @@
 module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
-import Control.Concurrent.MVar (modifyMVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
+import Control.Concurrent.MVar (modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, catch, finally, fromException, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, unless, void, when)
@@ -1050,12 +1050,13 @@ main = hspec $ do
           , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Just $ \handle -> do
+              putMVar handleRef (Just (handle, Nothing))
               pid <- getPid handle
               case pid of
                 Just value -> do
                   group <- getProcessGroupIDOf (fromIntegral value)
-                  putMVar handleRef (Just (handle, if fromIntegral group == value then Just value else Nothing))
-                Nothing -> putMVar handleRef (Just (handle, Nothing))
+                  modifyMVar_ handleRef (\_ -> pure (Just (handle, if fromIntegral group == value then Just value else Nothing)))
+                Nothing -> pure ()
           , nspawnTerminate = Just $ \handle -> do
               modifyIORef' terminateCalls (+ 1)
               first <- modifyMVar gate (\value -> pure (False, value))
