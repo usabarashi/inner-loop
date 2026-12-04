@@ -6,6 +6,11 @@ module InnerLoop.Container.Helper
   , HelperConfig (..)
   , handleContainerRequest
   , serveContainerHelper
+  , parseId
+  , parseTimeout
+  , maxTimeoutSeconds
+  , parsePath
+  , parseHelperModel
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
@@ -16,6 +21,8 @@ import Control.Exception (IOException, SomeAsyncException, SomeException, bracke
 import Control.Monad (forever, void, when)
 import Data.Aeson (eitherDecodeStrict', encode)
 import Data.Bits ((.&.))
+import Data.Char (isDigit)
+import Text.Read (readMaybe)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
@@ -27,7 +34,7 @@ import InnerLoop.Types (TaskId)
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory (removeFile)
-import System.FilePath (takeDirectory)
+import System.FilePath (isAbsolute, splitDirectories, takeDirectory)
 import System.IO.Error (isDoesNotExistError, isResourceVanishedError)
 import System.Posix.Files (fileMode, fileOwner, getFileStatus, setFileCreationMask, setFileMode, setOwnerAndGroup)
 import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
@@ -41,6 +48,39 @@ data HelperActions = HelperActions
   , helperStop :: String -> IO (Either String ())
   , helperDestroy :: String -> IO (Either String ())
   }
+
+parseId :: String -> Either String CUInt
+parseId raw
+  | null raw || not (all isDigit raw) = Left "identifier must be an unsigned decimal integer"
+  | otherwise =
+      case readMaybe raw :: Maybe Integer of
+        Just value
+          | value >= 0 && value < toInteger (maxBound :: CUInt) -> Right (fromInteger value)
+        _ -> Left "identifier is out of range"
+
+parseTimeout :: String -> Either String Int
+parseTimeout raw
+  | null raw || not (all isDigit raw) = Left "timeout must be a decimal integer"
+  | otherwise =
+      case readMaybe raw :: Maybe Integer of
+        Just value
+          | value >= 1 && value <= toInteger maxTimeoutSeconds -> Right (fromInteger value)
+        _ -> Left ("timeout must be between 1 and " <> show maxTimeoutSeconds <> " seconds")
+
+parsePath :: String -> Either String FilePath
+parsePath value
+  | null value = Left "path must not be empty"
+  | not (isAbsolute value) = Left "path must be absolute"
+  | ".." `elem` splitDirectories value = Left "path must not contain .."
+  | otherwise = Right value
+
+parseHelperModel :: String -> Either String String
+parseHelperModel value
+  | null value = Left "model must not be empty"
+  | otherwise = Right value
+
+maxTimeoutSeconds :: Int
+maxTimeoutSeconds = min 3600 (maxBound `div` 1000000)
 
 data HelperConfig = HelperConfig
   { helperSocketPath :: FilePath

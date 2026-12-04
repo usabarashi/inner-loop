@@ -916,6 +916,31 @@ main = hspec $ do
         , ContainerDestroyed
         ]
 
+  describe "container helper UID parsing" $ do
+    it "accepts only bounded unsigned decimal UIDs" $ do
+      parseId "0" `shouldBe` Right 0
+      parseId "1000" `shouldBe` Right 1000
+      parseId "-1" `shouldSatisfy` isLeft
+      parseId "" `shouldSatisfy` isLeft
+      parseId "12x" `shouldSatisfy` isLeft
+      parseId "4294967294" `shouldBe` Right 4294967294
+      parseId "4294967295" `shouldSatisfy` isLeft
+      parseId "4294967296" `shouldSatisfy` isLeft
+    it "accepts only absolute non-empty paths" $ do
+      parsePath "/var/lib/inner-loop" `shouldBe` Right "/var/lib/inner-loop"
+      parsePath "relative/path" `shouldSatisfy` isLeft
+      parsePath "" `shouldSatisfy` isLeft
+      parsePath "/var/lib/../etc" `shouldSatisfy` isLeft
+      parseHelperModel "" `shouldSatisfy` isLeft
+      parseHelperModel "test/model" `shouldBe` Right "test/model"
+    it "parses only bounded timeout values" $ do
+      parseTimeout "1" `shouldBe` Right 1
+      parseTimeout (show maxTimeoutSeconds) `shouldBe` Right maxTimeoutSeconds
+      parseTimeout "0" `shouldSatisfy` isLeft
+      parseTimeout (show (maxTimeoutSeconds + 1)) `shouldSatisfy` isLeft
+      parseTimeout "" `shouldSatisfy` isLeft
+      parseTimeout "18446744073709551617" `shouldSatisfy` isLeft
+
   describe "container helper server" $ do
     it "serves requests over a peer-checked Unix socket" $
       withSystemTempDirectory "inner-loop-helper" $ \directory -> do
