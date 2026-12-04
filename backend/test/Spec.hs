@@ -512,22 +512,30 @@ main = hspec $ do
       void (killThread destroyWorker)
     it "maps wait, stop, and destroy exceptions to fixed failures" $ do
       containers <- newMVar Map.empty
+      stopCalls <- newIORef (0 :: Int)
+      destroyCalls <- newIORef (0 :: Int)
       let throwingWait = actions { helperWait = \_ -> ioError (userError "wait failed") }
-          throwingStop = actions { helperStop = \_ -> ioError (userError "stop failed") }
-          throwingDestroy = actions { helperDestroy = \_ -> ioError (userError "destroy failed") }
+          throwingStop = actions { helperStop = \_ -> modifyIORef' stopCalls (+ 1) >> ioError (userError "stop failed") }
+          throwingDestroy = actions { helperDestroy = \_ -> modifyIORef' destroyCalls (+ 1) >> ioError (userError "destroy failed") }
       _ <- handleContainerRequest containers actions (StartContainer sampleTaskId)
       handleContainerRequest containers throwingWait (WaitContainer sampleTaskId)
         `shouldReturn` ContainerFailed "wait_failed"
       handleContainerRequest containers throwingStop (StopContainer sampleTaskId)
         `shouldReturn` ContainerFailed "stop_failed"
       handleContainerRequest containers actions (WaitContainer sampleTaskId)
-        `shouldReturn` ContainerExited 0 Nothing
+        `shouldReturn` ContainerFailed "not_ready"
+      handleContainerRequest containers throwingStop (StopContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_ready"
+      readIORef stopCalls `shouldReturn` 1
       let otherId = rightOrFail (mkTaskId "task-4")
       _ <- handleContainerRequest containers actions (StartContainer otherId)
       handleContainerRequest containers throwingDestroy (DestroyContainer otherId)
         `shouldReturn` ContainerFailed "destroy_failed"
       handleContainerRequest containers actions (WaitContainer otherId)
-        `shouldReturn` ContainerExited 0 Nothing
+        `shouldReturn` ContainerFailed "not_ready"
+      handleContainerRequest containers throwingDestroy (DestroyContainer otherId)
+        `shouldReturn` ContainerFailed "not_ready"
+      readIORef destroyCalls `shouldReturn` 1
 
     it "keeps the reservation when start returns an invalid ID" $ do
       containers <- newMVar Map.empty

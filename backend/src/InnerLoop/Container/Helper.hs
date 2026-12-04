@@ -52,6 +52,10 @@ data HelperConfig = HelperConfig
   , helperActions :: HelperActions
   }
 
+data ActionFailure
+  = ActionRejected String
+  | ActionThrew
+
 data ContainerState
   = Starting
   | Running String
@@ -60,13 +64,13 @@ data ContainerState
   | Destroying String
   deriving (Eq, Show)
 
-safeAction :: forall a. IO (Either String a) -> IO (Either String a)
+safeAction :: forall a. IO (Either String a) -> IO (Either ActionFailure a)
 safeAction action = do
   result <- try action :: IO (Either SomeException (Either String a))
   case result of
     Left err | Just (_ :: SomeAsyncException) <- fromException err -> throwIO err
-    Left _ -> pure (Left "failed")
-    Right value -> pure value
+    Left _ -> pure (Left ActionThrew)
+    Right value -> pure (either (Left . ActionRejected) Right value)
 
 handleContainerRequest :: MVar (Map TaskId ContainerState) -> HelperActions -> ContainerRequest -> IO ContainerResponse
 handleContainerRequest containers actions request =
@@ -119,9 +123,10 @@ handleContainerRequest containers actions request =
         Right (previous, containerId) -> do
           result <- safeAction (helperStop actions containerId)
           case result of
-            Left _ -> do
+            Left (ActionRejected _) -> do
               revertState containers tid (Stopping containerId) previous
               pure (ContainerFailed "stop_failed")
+            Left ActionThrew -> pure (ContainerFailed "stop_failed")
             Right () -> do
               setState containers tid (Stopping containerId) (Stopped containerId)
               pure ContainerStopped
@@ -137,9 +142,10 @@ handleContainerRequest containers actions request =
         Right (previous, containerId) -> do
           result <- safeAction (helperDestroy actions containerId)
           case result of
-            Left _ -> do
+            Left (ActionRejected _) -> do
               revertState containers tid (Destroying containerId) previous
               pure (ContainerFailed "destroy_failed")
+            Left ActionThrew -> pure (ContainerFailed "destroy_failed")
             Right () -> do
               deleteState containers tid (Destroying containerId)
               pure ContainerDestroyed
