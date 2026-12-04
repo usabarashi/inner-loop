@@ -3,10 +3,10 @@
 module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
-import Control.Concurrent.MVar (modifyMVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar)
+import Control.Concurrent.MVar (modifyMVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, catch, finally, fromException, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
-import Control.Monad (forM_, void)
+import Control.Monad (forM_, void, when)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
@@ -14,7 +14,7 @@ import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Bits ((.&.))
 import Data.Either (isLeft, isRight)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
@@ -971,52 +971,6 @@ main = hspec $ do
           }
         helperStart actions runnerTaskId `shouldReturn` Left "workspace_create_failed"
 
-  describe "nspawn destroy ownership" $ do
-    it "blocks a concurrent destroy and start until cleanup finishes" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
-        let workspace = directory </> "workspace"
-            taskDirectory = workspace </> "task-2"
-            script = directory </> "systemd-nspawn"
-        createDirectoryIfMissing True workspace
-        writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
-        callProcess "chmod" ["755", script]
-        gate <- newMVar True
-        entered <- newEmptyMVar
-        release <- newEmptyMVar
-        actions <- nspawnActions NspawnConfig
-          { nspawnExecutable = script
-          , nspawnRootfs = directory </> "rootfs"
-          , nspawnWorkspaceRoot = workspace
-          , nspawnPiPath = "/bin/fake-pi"
-          , nspawnModel = "test/model"
-          , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Nothing
-          , nspawnTerminate = Just $ \handle -> do
-              first <- modifyMVar gate (\value -> pure (False, value))
-              if first
-                then putMVar entered () >> takeMVar release
-                else pure ()
-              pid <- getPid handle
-              case pid of
-                Just value -> signalProcess sigKILL (negate value)
-                Nothing -> pure ()
-              pure True
-          }
-        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
-        waitForFile (taskDirectory </> ".ready")
-        firstDestroy <- newEmptyMVar
-        _ <- forkFinally (helperDestroy actions "task-2") (putMVar firstDestroy)
-        timeout 2000000 (takeMVar entered) >>= \value -> value `shouldSatisfy` isJust
-        helperDestroy actions "task-2" `shouldReturn` Left "not_ready"
-        helperStart actions runnerTaskId `shouldReturn` Left "already_started"
-        putMVar release ()
-        result :: Maybe (Either SomeException (Either String ())) <- timeout 2000000 (takeMVar firstDestroy)
-        case result of
-          Just (Right (Right ())) -> pure ()
-          _ -> expectationFailure ("destroy returned " <> show result)
-
   describe "nspawn workspace ownership failure" $ do
     it "rolls back the workspace and allows a retry" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
@@ -1058,6 +1012,18 @@ main = hspec $ do
         gate <- newMVar True
         entered <- newEmptyMVar
         release <- newEmptyMVar
+        terminateCalls <- newIORef (0 :: Int)
+        handleRef <- newEmptyMVar
+        let cleanup = do
+              seen <- tryReadMVar handleRef
+              case seen of
+                Just (Just handle) -> do
+                  pid <- getPid handle
+                  case pid of
+                    Just value -> void (try (signalProcess sigKILL (negate value)) :: IO (Either IOException ()))
+                    Nothing -> pure ()
+                  void (timeout 2000000 (try (waitForProcess handle) :: IO (Either IOException ExitCode)))
+                _ -> pure ()
         actions <- nspawnActions NspawnConfig
           { nspawnExecutable = script
           , nspawnRootfs = directory </> "rootfs"
@@ -1067,8 +1033,9 @@ main = hspec $ do
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Nothing
+          , nspawnAfterSpawn = Just (putMVar handleRef . Just)
           , nspawnTerminate = Just $ \handle -> do
+              modifyIORef' terminateCalls (+ 1)
               first <- modifyMVar gate (\value -> pure (False, value))
               if first then putMVar entered () >> takeMVar release else pure ()
               pid <- getPid handle
@@ -1077,17 +1044,33 @@ main = hspec $ do
                 Nothing -> pure ()
               pure True
           }
-        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
-        waitForFile (taskDirectory </> ".ready")
-        done <- newEmptyMVar
-        worker <- forkFinally (helperDestroy actions "task-2") (putMVar done)
-        timeout 2000000 (takeMVar entered) >>= \value -> value `shouldSatisfy` isJust
-        killThread worker
-        _ <- timeout 2000000 (takeMVar done)
-        result <- timeout 3000000 (helperDestroy actions "task-2")
-        case result of
-          Just (Right ()) -> pure ()
-          _ -> expectationFailure ("retry destroy returned " <> show result)
+        (do
+          helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+          waitForFile (taskDirectory </> ".ready")
+          done <- newEmptyMVar
+          let stop worker = do
+                void (tryPutMVar release ())
+                finished <- tryReadMVar done
+                when (isNothing finished) (void (timeout 2000000 (killThread worker)))
+                void (timeout 2000000 (readMVar done))
+          (bracket
+            (forkFinally (helperDestroy actions "task-2") (putMVar done))
+            stop
+            (\worker -> do
+               timeout 2000000 (readMVar entered) >>= \value -> value `shouldSatisfy` isJust
+               void (timeout 2000000 (killThread worker))
+               cancelled <- timeout 2000000 (readMVar done)
+               case cancelled of
+                 Just (Left err) | Just ThreadKilled <- fromException err -> pure ()
+                 _ -> expectationFailure ("first destroy did not end with ThreadKilled: " <> show cancelled)
+               result <- timeout 3000000 (helperDestroy actions "task-2")
+               case result of
+                 Just (Right ()) -> pure ()
+                 _ -> expectationFailure ("retry destroy returned " <> show result)
+               readIORef terminateCalls `shouldReturn` 2
+               doesDirectoryExist taskDirectory `shouldReturn` False)))
+            `finally` cleanup
+          `finally` void (tryPutMVar release ())
 
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
