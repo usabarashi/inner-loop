@@ -17,6 +17,6 @@ pkgs.runCommand "inner-loop-container-rootfs" { } ''
   ln -s ${pkgs.bashInteractive}/bin/bash $out/bin/bash
   ln -s ${pkgs.bashInteractive}/bin/sh $out/bin/sh
   for f in ${fakePi}/bin/* ${pkgs.coreutils}/bin/* ${pkgs.gnugrep}/bin/* ${pkgs.jq}/bin/* ${pkgs.util-linux}/bin/*; do
-    ln -s "$f" "$out/bin/$(basename "$f")"
+    ln -sf "$f" "$out/bin/$(basename "$f")"
   done
 ''
