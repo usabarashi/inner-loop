@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
 import Control.Concurrent.MVar (modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
-import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, catch, evaluate, finally, fromException, throwIO, throwTo, try)
+import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, catch, finally, fromException, throwIO, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
@@ -34,10 +34,10 @@ import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import qualified System.Posix.Env as Posix
 import System.FilePath ((</>), takeDirectory)
-import System.IO (hClose, hGetChar, hGetContents, hGetLine, hIsClosed, hIsEOF, IOMode (ReadMode), openFile)
+import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
-import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isEOFError, isResourceVanishedError, isUserError)
+import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
 import System.Posix.Files (fileMode, getFileStatus)
 import System.Posix.Process (getProcessGroupIDOf)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
@@ -1113,7 +1113,6 @@ main = hspec $ do
         release <- newEmptyMVar
         gate <- newMVar True
         workerRef <- newIORef Nothing
-        pipeRef <- newIORef Nothing
         cleanupErrors <- newIORef ([] :: [String])
         let addCleanupError message = modifyIORef' cleanupErrors (message :)
         let cleanup = do
