@@ -1109,6 +1109,10 @@ main = hspec $ do
         writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
         callProcess "chmod" ["755", script]
         handleRef <- newEmptyMVar
+        entered <- newEmptyMVar
+        release <- newEmptyMVar
+        gate <- newMVar True
+        workerRef <- newIORef Nothing
         cleanupErrors <- newIORef ([] :: [String])
         let addCleanupError message = modifyIORef' cleanupErrors (message :)
         let cleanup = do
@@ -1151,6 +1155,8 @@ main = hspec $ do
                   modifyMVar_ handleRef (\_ -> pure (Just (handle, if fromIntegral group == value then Just value else Nothing)))
                 Nothing -> pure ()
           , nspawnTerminate = Just $ \handle -> do
+              first <- modifyMVar gate (\value -> pure (False, value))
+              if first then putMVar entered () >> takeMVar release else pure ()
               pid <- getPid handle
               case pid of
                 Just value -> signalProcess sigKILL (negate value)
@@ -1161,10 +1167,20 @@ main = hspec $ do
           (do
             helperStart actions runnerTaskId `shouldReturn` Right "task-2"
             waitForFile (taskDirectory </> ".ready")
-            result <- timeout 3000000 (helperDestroy actions "task-2")
-            result `shouldBe` Just (Right ())
+            done <- newEmptyMVar
+            worker <- forkFinally (helperDestroy actions "task-2") (putMVar done)
+            writeIORef workerRef (Just worker)
+            timeout 2000000 (readMVar entered) >>= \value -> value `shouldSatisfy` isJust
+            void (timeout 2000000 (killThread worker))
+            void (timeout 2000000 (readMVar done))
             expectationFailure "injected")
-          `finally` cleanup
+          `finally` do
+            void (tryPutMVar release ())
+            worker <- readIORef workerRef
+            case worker of
+              Just thread -> void (timeout 2000000 (killThread thread))
+              Nothing -> pure ()
+            cleanup
         case result of
           Left (_ :: SomeException) -> pure ()
           Right () -> expectationFailure "injected failure did not propagate"
