@@ -7,6 +7,7 @@ module InnerLoop.Container.Nspawn
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Control.Monad (when)
 import Control.Exception (IOException, SomeAsyncException, SomeException, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
@@ -15,11 +16,14 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import InnerLoop.Container.Helper (HelperActions (..))
 import InnerLoop.Types (TaskId, taskIdText)
-import System.Directory (canonicalizePath, doesDirectoryExist)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, listDirectory)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), makeRelative, splitDirectories)
 import System.IO (Handle)
+import System.Posix.Files (getSymbolicLinkStatus, isDirectory, isSymbolicLink, setOwnerAndGroup)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
+import System.Posix.Types (CGid, CUid)
+import System.Posix.User (getEffectiveUserID)
 import System.Process
 import System.Timeout (timeout)
 
@@ -164,6 +168,8 @@ startContainer config containers generations tid = mask $ \restore -> do
     containerId = T.unpack (taskIdText tid)
     workspacePath tid' = do
       let path = nspawnWorkspaceRoot config </> T.unpack (taskIdText tid')
+      createDirectoryIfMissing True path
+      chownWorkspace path
       exists <- doesDirectoryExist path
       if not exists
         then pure (Left "workspace_missing")
@@ -176,6 +182,29 @@ startContainer config containers generations tid = mask $ \restore -> do
     validRelative root workspace =
       let relative = makeRelative root workspace
        in null relative || (not (".." `elem` splitDirectories relative) && not ("/" `isPrefixOf` relative))
+
+chownWorkspace :: FilePath -> IO ()
+chownWorkspace path = do
+  uid <- getEffectiveUserID
+  when (uid == 0) $ do
+    chownTree path
+
+chownTree :: FilePath -> IO ()
+chownTree path = do
+  status <- getSymbolicLinkStatus path
+  if isSymbolicLink status
+    then ioError (userError "workspace contains a symlink")
+    else do
+      setOwnerAndGroup path workspaceUid workspaceGid
+      when (isDirectory status) $ do
+        entries <- listDirectory path
+        mapM_ (chownTree . (path </>)) entries
+
+workspaceUid :: CUid
+workspaceUid = 1000
+
+workspaceGid :: CGid
+workspaceGid = 1000
 
 waitContainer :: MVar (Map String ContainerSlot) -> String -> IO (Either String (Int, Maybe Int))
 waitContainer containers containerId = do
