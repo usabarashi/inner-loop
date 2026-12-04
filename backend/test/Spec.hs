@@ -926,6 +926,10 @@ main = hspec $ do
       parseId "4294967294" `shouldBe` Right 4294967294
       parseId "4294967295" `shouldSatisfy` isLeft
       parseId "4294967296" `shouldSatisfy` isLeft
+    it "accepts only absolute non-empty paths" $ do
+      parsePath "/var/lib/inner-loop" `shouldBe` Right "/var/lib/inner-loop"
+      parsePath "relative/path" `shouldSatisfy` isLeft
+      parsePath "" `shouldSatisfy` isLeft
     it "parses only bounded timeout values" $ do
       parseTimeout "1" `shouldBe` Right 1
       parseTimeout (show maxTimeoutSeconds) `shouldBe` Right maxTimeoutSeconds

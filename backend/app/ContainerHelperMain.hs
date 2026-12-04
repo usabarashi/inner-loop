@@ -8,7 +8,6 @@ import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
 import System.Environment (getEnv, lookupEnv)
 import System.Exit (exitFailure)
-import System.FilePath (isAbsolute)
 import System.IO (hPutStrLn, stderr)
 
 main :: IO ()
@@ -53,11 +52,7 @@ readStringEnv name =
 readPathEnv :: String -> IO String
 readPathEnv name = do
   value <- readStringEnv name
-  if null value
-    then die (name <> ": must not be empty")
-    else if not (isAbsolute value)
-      then die (name <> ": must be an absolute path")
-      else pure value
+  either (\message -> die (name <> ": " <> message)) pure (parsePath value)
 
 readIdEnv :: String -> IO CUInt
 readIdEnv name = do

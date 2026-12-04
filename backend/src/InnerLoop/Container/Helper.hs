@@ -9,6 +9,7 @@ module InnerLoop.Container.Helper
   , parseId
   , parseTimeout
   , maxTimeoutSeconds
+  , parsePath
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
@@ -33,6 +34,7 @@ import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory (removeFile)
 import System.FilePath (takeDirectory)
+import System.FilePath (isAbsolute)
 import System.IO.Error (isDoesNotExistError, isResourceVanishedError)
 import System.Posix.Files (fileMode, fileOwner, getFileStatus, setFileCreationMask, setFileMode, setOwnerAndGroup)
 import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
@@ -64,6 +66,12 @@ parseTimeout raw
         Just value
           | value >= 1 && value <= toInteger maxTimeoutSeconds -> Right (fromInteger value)
         _ -> Left ("timeout must be between 1 and " <> show maxTimeoutSeconds <> " seconds")
+
+parsePath :: String -> Either String FilePath
+parsePath value
+  | null value = Left "path must not be empty"
+  | not (isAbsolute value) = Left "path must be absolute"
+  | otherwise = Right value
 
 maxTimeoutSeconds :: Int
 maxTimeoutSeconds = min 3600 (maxBound `div` 1000000)
