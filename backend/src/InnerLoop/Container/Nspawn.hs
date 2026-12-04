@@ -15,7 +15,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import InnerLoop.Container.Helper (HelperActions (..))
 import InnerLoop.Types (TaskId, taskIdText)
-import System.Directory (canonicalizePath, doesDirectoryExist)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), makeRelative, splitDirectories)
 import System.IO (Handle)
@@ -31,6 +31,7 @@ data NspawnConfig = NspawnConfig
   , nspawnModel :: String
   , nspawnUser :: String
   , nspawnStore :: FilePath
+  , nspawnRuntimeRoot :: FilePath
   , nspawnBeforeSpawn :: Maybe (IO ())
   , nspawnAfterSpawn :: Maybe (ProcessHandle -> IO ())
   , nspawnTerminate :: Maybe (ProcessHandle -> IO Bool)
@@ -96,6 +97,8 @@ startContainer config containers generations tid = mask $ \restore -> do
         Right () -> do
           (restore (maybe (pure ()) id (nspawnBeforeSpawn config)))
             `onException` removeIfGeneration containers containerId generation
+          let runtimeDirectory = nspawnRuntimeRoot config </> containerId
+          createDirectoryIfMissing True (runtimeDirectory </> "host" </> "incoming")
           environment <- minimalEnvironment
           let args =
                 [ "--quiet"
@@ -108,8 +111,8 @@ startContainer config containers generations tid = mask $ \restore -> do
                 , "--private-network"
                 , "--tmpfs"
                 , "/tmp"
-                , "--tmpfs"
-                , "/run"
+                , "--bind"
+                , runtimeDirectory <> ":/run"
                 , "--bind-ro"
                 , nspawnStore config <> ":/nix/store"
                 , "--bind"

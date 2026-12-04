@@ -20,6 +20,7 @@ main = do
   piPath <- readPathEnv "INNER_LOOP_HELPER_PI"
   model <- readModelEnv "INNER_LOOP_HELPER_MODEL"
   store <- readPathEnv "INNER_LOOP_HELPER_STORE"
+  runtimeRoot <- readPathEnv "INNER_LOOP_HELPER_RUNTIME_ROOT"
   timeoutSeconds <- readTimeoutEnv "INNER_LOOP_HELPER_TIMEOUT_SECONDS"
   actions <-
     nspawnActions
@@ -31,6 +32,7 @@ main = do
         , nspawnModel = model
         , nspawnUser = "1000"
         , nspawnStore = store
+        , nspawnRuntimeRoot = runtimeRoot
         , nspawnBeforeSpawn = Nothing
         , nspawnAfterSpawn = Nothing
         , nspawnTerminate = Nothing

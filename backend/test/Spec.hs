@@ -651,6 +651,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnUser = "1000"
           , nspawnStore = "/nix/store"
+          , nspawnRuntimeRoot = directory </> "runtime"
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
@@ -671,8 +672,8 @@ main = hspec $ do
           , "--private-network"
           , "--tmpfs"
           , "/tmp"
-          , "--tmpfs"
-          , "/run"
+          , "--bind"
+          , directory </> "runtime" </> "task-2" <> ":/run"
           , "--bind-ro"
           , "/nix/store:/nix/store"
           , "--bind"
@@ -716,6 +717,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnUser = "1000"
           , nspawnStore = "/nix/store"
+          , nspawnRuntimeRoot = directory </> "runtime"
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
@@ -754,6 +756,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnUser = "1000"
           , nspawnStore = "/nix/store"
+          , nspawnRuntimeRoot = directory </> "runtime"
           , nspawnBeforeSpawn = Just hook
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
@@ -791,6 +794,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnUser = "1000"
           , nspawnStore = "/nix/store"
+          , nspawnRuntimeRoot = directory </> "runtime"
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Just hook
           , nspawnTerminate = Nothing
@@ -841,6 +845,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnUser = "1000"
           , nspawnStore = "/nix/store"
+          , nspawnRuntimeRoot = directory </> "runtime"
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Just hook
           , nspawnTerminate = Just $ \handle -> do
