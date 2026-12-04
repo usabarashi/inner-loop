@@ -28,7 +28,7 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
-import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist)
+import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist, removeDirectoryRecursive)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import qualified System.Posix.Env as Posix
@@ -639,8 +639,7 @@ main = hspec $ do
             otherDirectory = workspace </> "task-3"
             argsFile = directory </> "args"
             script = directory </> "systemd-nspawn"
-        createDirectoryIfMissing True taskDirectory
-        createDirectoryIfMissing True otherDirectory
+        createDirectoryIfMissing True workspace
         writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> argsFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
         callProcess "chmod" ["755", script]
         actions <- nspawnActions NspawnConfig
@@ -702,10 +701,9 @@ main = hspec $ do
     it "starts a task at most once under concurrent starts" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
-            taskDirectory = workspace </> "task-2"
             counter = directory </> "count"
             script = directory </> "systemd-nspawn"
-        createDirectoryIfMissing True taskDirectory
+        createDirectoryIfMissing True workspace
         writeFile script ("#!/bin/sh\necho started >> " <> counter <> "\nexit 0\n")
         callProcess "chmod" ["755", script]
         actions <- nspawnActions NspawnConfig
@@ -734,9 +732,8 @@ main = hspec $ do
     it "releases a reservation cancelled before spawn" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
-            taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
-        createDirectoryIfMissing True taskDirectory
+        createDirectoryIfMissing True workspace
         writeFile script "#!/bin/sh\nexit 0\n"
         callProcess "chmod" ["755", script]
         entered <- newEmptyMVar
@@ -771,7 +768,7 @@ main = hspec $ do
             taskDirectory = workspace </> "task-2"
             pidFile = directory </> "pid"
             script = directory </> "systemd-nspawn"
-        createDirectoryIfMissing True taskDirectory
+        createDirectoryIfMissing True workspace
         writeFile script ("#!/bin/sh\necho $$ > " <> pidFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
         callProcess "chmod" ["755", script]
         entered <- newEmptyMVar
@@ -813,7 +810,7 @@ main = hspec $ do
             taskDirectory = workspace </> "task-2"
             pidFile = directory </> "pid"
             script = directory </> "systemd-nspawn"
-        createDirectoryIfMissing True taskDirectory
+        createDirectoryIfMissing True workspace
         writeFile script ("#!/bin/sh\necho $$ > " <> pidFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
         callProcess "chmod" ["755", script]
         entered <- newEmptyMVar
@@ -944,6 +941,34 @@ main = hspec $ do
       parseTimeout (show (maxTimeoutSeconds + 1)) `shouldSatisfy` isLeft
       parseTimeout "" `shouldSatisfy` isLeft
       parseTimeout "18446744073709551617" `shouldSatisfy` isLeft
+
+  describe "nspawn workspace preparation" $ do
+    it "rejects an existing workspace without deleting it" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            sentinel = taskDirectory </> "sentinel"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True taskDirectory
+        writeFile sentinel "keep"
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnBeforeSpawn = Nothing
+          , nspawnAfterSpawn = Nothing
+          , nspawnTerminate = Nothing
+          }
+        helperStart actions runnerTaskId `shouldThrow` \(_ :: IOException) -> True
+        readFile sentinel `shouldReturn` "keep"
+        removeDirectoryRecursive taskDirectory
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
 
   describe "container helper server" $ do
     it "serves requests over a peer-checked Unix socket" $

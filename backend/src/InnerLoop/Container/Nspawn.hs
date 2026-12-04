@@ -7,7 +7,6 @@ module InnerLoop.Container.Nspawn
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
-import Control.Monad (when)
 import Control.Exception (IOException, SomeAsyncException, SomeException, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
@@ -16,11 +15,11 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import InnerLoop.Container.Helper (HelperActions (..))
 import InnerLoop.Types (TaskId, taskIdText)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, listDirectory)
+import System.Directory (canonicalizePath, createDirectory, removeDirectoryRecursive)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), makeRelative, splitDirectories)
 import System.IO (Handle)
-import System.Posix.Files (getSymbolicLinkStatus, isDirectory, isSymbolicLink, setOwnerAndGroup)
+import System.Posix.Files (setOwnerAndGroup)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CGid, CUid)
 import System.Posix.User (getEffectiveUserID)
@@ -93,12 +92,17 @@ startContainer config containers generations tid = mask $ \restore -> do
             Just currentContainer -> do
               reaped <- runCleanup config containers containerId pendingGeneration currentContainer
               if reaped
-                then startContainer config containers generations tid
+                then do
+                  removeDirectoryRecursive (nspawnWorkspaceRoot config </> T.unpack (taskIdText tid))
+                  startContainer config containers generations tid
                 else pure (Left "cleanup_pending")
         Left Nothing -> pure (Left "already_started")
         Right () -> do
-          (restore (maybe (pure ()) id (nspawnBeforeSpawn config)))
+          created <- prepareWorkspace directory
             `onException` removeIfGeneration containers containerId generation
+          let cleanupWorkspace = if created then removeDirectoryRecursive directory else pure ()
+          (restore (maybe (pure ()) id (nspawnBeforeSpawn config)))
+            `onException` (cleanupWorkspace >> removeIfGeneration containers containerId generation)
           environment <- minimalEnvironment
           let args =
                 [ "--quiet"
@@ -137,9 +141,10 @@ startContainer config containers generations tid = mask $ \restore -> do
                   , env = Just environment
                   }
           spawned <- (try (uninterruptibleMask_ (createProcess process)) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)))
-            `onException` removeIfGeneration containers containerId generation
+            `onException` (removeIfGeneration containers containerId generation >> removeDirectoryRecursive directory)
           case spawned of
             Left err -> do
+              cleanupWorkspace
               removeIfGeneration containers containerId generation
               pure (Left (show err))
             Right (_, _, _, handle) -> do
@@ -147,7 +152,8 @@ startContainer config containers generations tid = mask $ \restore -> do
               let container = RunningContainer handle wait
                   cleanupStart = do
                     setCleaning containers containerId generation container
-                    runCleanup config containers containerId generation container >> pure ()
+                    reaped <- runCleanup config containers containerId generation container
+                    if reaped then removeDirectoryRecursive directory else pure ()
               (do
                  maybe (pure ()) (\hook -> hook handle) (nspawnAfterSpawn config)
                  published <- modifyMVar containers $ \current ->
@@ -167,38 +173,23 @@ startContainer config containers generations tid = mask $ \restore -> do
   where
     containerId = T.unpack (taskIdText tid)
     workspacePath tid' = do
-      let path = nspawnWorkspaceRoot config </> T.unpack (taskIdText tid')
-      createDirectoryIfMissing True path
-      chownWorkspace path
-      exists <- doesDirectoryExist path
-      if not exists
-        then pure (Left "workspace_missing")
-        else do
-          canonicalRoot <- canonicalizePath (nspawnWorkspaceRoot config)
-          canonicalWorkspace <- canonicalizePath path
-          if not (canonicalRoot `isPrefixOf` canonicalWorkspace) || not (validRelative canonicalRoot canonicalWorkspace)
-            then pure (Left "invalid_workspace")
-            else pure (Right canonicalWorkspace)
+      canonicalRoot <- canonicalizePath (nspawnWorkspaceRoot config)
+      let path = canonicalRoot </> T.unpack (taskIdText tid')
+      if validRelative canonicalRoot path
+        then pure (Right path)
+        else pure (Left "invalid_workspace")
     validRelative root workspace =
       let relative = makeRelative root workspace
        in null relative || (not (".." `elem` splitDirectories relative) && not ("/" `isPrefixOf` relative))
 
-chownWorkspace :: FilePath -> IO ()
-chownWorkspace path = do
+prepareWorkspace :: FilePath -> IO Bool
+prepareWorkspace path = do
   uid <- getEffectiveUserID
-  when (uid == 0) $ do
-    chownTree path
-
-chownTree :: FilePath -> IO ()
-chownTree path = do
-  status <- getSymbolicLinkStatus path
-  if isSymbolicLink status
-    then ioError (userError "workspace contains a symlink")
-    else do
-      setOwnerAndGroup path workspaceUid workspaceGid
-      when (isDirectory status) $ do
-        entries <- listDirectory path
-        mapM_ (chownTree . (path </>)) entries
+  createDirectory path
+  if uid == 0
+    then setOwnerAndGroup path workspaceUid workspaceGid `onException` removeDirectoryRecursive path
+    else pure ()
+  pure True
 
 workspaceUid :: CUid
 workspaceUid = 1000
