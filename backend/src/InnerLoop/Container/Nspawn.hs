@@ -8,6 +8,7 @@ module InnerLoop.Container.Nspawn
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Control.Monad (void)
 import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
@@ -155,10 +156,10 @@ startContainer config containers generations tid = mask $ \restore -> do
                   , env = Just environment
                   }
           spawned <- (try (uninterruptibleMask_ (createProcess process)) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)))
-            `onException` (removeDirectoryRecursive directory >> removeIfGeneration containers containerId generation)
+            `onException` (removeWorkspaceQuietly directory >> removeIfGeneration containers containerId generation)
           case spawned of
             Left err -> do
-              cleanupWorkspace
+              removeWorkspaceQuietly directory
               removeIfGeneration containers containerId generation
               pure (Left (show err))
             Right (_, _, _, handle) -> do
@@ -217,6 +218,10 @@ prepareWorkspace path = do
         Right () -> pure ()
     else pure ()
 
+removeWorkspaceQuietly :: FilePath -> IO ()
+removeWorkspaceQuietly path =
+  void (try (removeDirectoryRecursive path) :: IO (Either IOException ()))
+
 workspaceUid :: CUid
 workspaceUid = 1000
 
@@ -252,28 +257,43 @@ stopContainer config containers containerId = do
 
 destroyContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> IO (Either String ())
 destroyContainer config containers containerId = do
-  current <- readMVar containers
-  case Map.lookup containerId current of
-    Nothing -> pure (Left "not_found")
-    Just (Reserved _) -> pure (Left "not_ready")
-    Just (CleanupPending _ _) -> pure (Left "not_ready")
-    Just (Cleaning _ _) -> pure (Left "not_ready")
-    Just (Active generation container) -> do
+  transition <- modifyMVar containers $ \current ->
+    case Map.lookup containerId current of
+      Nothing -> pure (current, Left "not_found")
+      Just (Active generation container) -> pure (Map.insert containerId (Cleaning generation container) current, Right (generation, container))
+      Just _ -> pure (current, Left "not_ready")
+  case transition of
+    Left code -> pure (Left code)
+    Right (generation, container) -> do
       reaped <- terminateHandle config (containerProcess container)
       if not reaped
-        then ioError (userError "destroy_failed")
+        then do
+          restoreActive containers containerId generation container
+          pure (Left "destroy_failed")
         else do
           exited <- timeout 2000000 (containerWait container)
           case exited of
-            Nothing -> ioError (userError "destroy_failed")
+            Nothing -> do
+              restoreActive containers containerId generation container
+              pure (Left "destroy_failed")
             Just _ -> do
               let workspace = nspawnWorkspaceRoot config </> containerId
               removed <- try (removeDirectoryRecursive workspace) :: IO (Either IOException ())
               case removed of
-                Left err | not (isDoesNotExistError err) -> ioError (userError "destroy_failed")
+                Left err | not (isDoesNotExistError err) -> do
+                  restoreActive containers containerId generation container
+                  pure (Left "destroy_failed")
                 _ -> do
                   removeIfSame containers containerId generation
                   pure (Right ())
+
+restoreActive :: MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO ()
+restoreActive containers containerId generation container =
+  modifyMVar_ containers $ \current ->
+    pure $ case Map.lookup containerId current of
+      Just (Cleaning currentGeneration _) | currentGeneration == generation ->
+        Map.insert containerId (Active generation container) current
+      _ -> current
 
 removeIfSame :: MVar (Map String ContainerSlot) -> String -> Integer -> IO ()
 removeIfSame = removeIfGeneration
