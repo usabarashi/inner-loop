@@ -674,6 +674,8 @@ main = hspec $ do
           , "/tmp"
           , "--bind"
           , directory </> "runtime" </> "task-2" <> ":/run"
+          , "--bind"
+          , directory </> "runtime" </> "task-2" </> "host" </> "incoming" <> ":/run/host/incoming"
           , "--bind-ro"
           , "/nix/store:/nix/store"
           , "--bind"

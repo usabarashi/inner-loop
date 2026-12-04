@@ -113,6 +113,8 @@ startContainer config containers generations tid = mask $ \restore -> do
                 , "/tmp"
                 , "--bind"
                 , runtimeDirectory <> ":/run"
+                , "--bind"
+                , runtimeDirectory </> "host" </> "incoming" <> ":/run/host/incoming"
                 , "--bind-ro"
                 , nspawnStore config <> ":/nix/store"
                 , "--bind"
