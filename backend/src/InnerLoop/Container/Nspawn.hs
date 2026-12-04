@@ -289,12 +289,12 @@ destroyContainer config containers containerId = mask $ \restore -> do
           restoreDestroyFailed containers containerId generation container
           case fromException err :: Maybe SomeAsyncException of
             Just _ -> throwIO err
-            Nothing -> pure (Left "destroy_failed")
+            Nothing -> restoreDestroyFailed containers containerId generation container >> pure (Left "destroy_failed")
   where
     destroyOwned generation container = do
       reaped <- terminateHandle config (containerProcess container)
       if not reaped
-        then pure (Left "destroy_failed")
+        then restoreDestroyFailed containers containerId generation container >> pure (Left "destroy_failed")
         else do
           exited <- timeout 2000000 (containerWait container)
           case exited of
@@ -303,7 +303,7 @@ destroyContainer config containers containerId = mask $ \restore -> do
               let workspace = nspawnWorkspaceRoot config </> containerId
               removed <- try (removeDirectoryRecursive workspace) :: IO (Either IOException ())
               case removed of
-                Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
+                Left err | not (isDoesNotExistError err) -> restoreDestroyFailed containers containerId generation container >> pure (Left "destroy_failed")
                 _ -> do
                   removeIfSame containers containerId generation
                   pure (Right ())

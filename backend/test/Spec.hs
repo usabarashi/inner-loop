@@ -1099,6 +1099,44 @@ main = hspec $ do
             unless (null errors) (expectationFailure (intercalate "; " (reverse errors)))
           `finally` void (tryPutMVar release ())
 
+  describe "nspawn destroy failure state" $ do
+    it "blocks start until a failed destroy is retried" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
+        callProcess "chmod" ["755", script]
+        allow <- newIORef False
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
+          , nspawnBeforeSpawn = Nothing
+          , nspawnAfterSpawn = Nothing
+          , nspawnTerminate = Just $ \handle -> do
+              permitted <- readIORef allow
+              if not permitted then pure False else do
+                pid <- getPid handle
+                case pid of
+                  Just value -> signalProcess sigKILL (negate value)
+                  Nothing -> pure ()
+                pure True
+          }
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        waitForFile (taskDirectory </> ".ready")
+        helperDestroy actions "task-2" `shouldReturn` Left "destroy_failed"
+        helperStart actions runnerTaskId `shouldReturn` Left "already_started"
+        writeIORef allow True
+        result <- timeout 3000000 (helperDestroy actions "task-2")
+        result `shouldBe` Just (Right ())
+        doesDirectoryExist taskDirectory `shouldReturn` False
+
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
