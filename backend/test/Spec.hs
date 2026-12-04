@@ -944,6 +944,27 @@ main = hspec $ do
       parseTimeout "" `shouldSatisfy` isLeft
       parseTimeout "18446744073709551617" `shouldSatisfy` isLeft
 
+  describe "nspawn workspace creation failure" $ do
+    it "returns a fixed failure when the workspace parent is not a directory" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            script = directory </> "systemd-nspawn"
+        writeFile workspace "not a directory"
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnBeforeSpawn = Nothing
+          , nspawnAfterSpawn = Nothing
+          , nspawnTerminate = Nothing
+          }
+        helperStart actions runnerTaskId `shouldReturn` Left "workspace_create_failed"
+
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
