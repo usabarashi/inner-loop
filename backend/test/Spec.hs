@@ -39,7 +39,7 @@ import System.Posix.IO (createPipe, fdToHandle)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
 import System.Posix.Files (fileMode, getFileStatus)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
-import System.Posix.User (getEffectiveUserID)
+import System.Posix.User (getEffectiveGroupID, getEffectiveUserID)
 import System.Process (callProcess, getPid, waitForProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
@@ -930,6 +930,13 @@ main = hspec $ do
       parsePath "/var/lib/inner-loop" `shouldBe` Right "/var/lib/inner-loop"
       parsePath "relative/path" `shouldSatisfy` isLeft
       parsePath "" `shouldSatisfy` isLeft
+      parsePath "/var/lib/../etc" `shouldSatisfy` isLeft
+      parseHelperModel "" `shouldSatisfy` isLeft
+      parseHelperModel "test/model" `shouldBe` Right "test/model"
+    it "accepts the process primary UID/GID pair" $ do
+      uid <- fromIntegral <$> getEffectiveUserID
+      gid <- fromIntegral <$> getEffectiveGroupID
+      ensureUidInGroup uid gid `shouldReturn` Right ()
     it "parses only bounded timeout values" $ do
       parseTimeout "1" `shouldBe` Right 1
       parseTimeout (show maxTimeoutSeconds) `shouldBe` Right maxTimeoutSeconds

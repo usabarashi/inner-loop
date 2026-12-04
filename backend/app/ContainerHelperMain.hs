@@ -18,8 +18,10 @@ main = do
   workspaceRoot <- readPathEnv "INNER_LOOP_HELPER_WORKSPACE_ROOT"
   rootfs <- readPathEnv "INNER_LOOP_HELPER_ROOTFS"
   piPath <- readPathEnv "INNER_LOOP_HELPER_PI"
-  model <- readStringEnv "INNER_LOOP_HELPER_MODEL"
+  model <- readModelEnv "INNER_LOOP_HELPER_MODEL"
   store <- readPathEnv "INNER_LOOP_HELPER_STORE"
+  membership <- ensureUidInGroup allowedUid allowedGid
+  either die pure membership
   timeoutSeconds <- readTimeoutEnv "INNER_LOOP_HELPER_TIMEOUT_SECONDS"
   actions <-
     nspawnActions
@@ -48,6 +50,11 @@ main = do
 readStringEnv :: String -> IO String
 readStringEnv name =
   getEnv name `catch` \(err :: IOException) -> die (name <> ": " <> show err)
+
+readModelEnv :: String -> IO String
+readModelEnv name = do
+  value <- readStringEnv name
+  either (\message -> die (name <> ": " <> message)) pure (parseHelperModel value)
 
 readPathEnv :: String -> IO String
 readPathEnv name = do

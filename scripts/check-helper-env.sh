@@ -30,4 +30,14 @@ for name in SOCKET WORKSPACE_ROOT ROOTFS PI STORE; do
   grep -F "INNER_LOOP_HELPER_${name}: path must be absolute" "$tmp/err" >/dev/null
 done
 
+status=0
+timeout -k 1s 5s env "${base[@]}" INNER_LOOP_HELPER_MODEL= "$helper" 2>"$tmp/err" || status=$?
+[ "$status" -eq 1 ]
+grep -F "INNER_LOOP_HELPER_MODEL: model must not be empty" "$tmp/err" >/dev/null
+
+status=0
+timeout -k 1s 5s env "${base[@]}" INNER_LOOP_HELPER_SOCKET=/var/lib/../helper.sock "$helper" 2>"$tmp/err" || status=$?
+[ "$status" -eq 1 ]
+grep -F "INNER_LOOP_HELPER_SOCKET: path must not contain .." "$tmp/err" >/dev/null
+
 echo "helper path validation passed"
