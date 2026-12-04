@@ -47,8 +47,16 @@
             inherit pkgs;
             package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
           };
+          container-test = import ./nix/tests/container.nix {
+            inherit pkgs;
+            rootfs = self.packages.${pkgs.stdenv.hostPlatform.system}.container-rootfs;
+          };
           container-system =
             self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel;
+          container-rootfs = import ./nix/container-rootfs.nix {
+            inherit pkgs;
+            fakePi = pkgs.writeShellScriptBin "fake-pi" (import ./nix/fake-pi.nix { });
+          };
         }
       );
 

@@ -98,14 +98,14 @@ startContainer config containers generations tid = mask $ \restore -> do
           environment <- minimalEnvironment
           let args =
                 [ "--quiet"
+                , "--settings=no"
                 , "--directory"
                 , nspawnRootfs config
-                , "--read-only"
+                , "--volatile=overlay"
+                , "--as-pid2"
                 , "--private-network"
                 , "--tmpfs"
                 , "/tmp"
-                , "--tmpfs"
-                , "/run"
                 , "--bind-ro"
                 , nspawnStore config <> ":/nix/store"
                 , "--bind"
@@ -113,6 +113,10 @@ startContainer config containers generations tid = mask $ \restore -> do
                 , "--chdir"
                 , "/workspace"
                 , "--"
+                , "/bin/setpriv"
+                , "--reuid=1000"
+                , "--regid=1000"
+                , "--clear-groups"
                 , nspawnPiPath config
                 , "--mode"
                 , "json"
