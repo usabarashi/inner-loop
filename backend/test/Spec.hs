@@ -1046,6 +1046,49 @@ main = hspec $ do
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
+  describe "nspawn destroy cancellation" $ do
+    it "restores the task after a cancelled destroy" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
+        callProcess "chmod" ["755", script]
+        gate <- newMVar True
+        entered <- newEmptyMVar
+        release <- newEmptyMVar
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
+          , nspawnBeforeSpawn = Nothing
+          , nspawnAfterSpawn = Nothing
+          , nspawnTerminate = Just $ \handle -> do
+              first <- modifyMVar gate (\value -> pure (False, value))
+              if first then putMVar entered () >> takeMVar release else pure ()
+              pid <- getPid handle
+              case pid of
+                Just value -> signalProcess sigKILL (negate value)
+                Nothing -> pure ()
+              pure True
+          }
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        waitForFile (taskDirectory </> ".ready")
+        done <- newEmptyMVar
+        worker <- forkFinally (helperDestroy actions "task-2") (putMVar done)
+        timeout 2000000 (takeMVar entered) >>= \value -> value `shouldSatisfy` isJust
+        killThread worker
+        _ <- timeout 2000000 (takeMVar done)
+        result <- timeout 3000000 (helperDestroy actions "task-2")
+        case result of
+          Just (Right ()) -> pure ()
+          _ -> expectationFailure ("retry destroy returned " <> show result)
+
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
