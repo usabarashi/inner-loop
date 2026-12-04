@@ -98,6 +98,15 @@ test-suite api-spec
   default-language: GHC2021
   ghc-options: -Wall -threaded
 
+executable inner-loop-container-helper
+  hs-source-dirs: app
+  main-is: ContainerHelperMain.hs
+  build-depends:
+      base
+    , inner-loop-api
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
 executable inner-loop-server
   hs-source-dirs: app
   main-is: Main.hs
