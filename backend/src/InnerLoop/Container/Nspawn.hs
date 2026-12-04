@@ -6,8 +6,10 @@ module InnerLoop.Container.Nspawn
   ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
-import Control.Exception (IOException, catch, try)
+import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Control.Exception (IOException, SomeAsyncException, SomeException, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.List (isPrefixOf)
+import Data.Maybe (isJust)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -28,77 +30,134 @@ data NspawnConfig = NspawnConfig
   , nspawnPiPath :: FilePath
   , nspawnModel :: String
   , nspawnStore :: FilePath
+  , nspawnBeforeSpawn :: Maybe (IO ())
+  , nspawnAfterSpawn :: Maybe (ProcessHandle -> IO ())
+  , nspawnTerminate :: Maybe (ProcessHandle -> IO Bool)
   }
+
+data ContainerSlot
+  = Reserved Integer
+  | Active Integer RunningContainer
+  | CleanupPending Integer RunningContainer
+  | Cleaning Integer RunningContainer
 
 data RunningContainer = RunningContainer
   { containerProcess :: ProcessHandle
   , containerWait :: IO ExitCode
   }
 
+slotGeneration :: ContainerSlot -> Integer
+slotGeneration slot = case slot of
+  Reserved generation -> generation
+  Active generation _ -> generation
+  CleanupPending generation _ -> generation
+  Cleaning generation _ -> generation
+
 nspawnActions :: NspawnConfig -> IO HelperActions
 nspawnActions config = do
   containers <- newMVar Map.empty
+  generations <- newIORef 0
   pure
     HelperActions
-      { helperStart = startContainer config containers
+      { helperStart = startContainer config containers generations
       , helperWait = waitContainer containers
-      , helperStop = stopContainer containers
-      , helperDestroy = destroyContainer containers
+      , helperStop = stopContainer config containers
+      , helperDestroy = destroyContainer config containers
       }
 
-startContainer :: NspawnConfig -> MVar (Map String RunningContainer) -> TaskId -> IO (Either String String)
-startContainer config containers tid = do
-  workspace <- workspacePath tid
+startContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> IO (Either String String)
+startContainer config containers generations tid = mask $ \restore -> do
+  workspace <- restore (workspacePath tid)
   case workspace of
     Left message -> pure (Left message)
     Right directory -> do
-      environment <- minimalEnvironment
-      let containerId = T.unpack (taskIdText tid)
-          args =
-            [ "--quiet"
-            , "--directory"
-            , nspawnRootfs config
-            , "--read-only"
-            , "--private-network"
-            , "--tmpfs"
-            , "/tmp"
-            , "--tmpfs"
-            , "/run"
-            , "--bind-ro"
-            , nspawnStore config <> ":/nix/store"
-            , "--bind"
-            , directory <> ":/workspace"
-            , "--chdir"
-            , "/workspace"
-            , "--"
-            , nspawnPiPath config
-            , "--mode"
-            , "json"
-            , "--model"
-            , nspawnModel config
-            ]
-          process =
-            (proc (nspawnExecutable config) args)
-              { cwd = Just directory
-              , std_in = NoStream
-              , std_out = NoStream
-              , std_err = NoStream
-              , create_group = True
-              , env = Just environment
-              }
-      spawned <- try (createProcess process) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
-      case spawned of
-        Left err -> pure (Left (show err))
-        Right (_, _, _, handle) -> do
-          wait <- memoizeWait (waitForProcess handle)
-          duplicate <- modifyMVar containers $ \current ->
-            if Map.member containerId current
-              then pure (current, True)
-              else pure (Map.insert containerId (RunningContainer handle wait) current, False)
-          if duplicate
-            then terminateGroup handle >> pure (Left "already_started")
-            else pure (Right containerId)
+      generation <- atomicModifyIORef' generations (\value -> (value + 1, value + 1))
+      reserved <- modifyMVar containers $ \current ->
+        case Map.lookup containerId current of
+          Nothing -> pure (Map.insert containerId (Reserved generation) current, Right ())
+          Just (CleanupPending pendingGeneration pendingContainer) -> pure (current, Left (Just (pendingGeneration, pendingContainer)))
+          Just _ -> pure (current, Left Nothing)
+      case reserved of
+        Left (Just (pendingGeneration, _pendingContainer)) -> do
+          claimed <- modifyMVar containers $ \current ->
+            case Map.lookup containerId current of
+              Just (CleanupPending currentGeneration currentContainer) | currentGeneration == pendingGeneration ->
+                pure (Map.insert containerId (Cleaning currentGeneration currentContainer) current, Just currentContainer)
+              _ -> pure (current, Nothing)
+          case claimed of
+            Nothing -> pure (Left "cleanup_pending")
+            Just currentContainer -> do
+              reaped <- runCleanup config containers containerId pendingGeneration currentContainer
+              if reaped
+                then startContainer config containers generations tid
+                else pure (Left "cleanup_pending")
+        Left Nothing -> pure (Left "already_started")
+        Right () -> do
+          (restore (maybe (pure ()) id (nspawnBeforeSpawn config)))
+            `onException` removeIfGeneration containers containerId generation
+          environment <- minimalEnvironment
+          let args =
+                [ "--quiet"
+                , "--directory"
+                , nspawnRootfs config
+                , "--read-only"
+                , "--private-network"
+                , "--tmpfs"
+                , "/tmp"
+                , "--tmpfs"
+                , "/run"
+                , "--bind-ro"
+                , nspawnStore config <> ":/nix/store"
+                , "--bind"
+                , directory <> ":/workspace"
+                , "--chdir"
+                , "/workspace"
+                , "--"
+                , nspawnPiPath config
+                , "--mode"
+                , "json"
+                , "--model"
+                , nspawnModel config
+                ]
+              process =
+                (proc (nspawnExecutable config) args)
+                  { cwd = Just directory
+                  , std_in = NoStream
+                  , std_out = NoStream
+                  , std_err = NoStream
+                  , create_group = True
+                  , env = Just environment
+                  }
+          spawned <- (try (uninterruptibleMask_ (createProcess process)) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)))
+            `onException` removeIfGeneration containers containerId generation
+          case spawned of
+            Left err -> do
+              removeIfGeneration containers containerId generation
+              pure (Left (show err))
+            Right (_, _, _, handle) -> do
+              wait <- memoizeWait (waitForProcess handle)
+              let container = RunningContainer handle wait
+                  cleanupStart = do
+                    setCleaning containers containerId generation container
+                    runCleanup config containers containerId generation container >> pure ()
+              (do
+                 maybe (pure ()) (\hook -> hook handle) (nspawnAfterSpawn config)
+                 published <- modifyMVar containers $ \current ->
+                   case Map.lookup containerId current of
+                     Just (Reserved currentGeneration) | currentGeneration == generation ->
+                       pure (Map.insert containerId (Active generation (RunningContainer handle wait)) current, True)
+                     _ -> pure (current, False)
+                 if published
+                   then pure (Right containerId)
+                   else do
+                     let cleanedContainer = RunningContainer handle wait
+                     claimCleanup containers containerId generation cleanedContainer
+                     reaped <- runCleanup config containers containerId generation cleanedContainer
+                     if reaped then pure (Left "already_started") else pure (Left "start_failed")
+                )
+                `onException` cleanupStart
   where
+    containerId = T.unpack (taskIdText tid)
     workspacePath tid' = do
       let path = nspawnWorkspaceRoot config </> T.unpack (taskIdText tid')
       exists <- doesDirectoryExist path
@@ -114,51 +173,127 @@ startContainer config containers tid = do
       let relative = makeRelative root workspace
        in null relative || (not (".." `elem` splitDirectories relative) && not ("/" `isPrefixOf` relative))
 
-waitContainer :: MVar (Map String RunningContainer) -> String -> IO (Either String (Int, Maybe Int))
+waitContainer :: MVar (Map String ContainerSlot) -> String -> IO (Either String (Int, Maybe Int))
 waitContainer containers containerId = do
   current <- readMVar containers
   case Map.lookup containerId current of
     Nothing -> pure (Left "not_found")
-    Just container -> do
+    Just (Reserved _) -> pure (Left "not_ready")
+    Just (CleanupPending _ _) -> pure (Left "not_ready")
+    Just (Cleaning _ _) -> pure (Left "not_ready")
+    Just (Active _ container) -> do
       result <- try (containerWait container)
       pure $ case result of
         Left (_ :: IOException) -> Left "wait_failed"
         Right ExitSuccess -> Right (0, Nothing)
         Right (ExitFailure code) -> Right (code, Nothing)
 
-stopContainer :: MVar (Map String RunningContainer) -> String -> IO (Either String ())
-stopContainer containers containerId = do
+stopContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> IO (Either String ())
+stopContainer config containers containerId = do
   current <- readMVar containers
   case Map.lookup containerId current of
     Nothing -> pure (Left "not_found")
-    Just container -> do
-      terminateGroup (containerProcess container)
-      pure (Right ())
+    Just (Reserved _) -> pure (Left "not_ready")
+    Just (CleanupPending _ _) -> pure (Left "not_ready")
+    Just (Cleaning _ _) -> pure (Left "not_ready")
+    Just (Active _ container) -> do
+      reaped <- terminateHandle config (containerProcess container)
+      if reaped then pure (Right ()) else ioError (userError "stop_failed")
 
-destroyContainer :: MVar (Map String RunningContainer) -> String -> IO (Either String ())
-destroyContainer containers containerId = do
+destroyContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> IO (Either String ())
+destroyContainer config containers containerId = do
   current <- readMVar containers
   case Map.lookup containerId current of
     Nothing -> pure (Left "not_found")
-    Just container -> do
-      terminateGroup (containerProcess container)
-      _ <- timeout 2000000 (containerWait container)
-      modifyMVar_ containers (pure . Map.delete containerId)
-      pure (Right ())
+    Just (Reserved _) -> pure (Left "not_ready")
+    Just (CleanupPending _ _) -> pure (Left "not_ready")
+    Just (Cleaning _ _) -> pure (Left "not_ready")
+    Just (Active generation container) -> do
+      reaped <- terminateHandle config (containerProcess container)
+      if not reaped
+        then ioError (userError "destroy_failed")
+        else do
+          exited <- timeout 2000000 (containerWait container)
+          case exited of
+            Nothing -> ioError (userError "destroy_failed")
+            Just _ -> do
+              removeIfSame containers containerId generation
+              pure (Right ())
 
-terminateGroup :: ProcessHandle -> IO ()
+removeIfSame :: MVar (Map String ContainerSlot) -> String -> Integer -> IO ()
+removeIfSame = removeIfGeneration
+
+removeIfGeneration :: MVar (Map String ContainerSlot) -> String -> Integer -> IO ()
+removeIfGeneration containers containerId generation =
+  modifyMVar_ containers $ \current ->
+    pure $ case Map.lookup containerId current of
+      Just slot | slotGeneration slot == generation -> Map.delete containerId current
+      _ -> current
+
+setCleaning :: MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO ()
+setCleaning containers containerId generation container =
+  modifyMVar_ containers $ \current ->
+    pure $ case Map.lookup containerId current of
+      Just (Reserved currentGeneration) | currentGeneration == generation ->
+        Map.insert containerId (Cleaning generation container) current
+      _ -> current
+
+runCleanup :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO Bool
+runCleanup config containers containerId generation container = do
+  result <- try (terminateHandle config (containerProcess container)) :: IO (Either SomeException Bool)
+  case result of
+    Right True -> removeIfGeneration containers containerId generation >> pure True
+    Right False -> setCleanupPending containers containerId generation container >> pure False
+    Left err | Just (_ :: SomeAsyncException) <- fromException err -> do
+      setCleanupPending containers containerId generation container
+      throwIO err
+    Left _ -> setCleanupPending containers containerId generation container >> pure False
+
+claimCleanup :: MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO ()
+claimCleanup containers containerId generation container =
+  modifyMVar_ containers $ \current ->
+    pure $ case Map.lookup containerId current of
+      Nothing -> Map.insert containerId (Cleaning generation container) current
+      Just (Reserved currentGeneration) | currentGeneration == generation -> Map.insert containerId (Cleaning generation container) current
+      _ -> current
+
+setCleanupPending :: MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO ()
+setCleanupPending containers containerId generation container =
+  modifyMVar_ containers $ \current ->
+    pure $ case Map.lookup containerId current of
+      Just (Reserved currentGeneration) | currentGeneration == generation ->
+        Map.insert containerId (CleanupPending generation container) current
+      Just (Cleaning currentGeneration currentContainer) | currentGeneration == generation ->
+        Map.insert containerId (CleanupPending generation currentContainer) current
+      _ -> current
+
+terminateHandle :: NspawnConfig -> ProcessHandle -> IO Bool
+terminateHandle config handle = maybe (terminateGroup handle) (\action -> action handle) (nspawnTerminate config)
+
+terminateGroup :: ProcessHandle -> IO Bool
 terminateGroup handle = do
   pid <- getPid handle
   case pid of
-    Nothing -> terminateProcess handle `catch` ignore
+    Nothing -> do
+      terminated <- try (terminateProcess handle) :: IO (Either IOException ())
+      case terminated of
+        Left _ -> reap
+        Right () -> reap
     Just value -> do
-      signalProcess sigTERM (negate value) `catch` ignore
-      exited <- timeout 2000000 (waitForProcess handle)
-      case exited of
-        Nothing -> signalProcess sigKILL (negate value) `catch` ignore
-        Just _ -> pure ()
+      sent <- try (signalProcess sigTERM (negate value)) :: IO (Either IOException ())
+      case sent of
+        Left _ -> reap
+        Right () -> do
+          exited <- timeout 2000000 (waitForProcess handle)
+          case exited of
+            Just _ -> pure True
+            Nothing -> do
+              killed <- try (signalProcess sigKILL (negate value)) :: IO (Either IOException ())
+              case killed of
+                Left _ -> reap
+                Right () -> reap
   where
-    ignore (_ :: IOException) = pure ()
+    reap = isJust <$> timeout 2000000 (waitForProcess handle)
 
 memoizeWait :: IO ExitCode -> IO (IO ExitCode)
 memoizeWait action = do

@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar)
-import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, catch, finally, fromException, try)
+import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, catch, finally, fromException, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
@@ -13,7 +13,7 @@ import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Bits ((.&.))
 import Data.Either (isLeft, isRight)
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -38,9 +38,9 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
 import System.Posix.Files (fileMode, getFileStatus)
-import System.Posix.Signals (nullSignal, signalProcess)
+import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
 import System.Posix.User (getEffectiveUserID)
-import System.Process (callProcess)
+import System.Process (callProcess, getPid, waitForProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
@@ -636,10 +636,12 @@ main = hspec $ do
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
+            otherDirectory = workspace </> "task-3"
             argsFile = directory </> "args"
             script = directory </> "systemd-nspawn"
         createDirectoryIfMissing True taskDirectory
-        writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> argsFile <> "\nexit 0\n")
+        createDirectoryIfMissing True otherDirectory
+        writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> argsFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
         callProcess "chmod" ["755", script]
         actions <- nspawnActions NspawnConfig
           { nspawnExecutable = script
@@ -648,19 +650,246 @@ main = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnBeforeSpawn = Nothing
+          , nspawnAfterSpawn = Nothing
+          , nspawnTerminate = Nothing
           }
         started <- helperStart actions runnerTaskId
         started `shouldBe` Right "task-2"
-        helperWait actions "task-2" `shouldReturn` Right (0, Nothing)
-        helperWait actions "task-2" `shouldReturn` Right (0, Nothing)
+        waitForFile (taskDirectory </> ".ready")
+        waitForFile argsFile
+        canonicalTask <- canonicalizePath taskDirectory
+        lines <$> readFile argsFile `shouldReturn`
+          [ "--quiet"
+          , "--directory"
+          , directory </> "rootfs"
+          , "--read-only"
+          , "--private-network"
+          , "--tmpfs"
+          , "/tmp"
+          , "--tmpfs"
+          , "/run"
+          , "--bind-ro"
+          , "/nix/store:/nix/store"
+          , "--bind"
+          , canonicalTask <> ":/workspace"
+          , "--chdir"
+          , "/workspace"
+          , "--"
+          , "/sw/bin/fake-pi"
+          , "--mode"
+          , "json"
+          , "--model"
+          , "test/model"
+          ]
         helperStop actions "task-2" `shouldReturn` Right ()
+        stopped <- timeout 3000000 (helperWait actions "task-2")
+        stopped `shouldSatisfy` maybe False (either (const False) (const True))
+        repeated <- helperWait actions "task-2"
+        repeated `shouldBe` maybe (Left "timeout") id stopped
         helperDestroy actions "task-2" `shouldReturn` Right ()
         helperWait actions "task-2" `shouldReturn` Left "not_found"
-        args <- readFile argsFile
-        T.pack args `shouldSatisfy` T.isInfixOf "--private-network"
-        T.pack args `shouldSatisfy` T.isInfixOf "--read-only"
-        T.pack args `shouldSatisfy` T.isInfixOf "/workspace"
-        T.pack args `shouldSatisfy` T.isInfixOf "/sw/bin/fake-pi"
+        _ <- helperStart actions (rightOrFail (mkTaskId "task-3"))
+        waitForFile (otherDirectory </> ".ready")
+        helperDestroy actions "task-3" `shouldReturn` Right ()
+        helperWait actions "task-3" `shouldReturn` Left "not_found"
+
+  describe "nspawn start reservation" $ do
+    it "starts a task at most once under concurrent starts" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            counter = directory </> "count"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True taskDirectory
+        writeFile script ("#!/bin/sh\necho started >> " <> counter <> "\nexit 0\n")
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnBeforeSpawn = Nothing
+          , nspawnAfterSpawn = Nothing
+          , nspawnTerminate = Nothing
+          }
+        first <- newEmptyMVar
+        second <- newEmptyMVar
+        _ <- forkIO (helperStart actions runnerTaskId >>= putMVar first)
+        _ <- forkIO (helperStart actions runnerTaskId >>= putMVar second)
+        a <- takeMVar first
+        b <- takeMVar second
+        [a, b] `shouldSatisfy` \results -> length (filter isRight results) == 1
+        waitForFile counter
+        length . lines <$> readFile counter `shouldReturn` 1
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+
+  describe "nspawn start cancellation" $ do
+    it "releases a reservation cancelled before spawn" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True taskDirectory
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        entered <- newEmptyMVar
+        done <- newEmptyMVar
+        calls <- newIORef (0 :: Int)
+        let hook = do
+              n <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
+              if n == 1 then putMVar entered () >> threadDelay 10000000 else pure ()
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnBeforeSpawn = Just hook
+          , nspawnAfterSpawn = Nothing
+          , nspawnTerminate = Nothing
+          }
+        worker <- forkFinally (helperStart actions runnerTaskId) (putMVar done)
+        takeMVar entered
+        killThread worker
+        outcome <- takeMVar done
+        outcome `shouldSatisfy` isLeft
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+
+  describe "nspawn production reaping" $ do
+    it "reaps the child with the default terminator" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            pidFile = directory </> "pid"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True taskDirectory
+        writeFile script ("#!/bin/sh\necho $$ > " <> pidFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
+        callProcess "chmod" ["755", script]
+        entered <- newEmptyMVar
+        release <- newEmptyMVar
+        done <- newEmptyMVar
+        hooks <- newIORef (0 :: Int)
+        let hook _handle = do
+              n <- atomicModifyIORef' hooks (\value -> (value + 1, value + 1))
+              if n == 1 then putMVar entered () >> takeMVar release else pure ()
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnBeforeSpawn = Nothing
+          , nspawnAfterSpawn = Just hook
+          , nspawnTerminate = Nothing
+          }
+        worker <- forkFinally (helperStart actions runnerTaskId) (putMVar done)
+        takeMVar entered
+        waitForFile (taskDirectory </> ".ready")
+        throwTo worker ThreadKilled
+        outcome <- takeMVar done
+        case outcome of
+          Left err | Just ThreadKilled <- fromException err -> pure ()
+          Left err -> expectationFailure ("unexpected exception " <> show err)
+          Right _ -> expectationFailure "start unexpectedly succeeded"
+        pid <- read <$> readFile pidFile
+        processAlive pid `shouldReturn` False
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+
+  describe "nspawn post-spawn cancellation" $ do
+    it "reaps the child and releases the reservation" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            pidFile = directory </> "pid"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True taskDirectory
+        writeFile script ("#!/bin/sh\necho $$ > " <> pidFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
+        callProcess "chmod" ["755", script]
+        entered <- newEmptyMVar
+        cancellationRelease <- newEmptyMVar
+        done <- newEmptyMVar
+        calls <- newIORef (0 :: Int)
+        reapAllowed <- newIORef False
+        terminateCalls <- newIORef (0 :: Int)
+        terminateEntered <- newEmptyMVar
+        terminateRelease <- newEmptyMVar
+        blockNext <- newIORef False
+        let hook _handle = do
+              n <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
+              if n == 1
+                then putMVar entered () >> takeMVar cancellationRelease
+                else pure ()
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnBeforeSpawn = Nothing
+          , nspawnAfterSpawn = Just hook
+          , nspawnTerminate = Just $ \handle -> do
+              modifyIORef' terminateCalls (+ 1)
+              allowed <- readIORef reapAllowed
+              if not allowed
+                then pure False
+                else do
+                  shouldBlock <- atomicModifyIORef' blockNext (\value -> (False, value))
+                  if shouldBlock
+                    then putMVar terminateEntered () >> takeMVar terminateRelease
+                    else pure ()
+                  pid <- getPid handle
+                  case pid of
+                    Just value -> signalProcess sigKILL (negate value)
+                    Nothing -> pure ()
+                  _ <- waitForProcess handle
+                  pure True
+          }
+        worker <- forkFinally (helperStart actions runnerTaskId) (putMVar done)
+        takeMVar entered
+        waitForFile (taskDirectory </> ".ready")
+        throwTo worker ThreadKilled
+        outcome <- takeMVar done
+        case outcome of
+          Left err | Just ThreadKilled <- fromException err -> pure ()
+          Left err -> expectationFailure ("unexpected exception " <> show err)
+          Right _ -> expectationFailure "start unexpectedly succeeded"
+        waitForFile pidFile
+        pendingResult <- helperStart actions runnerTaskId
+        pendingResult `shouldBe` Left "cleanup_pending"
+        writeIORef reapAllowed True
+        writeIORef blockNext True
+        retryDone <- newEmptyMVar
+        retryThread <- forkFinally (helperStart actions runnerTaskId) (putMVar retryDone)
+        (do
+           enteredResult <- timeout 2000000 (takeMVar terminateEntered)
+           enteredResult `shouldSatisfy` isJust
+           callsBefore <- readIORef terminateCalls
+           secondStart <- timeout 2000000 (helperStart actions runnerTaskId)
+           secondStart `shouldBe` Just (Left "already_started")
+           readIORef terminateCalls `shouldReturn` callsBefore
+           void (tryPutMVar terminateRelease ())
+           retryResult <- timeout 2000000 (readMVar retryDone)
+           case retryResult of
+             Nothing -> expectationFailure "retry did not finish"
+             Just (Left err) -> expectationFailure ("retry failed with " <> show err)
+             Just (Right value) -> value `shouldBe` Right "task-2"
+           readIORef terminateCalls `shouldReturn` 3
+          )
+          `finally` do
+            void (tryPutMVar terminateRelease ())
+            joined <- timeout 2000000 (readMVar retryDone)
+            case joined of
+              Just _ -> pure ()
+              Nothing -> killThread retryThread >> void (timeout 2000000 (readMVar retryDone))
+            helperDestroy actions "task-2" `catch` \(_ :: SomeException) -> pure (Left "destroy_failed")
 
   describe "container helper server" $ do
     it "serves requests over a peer-checked Unix socket" $
