@@ -6,13 +6,14 @@ import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, kill
 import Control.Concurrent.MVar (modifyMVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, catch, finally, fromException, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
-import Control.Monad (forM_, void, when)
+import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Bits ((.&.))
 import Data.Either (isLeft, isRight)
+import Data.List (intercalate)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Map.Strict as Map
@@ -38,6 +39,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
 import System.Posix.Files (fileMode, getFileStatus)
+import System.Posix.Process (getProcessGroupIDOf)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
 import System.Posix.User (getEffectiveUserID)
 import System.Process (callProcess, getPid, getProcessExitCode, waitForProcess)
@@ -1014,6 +1016,8 @@ main = hspec $ do
         release <- newEmptyMVar
         terminateCalls <- newIORef (0 :: Int)
         handleRef <- newEmptyMVar
+        cleanupErrors <- newIORef ([] :: [String])
+        let addCleanupError message = modifyIORef' cleanupErrors (message :)
         let cleanup = do
               seen <- tryReadMVar handleRef
               case seen of
@@ -1023,9 +1027,9 @@ main = hspec $ do
                       killed <- try (signalProcess sigKILL (negate value)) :: IO (Either IOException ())
                       case killed of
                         Left err | isDoesNotExistError err -> pure ()
-                        Left err -> expectationFailure ("cleanup could not kill process group: " <> show err)
+                        Left err -> addCleanupError ("cleanup could not kill process group: " <> show err)
                         Right () -> pure ()
-                    Nothing -> pure ()
+                    Nothing -> addCleanupError "could not verify process-group identity"
                   exitCode <- getProcessExitCode handle
                   case exitCode of
                     Just _ -> pure ()
@@ -1033,7 +1037,8 @@ main = hspec $ do
                       reaped <- timeout 2000000 (try (waitForProcess handle) :: IO (Either IOException ExitCode))
                       case reaped of
                         Just (Right _) -> pure ()
-                        _ -> expectationFailure "cleanup could not reap fake nspawn"
+                        Just (Left err) -> addCleanupError ("cleanup could not reap fake nspawn: " <> show err)
+                        Nothing -> addCleanupError "cleanup could not reap fake nspawn: timeout"
                 _ -> pure ()
         actions <- nspawnActions NspawnConfig
           { nspawnExecutable = script
@@ -1044,7 +1049,13 @@ main = hspec $ do
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Just (\handle -> getPid handle >>= putMVar handleRef . Just . (handle,))
+          , nspawnAfterSpawn = Just $ \handle -> do
+              pid <- getPid handle
+              case pid of
+                Just value -> do
+                  group <- getProcessGroupIDOf (fromIntegral value)
+                  putMVar handleRef (Just (handle, if fromIntegral group == value then Just value else Nothing))
+                Nothing -> putMVar handleRef (Just (handle, Nothing))
           , nspawnTerminate = Just $ \handle -> do
               modifyIORef' terminateCalls (+ 1)
               first <- modifyMVar gate (\value -> pure (False, value))
@@ -1064,7 +1075,7 @@ main = hspec $ do
                 finished <- tryReadMVar done
                 when (isNothing finished) (void (timeout 2000000 (killThread worker)))
                 joined <- timeout 2000000 (readMVar done)
-                when (isNothing joined) (expectationFailure "destroy worker did not finish")
+                when (isNothing joined) (addCleanupError "destroy worker did not finish")
           (bracket
             (forkFinally (helperDestroy actions "task-2") (putMVar done))
             stop
@@ -1081,7 +1092,10 @@ main = hspec $ do
                  _ -> expectationFailure ("retry destroy returned " <> show result)
                readIORef terminateCalls `shouldReturn` 2
                doesDirectoryExist taskDirectory `shouldReturn` False)))
-            `finally` cleanup
+            `finally` do
+            cleanup
+            errors <- readIORef cleanupErrors
+            unless (null errors) (expectationFailure (intercalate "; " (reverse errors)))
           `finally` void (tryPutMVar release ())
 
   describe "nspawn workspace preparation" $ do
