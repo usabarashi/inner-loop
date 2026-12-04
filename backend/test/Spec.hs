@@ -40,7 +40,7 @@ import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanish
 import System.Posix.Files (fileMode, getFileStatus)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
 import System.Posix.User (getEffectiveUserID)
-import System.Process (callProcess, getPid, waitForProcess)
+import System.Process (callProcess, getPid, getProcessExitCode, waitForProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
@@ -1017,12 +1017,16 @@ main = hspec $ do
         let cleanup = do
               seen <- tryReadMVar handleRef
               case seen of
-                Just (Just handle) -> do
-                  pid <- getPid handle
+                Just (Just (handle, pid)) -> do
                   case pid of
                     Just value -> void (try (signalProcess sigKILL (negate value)) :: IO (Either IOException ()))
                     Nothing -> pure ()
-                  void (timeout 2000000 (try (waitForProcess handle) :: IO (Either IOException ExitCode)))
+                  exitCode <- getProcessExitCode handle
+                  case exitCode of
+                    Just _ -> pure ()
+                    Nothing -> do
+                      reaped <- timeout 2000000 (try (waitForProcess handle) :: IO (Either IOException ExitCode))
+                      when (isNothing reaped) (expectationFailure "cleanup could not reap fake nspawn")
                 _ -> pure ()
         actions <- nspawnActions NspawnConfig
           { nspawnExecutable = script
@@ -1033,7 +1037,7 @@ main = hspec $ do
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
           , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Just (putMVar handleRef . Just)
+          , nspawnAfterSpawn = Just (\handle -> getPid handle >>= putMVar handleRef . Just . (handle,))
           , nspawnTerminate = Just $ \handle -> do
               modifyIORef' terminateCalls (+ 1)
               first <- modifyMVar gate (\value -> pure (False, value))
@@ -1052,7 +1056,8 @@ main = hspec $ do
                 void (tryPutMVar release ())
                 finished <- tryReadMVar done
                 when (isNothing finished) (void (timeout 2000000 (killThread worker)))
-                void (timeout 2000000 (readMVar done))
+                joined <- timeout 2000000 (readMVar done)
+                when (isNothing joined) (expectationFailure "destroy worker did not finish")
           (bracket
             (forkFinally (helperDestroy actions "task-2") (putMVar done))
             stop
