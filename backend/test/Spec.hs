@@ -521,13 +521,13 @@ main = hspec $ do
       handleContainerRequest containers throwingStop (StopContainer sampleTaskId)
         `shouldReturn` ContainerFailed "stop_failed"
       handleContainerRequest containers actions (WaitContainer sampleTaskId)
-        `shouldReturn` ContainerFailed "not_ready"
+        `shouldReturn` ContainerExited 0 Nothing
       let otherId = rightOrFail (mkTaskId "task-4")
       _ <- handleContainerRequest containers actions (StartContainer otherId)
       handleContainerRequest containers throwingDestroy (DestroyContainer otherId)
         `shouldReturn` ContainerFailed "destroy_failed"
       handleContainerRequest containers actions (WaitContainer otherId)
-        `shouldReturn` ContainerFailed "not_ready"
+        `shouldReturn` ContainerExited 0 Nothing
 
     it "keeps the reservation when start returns an invalid ID" $ do
       containers <- newMVar Map.empty
@@ -649,7 +649,6 @@ main = hspec $ do
           )
           `finally` killThread serverThread
 
-  describe "container helper server" $ do
     it "rejects a peer with an unapproved UID" $
       withSystemTempDirectory "inner-loop-helper" $ \directory -> do
         path <- pure (directory </> "helper.sock")

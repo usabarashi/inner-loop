@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 module InnerLoop.Container.Helper
   ( HelperActions (..)
@@ -11,7 +12,7 @@ import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, readMVar)
 import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM (TMVar, TVar, atomically, modifyTVar', newEmptyTMVarIO, newTVarIO, putTMVar, readTVarIO, takeTMVar)
-import Control.Exception (IOException, bracket, catch, finally, mask, onException, throwIO, try)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, catch, finally, fromException, mask, onException, throwIO, try)
 import Control.Monad (forever, void, when)
 import Data.Aeson (eitherDecodeStrict', encode)
 import Data.Bits ((.&.))
@@ -59,6 +60,14 @@ data ContainerState
   | Destroying String
   deriving (Eq, Show)
 
+safeAction :: forall a. IO (Either String a) -> IO (Either String a)
+safeAction action = do
+  result <- try action :: IO (Either SomeException (Either String a))
+  case result of
+    Left err | Just (_ :: SomeAsyncException) <- fromException err -> throwIO err
+    Left _ -> pure (Left "failed")
+    Right value -> pure value
+
 handleContainerRequest :: MVar (Map TaskId ContainerState) -> HelperActions -> ContainerRequest -> IO ContainerResponse
 handleContainerRequest containers actions request =
   case request of
@@ -91,11 +100,10 @@ handleContainerRequest containers actions request =
       current <- readState containers tid
       case current of
         Just (Running containerId) -> do
-          result <- try (helperWait actions containerId) :: IO (Either IOException (Either String (Int, Maybe Int)))
+          result <- safeAction (helperWait actions containerId)
           pure $ case result of
             Left _ -> ContainerFailed "wait_failed"
-            Right (Left _) -> ContainerFailed "wait_failed"
-            Right (Right (code, signal)) -> case mapM_ validSignal signal of
+            Right (code, signal) -> case mapM_ validSignal signal of
               Left _ -> ContainerFailed "wait_failed"
               Right () -> ContainerExited code signal
         Just _ -> pure (ContainerFailed "not_ready")
@@ -109,13 +117,12 @@ handleContainerRequest containers actions request =
       case transition of
         Left (_, code) -> pure (ContainerFailed code)
         Right (previous, containerId) -> do
-          result <- try (helperStop actions containerId) :: IO (Either IOException (Either String ()))
+          result <- safeAction (helperStop actions containerId)
           case result of
-            Left _ -> pure (ContainerFailed "stop_failed")
-            Right (Left _) -> do
+            Left _ -> do
               revertState containers tid (Stopping containerId) previous
               pure (ContainerFailed "stop_failed")
-            Right (Right ()) -> do
+            Right () -> do
               setState containers tid (Stopping containerId) (Stopped containerId)
               pure ContainerStopped
     DestroyContainer tid -> do
@@ -128,13 +135,12 @@ handleContainerRequest containers actions request =
       case transition of
         Left (_, code) -> pure (ContainerFailed code)
         Right (previous, containerId) -> do
-          result <- try (helperDestroy actions containerId) :: IO (Either IOException (Either String ()))
+          result <- safeAction (helperDestroy actions containerId)
           case result of
-            Left _ -> pure (ContainerFailed "destroy_failed")
-            Right (Left _) -> do
+            Left _ -> do
               revertState containers tid (Destroying containerId) previous
               pure (ContainerFailed "destroy_failed")
-            Right (Right ()) -> do
+            Right () -> do
               deleteState containers tid (Destroying containerId)
               pure ContainerDestroyed
   where
