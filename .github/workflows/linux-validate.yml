@@ -1,0 +1,41 @@
+name: linux-validate
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Reviewed commit SHA to validate
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-validate-${{ inputs.commit }}
+  cancel-in-progress: true
+
+jobs:
+  container-test:
+    runs-on: [self-hosted, YN1505AF21679, x86_64-linux]
+    timeout-minutes: 90
+    steps:
+      - name: Validate commit input
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: '[[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out reviewed commit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Clean checkout
+        run: git clean -ffdx
+      - name: Verify checked-out commit
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
+      - name: Build container VM test
+        run: nix build .#packages.x86_64-linux.container-test --print-build-logs
