@@ -16,11 +16,13 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import InnerLoop.Container.Helper (HelperActions (..))
 import InnerLoop.Types (TaskId, taskIdText)
-import System.Directory (canonicalizePath, createDirectory, removeDirectoryRecursive)
+import System.Directory (canonicalizePath, removeDirectory, removeDirectoryRecursive)
+import qualified System.Posix.Directory as Posix
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), makeRelative, splitDirectories)
 import System.IO (Handle)
-import System.Posix.Files (setFileMode, setOwnerAndGroup)
+import System.IO.Error (isAlreadyExistsError)
+import System.Posix.Files (setOwnerAndGroup)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CGid, CUid)
 import System.Posix.User (getEffectiveUserID)
@@ -41,6 +43,12 @@ data NspawnConfig = NspawnConfig
 
 data WorkspaceExists = WorkspaceExists deriving (Show)
 instance Exception WorkspaceExists
+
+data WorkspaceCreateFailed = WorkspaceCreateFailed deriving (Show)
+instance Exception WorkspaceCreateFailed
+
+data WorkspaceOwnershipFailed = WorkspaceOwnershipFailed deriving (Show)
+instance Exception WorkspaceOwnershipFailed
 
 data ContainerSlot
   = Reserved Integer
@@ -67,6 +75,8 @@ nspawnActions config = do
   pure
     HelperActions
       { helperStart = \tid -> catch (startContainer config containers generations tid) (\WorkspaceExists -> pure (Left "workspace_exists"))
+            `catch` (\WorkspaceCreateFailed -> pure (Left "workspace_create_failed"))
+            `catch` (\WorkspaceOwnershipFailed -> pure (Left "workspace_ownership_failed"))
       , helperWait = waitContainer containers
       , helperStop = stopContainer config containers
       , helperDestroy = destroyContainer config containers
@@ -102,9 +112,9 @@ startContainer config containers generations tid = mask $ \restore -> do
                 else pure (Left "cleanup_pending")
         Left Nothing -> pure (Left "already_started")
         Right () -> do
-          created <- prepareWorkspace directory
+          prepareWorkspace directory
             `onException` removeIfGeneration containers containerId generation
-          let cleanupWorkspace = if created then removeDirectoryRecursive directory else pure ()
+          let cleanupWorkspace = removeDirectoryRecursive directory
           (restore (maybe (pure ()) id (nspawnBeforeSpawn config)))
             `onException` (cleanupWorkspace >> removeIfGeneration containers containerId generation)
           environment <- minimalEnvironment
@@ -186,18 +196,24 @@ startContainer config containers generations tid = mask $ \restore -> do
       let relative = makeRelative root workspace
        in null relative || (not (".." `elem` splitDirectories relative) && not ("/" `isPrefixOf` relative))
 
-prepareWorkspace :: FilePath -> IO Bool
+prepareWorkspace :: FilePath -> IO ()
 prepareWorkspace path = do
   uid <- getEffectiveUserID
-  created <- try (createDirectory path) :: IO (Either IOException ())
+  created <- try (Posix.createDirectory path 0o700) :: IO (Either IOException ())
   case created of
-    Left _ -> throwIO WorkspaceExists
+    Left err
+      | isAlreadyExistsError err -> throwIO WorkspaceExists
+      | otherwise -> throwIO WorkspaceCreateFailed
     Right () -> pure ()
-  setFileMode path 0o700
   if uid == 0
-    then setOwnerAndGroup path workspaceUid workspaceGid `onException` removeDirectoryRecursive path
+    then do
+      owned <- try (setOwnerAndGroup path workspaceUid workspaceGid) :: IO (Either IOException ())
+      case owned of
+        Left _ -> do
+          _ <- try (removeDirectory path) :: IO (Either IOException ())
+          throwIO WorkspaceOwnershipFailed
+        Right () -> pure ()
     else pure ()
-  pure True
 
 workspaceUid :: CUid
 workspaceUid = 1000
