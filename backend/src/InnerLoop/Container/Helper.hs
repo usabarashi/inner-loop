@@ -6,6 +6,7 @@ module InnerLoop.Container.Helper
   , HelperConfig (..)
   , handleContainerRequest
   , serveContainerHelper
+  , parseUid
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
@@ -16,6 +17,8 @@ import Control.Exception (IOException, SomeAsyncException, SomeException, bracke
 import Control.Monad (forever, void, when)
 import Data.Aeson (eitherDecodeStrict', encode)
 import Data.Bits ((.&.))
+import Data.Char (isDigit)
+import Text.Read (readMaybe)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
@@ -41,6 +44,15 @@ data HelperActions = HelperActions
   , helperStop :: String -> IO (Either String ())
   , helperDestroy :: String -> IO (Either String ())
   }
+
+parseUid :: String -> Either String CUInt
+parseUid raw
+  | null raw || not (all isDigit raw) = Left "identifier must be an unsigned decimal integer"
+  | otherwise =
+      case readMaybe raw :: Maybe Integer of
+        Just value
+          | value >= 0 && value < toInteger (maxBound :: CUInt) -> Right (fromInteger value)
+        _ -> Left "identifier is out of range"
 
 data HelperConfig = HelperConfig
   { helperSocketPath :: FilePath
