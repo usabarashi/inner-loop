@@ -1099,6 +1099,82 @@ main = hspec $ do
             unless (null errors) (expectationFailure (intercalate "; " (reverse errors)))
           `finally` void (tryPutMVar release ())
 
+  describe "nspawn destroy failure injection" $ do
+    it "cleans up the fake nspawn process after an injected failure" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
+        callProcess "chmod" ["755", script]
+        handleRef <- newEmptyMVar
+        cleanupErrors <- newIORef ([] :: [String])
+        let addCleanupError message = modifyIORef' cleanupErrors (message :)
+        let cleanup = do
+              seen <- tryReadMVar handleRef
+              case seen of
+                Just (Just (handle, pid)) -> do
+                  case pid of
+                    Just value -> do
+                      killed <- try (signalProcess sigKILL (negate value)) :: IO (Either IOException ())
+                      case killed of
+                        Left err | isDoesNotExistError err -> pure ()
+                        Left err -> addCleanupError ("cleanup could not kill process group: " <> show err)
+                        Right () -> pure ()
+                    Nothing -> addCleanupError "could not verify process-group identity"
+                  exitCode <- getProcessExitCode handle
+                  case exitCode of
+                    Just _ -> pure ()
+                    Nothing -> do
+                      reaped <- timeout 2000000 (try (waitForProcess handle) :: IO (Either IOException ExitCode))
+                      case reaped of
+                        Just (Right _) -> pure ()
+                        Just (Left err) -> addCleanupError ("cleanup could not reap fake nspawn: " <> show err)
+                        Nothing -> addCleanupError "cleanup could not reap fake nspawn: timeout"
+                _ -> pure ()
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
+          , nspawnBeforeSpawn = Nothing
+          , nspawnAfterSpawn = Just $ \handle -> do
+              putMVar handleRef (Just (handle, Nothing))
+              pid <- getPid handle
+              case pid of
+                Just value -> do
+                  group <- getProcessGroupIDOf (fromIntegral value)
+                  modifyMVar_ handleRef (\_ -> pure (Just (handle, if fromIntegral group == value then Just value else Nothing)))
+                Nothing -> pure ()
+          , nspawnTerminate = Just $ \handle -> do
+              pid <- getPid handle
+              case pid of
+                Just value -> signalProcess sigKILL (negate value)
+                Nothing -> pure ()
+              pure True
+          }
+        result <- try $
+          (do
+            helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+            waitForFile (taskDirectory </> ".ready")
+            result <- timeout 3000000 (helperDestroy actions "task-2")
+            result `shouldBe` Just (Right ())
+            expectationFailure "injected")
+          `finally` cleanup
+        case result of
+          Left (_ :: SomeException) -> pure ()
+          Right () -> expectationFailure "injected failure did not propagate"
+        errors <- readIORef cleanupErrors
+        unless (null errors) (expectationFailure (intercalate "; " (reverse errors)))
+        seen <- readMVar handleRef
+        case seen of
+          Just (_, Just _) -> pure ()
+          _ -> expectationFailure "fake nspawn was not tracked"
+
   describe "nspawn destroy failure state" $ do
     it "blocks start until a failed destroy is retried" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
