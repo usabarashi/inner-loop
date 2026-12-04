@@ -20,8 +20,6 @@ main = do
   piPath <- readPathEnv "INNER_LOOP_HELPER_PI"
   model <- readModelEnv "INNER_LOOP_HELPER_MODEL"
   store <- readPathEnv "INNER_LOOP_HELPER_STORE"
-  membership <- ensureUidInGroup allowedUid allowedGid
-  either die pure membership
   timeoutSeconds <- readTimeoutEnv "INNER_LOOP_HELPER_TIMEOUT_SECONDS"
   actions <-
     nspawnActions

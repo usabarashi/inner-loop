@@ -11,7 +11,6 @@ module InnerLoop.Container.Helper
   , maxTimeoutSeconds
   , parsePath
   , parseHelperModel
-  , ensureUidInGroup
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
@@ -40,7 +39,6 @@ import System.IO.Error (isDoesNotExistError, isResourceVanishedError)
 import System.Posix.Files (fileMode, fileOwner, getFileStatus, setFileCreationMask, setFileMode, setOwnerAndGroup)
 import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
 import System.Posix.Types (CGid, CUid)
-import System.Posix.User (getGroupEntryForID, getUserEntryForID, groupMembers, userGroupID, userName)
 import System.IO (SeekMode (AbsoluteSeek))
 import System.Timeout (timeout)
 
@@ -80,17 +78,6 @@ parseHelperModel :: String -> Either String String
 parseHelperModel value
   | null value = Left "model must not be empty"
   | otherwise = Right value
-
-ensureUidInGroup :: CUInt -> CUInt -> IO (Either String ())
-ensureUidInGroup uid gid =
-  (do
-     user <- getUserEntryForID (fromIntegral uid)
-     group <- getGroupEntryForID (fromIntegral gid)
-     let primary = fromIntegral (userGroupID user) == gid
-         named = userName user `elem` groupMembers group
-     pure $ if primary || named then Right () else Left "UID is not a member of GID"
-  )
-  `catch` \(_ :: IOException) -> pure (Left "cannot resolve UID/GID membership")
 
 maxTimeoutSeconds :: Int
 maxTimeoutSeconds = min 3600 (maxBound `div` 1000000)
