@@ -33,8 +33,7 @@ import InnerLoop.Types (TaskId)
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory (removeFile)
-import System.FilePath (takeDirectory)
-import System.FilePath (isAbsolute)
+import System.FilePath (isAbsolute, takeDirectory)
 import System.IO.Error (isDoesNotExistError, isResourceVanishedError)
 import System.Posix.Files (fileMode, fileOwner, getFileStatus, setFileCreationMask, setFileMode, setOwnerAndGroup)
 import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
