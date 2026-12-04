@@ -29,9 +29,7 @@ data NspawnConfig = NspawnConfig
   , nspawnWorkspaceRoot :: FilePath
   , nspawnPiPath :: FilePath
   , nspawnModel :: String
-  , nspawnUser :: String
   , nspawnStore :: FilePath
-  , nspawnRuntimeRoot :: FilePath
   , nspawnBeforeSpawn :: Maybe (IO ())
   , nspawnAfterSpawn :: Maybe (ProcessHandle -> IO ())
   , nspawnTerminate :: Maybe (ProcessHandle -> IO Bool)
