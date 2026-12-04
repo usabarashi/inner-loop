@@ -6,7 +6,7 @@ module InnerLoop.Container.Helper
   , HelperConfig (..)
   , handleContainerRequest
   , serveContainerHelper
-  , parseUid
+  , parseId
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
@@ -45,8 +45,8 @@ data HelperActions = HelperActions
   , helperDestroy :: String -> IO (Either String ())
   }
 
-parseUid :: String -> Either String CUInt
-parseUid raw
+parseId :: String -> Either String CUInt
+parseId raw
   | null raw || not (all isDigit raw) = Left "identifier must be an unsigned decimal integer"
   | otherwise =
       case readMaybe raw :: Maybe Integer of

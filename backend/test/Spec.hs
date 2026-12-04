@@ -918,14 +918,14 @@ main = hspec $ do
 
   describe "container helper UID parsing" $ do
     it "accepts only bounded unsigned decimal UIDs" $ do
-      parseUid "0" `shouldBe` Right 0
-      parseUid "1000" `shouldBe` Right 1000
-      parseUid "-1" `shouldSatisfy` isLeft
-      parseUid "" `shouldSatisfy` isLeft
-      parseUid "12x" `shouldSatisfy` isLeft
-      parseUid "4294967294" `shouldBe` Right 4294967294
-      parseUid "4294967295" `shouldSatisfy` isLeft
-      parseUid "4294967296" `shouldSatisfy` isLeft
+      parseId "0" `shouldBe` Right 0
+      parseId "1000" `shouldBe` Right 1000
+      parseId "-1" `shouldSatisfy` isLeft
+      parseId "" `shouldSatisfy` isLeft
+      parseId "12x" `shouldSatisfy` isLeft
+      parseId "4294967294" `shouldBe` Right 4294967294
+      parseId "4294967295" `shouldSatisfy` isLeft
+      parseId "4294967296" `shouldSatisfy` isLeft
 
   describe "container helper server" $ do
     it "serves requests over a peer-checked Unix socket" $
