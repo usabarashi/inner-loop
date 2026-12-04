@@ -7,9 +7,10 @@ module InnerLoop.Container.Helper
   , serveContainerHelper
   ) where
 
-import Control.Concurrent (forkFinally)
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar)
+import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
+import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, readMVar)
 import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
+import Control.Concurrent.STM (TMVar, TVar, atomically, modifyTVar', newEmptyTMVarIO, newTVarIO, putTMVar, readTVarIO, takeTMVar)
 import Control.Exception (IOException, bracket, catch, finally, mask, onException, throwIO, try)
 import Control.Monad (forever, void, when)
 import Data.Aeson (eitherDecodeStrict', encode)
@@ -26,7 +27,7 @@ import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory (removeFile)
 import System.FilePath (takeDirectory)
-import System.IO.Error (isDoesNotExistError)
+import System.IO.Error (isDoesNotExistError, isResourceVanishedError)
 import System.Posix.Files (fileMode, fileOwner, getFileStatus, setFileCreationMask, setFileMode, setOwnerAndGroup)
 import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
 import System.Posix.Types (CGid, CUid)
@@ -167,16 +168,21 @@ serveContainerHelper config = do
   checkProtectedDirectory config
   withStartupLock (helperSocketPath config <> ".lock") $ do
     prepareSocketPath config
-    bracket (socket AF_UNIX Stream defaultProtocol) close $ \listener -> do
-      previousMask <- setFileCreationMask 0o077
-      (do
-         bind listener (SockAddrUnix (helperSocketPath config))
-         protectSocketPath config
-         listen listener (max 1 (helperMaxConnections config + 1))
-         serveLoop config listener
-        )
-        `onException` removeSocket (helperSocketPath config)
-        `finally` void (setFileCreationMask previousMask)
+    bracket (socket AF_UNIX Stream defaultProtocol) close $ \listener ->
+      bracket
+        (bindSocket config listener)
+        (const (removeSocket (helperSocketPath config)))
+        (\() -> do
+           protectSocketPath config
+           listen listener (max 1 (helperMaxConnections config + 1))
+           serveLoop config listener)
+
+bindSocket :: HelperConfig -> Socket -> IO ()
+bindSocket config listener =
+  bracket
+    (setFileCreationMask 0o077)
+    (\previousMask -> void (setFileCreationMask previousMask))
+    (\_ -> bind listener (SockAddrUnix (helperSocketPath config)))
 
 withStartupLock :: FilePath -> IO () -> IO ()
 withStartupLock path action =
@@ -193,16 +199,37 @@ serveLoop :: HelperConfig -> Socket -> IO ()
 serveLoop config listener = do
   containers <- newMVar Map.empty
   slots <- newQSem (max 1 (helperMaxConnections config))
-  forever $ do
-    waitQSem slots
-    accepted <- try (accept listener) :: IO (Either IOException (Socket, SockAddr))
-    case accepted of
-      Left err -> signalQSem slots >> throwIO err
-      Right (connection, _) ->
-        void $
-          forkFinally
-            (serveConnection config containers connection)
-            (const (close connection `finally` signalQSem slots))
+  workers <- newTVarIO Map.empty
+  let loop = forever $ mask $ \restore -> do
+        waitQSem slots
+        accepted <- try (accept listener) `onException` signalQSem slots
+        case accepted of
+          Left err
+            | isResourceVanishedError err -> signalQSem slots >> threadDelay 10000
+            | otherwise -> signalQSem slots >> throwIO err
+          Right (connection, _) -> do
+            gate <- newEmptyTMVarIO
+            done <- newEmptyTMVarIO
+            threadIdRef <- newEmptyMVar
+            threadId <-
+              forkFinally
+                (atomically (takeTMVar gate) >> restore (serveConnection config containers connection))
+                (const $ do
+                   workerId <- readMVar threadIdRef
+                   (close connection `finally` signalQSem slots)
+                     `finally` atomically (modifyTVar' workers (Map.delete workerId) >> putTMVar done ()))
+                `onException` (close connection `finally` signalQSem slots)
+            putMVar threadIdRef threadId
+            atomically $ do
+              modifyTVar' workers (Map.insert threadId done)
+              putTMVar gate ()
+  loop `finally` shutdownWorkers workers
+
+shutdownWorkers :: TVar (Map ThreadId (TMVar ())) -> IO ()
+shutdownWorkers workers = do
+  current <- readTVarIO workers
+  mapM_ killThread (Map.keys current)
+  mapM_ (atomically . takeTMVar) (Map.elems current)
 
 serveConnection :: HelperConfig -> MVar (Map TaskId ContainerState) -> Socket -> IO ()
 serveConnection config containers connection = do

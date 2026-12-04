@@ -2,9 +2,9 @@
 
 module Main (main) where
 
-import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (IOException, SomeException, bracket, catch, finally, try)
+import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar)
+import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, catch, finally, fromException, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
@@ -14,7 +14,7 @@ import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Bits ((.&.))
 import Data.Either (isLeft, isRight)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
@@ -910,6 +910,65 @@ main = hspec $ do
              Right expected -> destroyed `shouldBe` Just expected
           )
           `finally` killThread serverThread
+
+    it "closes active clients when the helper stops" $
+      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+        path <- pure (directory </> "helper.sock")
+        uid <- fromIntegral <$> getEffectiveUserID
+        started <- newEmptyMVar
+        let slowStart =
+              actions
+                { helperStart = \_ -> putMVar started () >> threadDelay 10000000 >> pure (Right "container-1")
+                }
+            config =
+              HelperConfig
+                { helperSocketPath = path
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = False
+                , helperMaxConnections = 1
+                , helperRequestTimeoutMicros = 2000000
+                , helperActions = slowStart
+                }
+            withServer cfg action =
+              bracket
+                (do
+                   done <- newEmptyMVar
+                   threadId <- forkIOWithUnmask $ \unmask -> do
+                     result <- try (unmask (serveContainerHelper cfg)) :: IO (Either SomeException ())
+                     putMVar done result
+                   pure (threadId, done))
+                (\(threadId, done) -> do
+                   stopped <- timeout 2000000 (killThread threadId >> readMVar done)
+                   case stopped of
+                     Nothing -> expectationFailure "server cleanup timed out"
+                     Just _ -> pure ())
+                (\(threadId, done) -> do
+                   waitForFile path
+                   action (threadId, done))
+            withConnection action =
+              bracket (socket AF_UNIX Stream defaultProtocol) close $ \connection -> do
+                connect connection (SockAddrUnix path)
+                action connection
+        withServer config $ \(serverThread, serverDone) ->
+          withConnection $ \connection -> do
+            NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+            timeout 2000000 (takeMVar started) >>= \entered -> entered `shouldSatisfy` isJust
+            timedOut <- timeout 2000000 (killThread serverThread >> readMVar serverDone)
+            case timedOut of
+              Just (Left err) | Just ThreadKilled <- fromException err -> pure ()
+              Just (Left err) -> expectationFailure ("server failed with " <> show err)
+              Just (Right ()) -> expectationFailure "server exited without cancellation"
+              Nothing -> expectationFailure "server did not stop"
+            eof <- timeout 2000000 (NSB.recv connection 4096)
+            eof `shouldBe` Just BS.empty
+        withServer (config { helperActions = actions }) $ \_ ->
+          withConnection $ \client -> do
+            NSB.sendAll client (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+            response <- timeout 2000000 (recvLine client)
+            case encodeContainerResponse (ContainerStarted "container-1") of
+              Left err -> expectationFailure err
+              Right expected -> response `shouldBe` Just (Just expected)
 
   describe "runner" $ do
     it "reconciles a running task to cancelled when no live runner exists after restart" $
