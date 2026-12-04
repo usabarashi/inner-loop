@@ -3,8 +3,8 @@ name: linux-validate
 on:
   workflow_dispatch:
     inputs:
-      ref:
-        description: Trusted branch ref to validate
+      commit:
+        description: Reviewed commit SHA to validate
         required: true
         type: string
 
@@ -12,17 +12,27 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-validate-${{ inputs.ref }}
+  group: linux-validate-${{ inputs.commit }}
   cancel-in-progress: true
 
 jobs:
   container-test:
-    if: startsWith(inputs.ref, 'feat/') || startsWith(inputs.ref, 'fix/') || startsWith(inputs.ref, 'linux-validate/')
     runs-on: [self-hosted, YN1505AF21679, x86_64-linux]
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5.1.0
+      - name: Validate commit input
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: '[[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
       - run: git clean -ffdx
+      - name: Verify checked-out commit
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
       - run: nix build .#packages.x86_64-linux.container-test --print-build-logs
