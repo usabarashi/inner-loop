@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5.1.0
+      - run: git clean -ffdx
       - run: nix develop .#default --command bash -c 'cd mcp-adapter && npm ci && npm test'
 
   test:
@@ -29,6 +30,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5.1.0
+      - run: git clean -ffdx
       - uses: actions/cache@v6.1.0
         with:
           path: |
