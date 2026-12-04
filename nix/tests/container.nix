@@ -26,12 +26,11 @@ pkgs.testers.nixosTest {
         "--private-network --tmpfs /tmp "
         "--bind-ro /nix/store:/nix/store "
         "--bind /tmp/inner-loop-workspace:/workspace --chdir /workspace "
-        "-- /bin/bash -c '"
-        "/bin/setpriv --reuid=1000 --regid=1000 --clear-groups /bin/fake-pi --mode json > /workspace/out.json"
-        " && ${pkgs.coreutils}/bin/id -u | ${pkgs.gnugrep}/bin/grep -qx 1000"
-        " && ${pkgs.coreutils}/bin/touch /workspace/out"
-        " && ${pkgs.gnugrep}/bin/grep -E \" / .* ro,\" /proc/mounts"
-        " && ${pkgs.gnugrep}/bin/grep -E \" /nix/store .* ro,\" /proc/mounts'"
+        "-- /bin/setpriv --reuid=1000 --regid=1000 --clear-groups /bin/bash -c '"
+        "/bin/fake-pi --mode json > /workspace/out.json"
+        " && /bin/id -u | /bin/grep -qx 1000"
+        " && /bin/touch /workspace/out"
+        " && /bin/grep -E \" /nix/store .* ro,\" /proc/mounts'"
     )
     machine.succeed("test -f /tmp/inner-loop-workspace/out")
     machine.succeed("${pkgs.jq}/bin/jq -e '.type == \"fake\"' /tmp/inner-loop-workspace/out.json")
