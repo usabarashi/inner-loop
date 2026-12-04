@@ -15,7 +15,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import InnerLoop.Container.Helper (HelperActions (..))
 import InnerLoop.Types (TaskId, taskIdText)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist)
+import System.Directory (canonicalizePath, doesDirectoryExist)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), makeRelative, splitDirectories)
 import System.IO (Handle)
@@ -97,8 +97,6 @@ startContainer config containers generations tid = mask $ \restore -> do
         Right () -> do
           (restore (maybe (pure ()) id (nspawnBeforeSpawn config)))
             `onException` removeIfGeneration containers containerId generation
-          let runtimeDirectory = nspawnRuntimeRoot config </> containerId
-          createDirectoryIfMissing True (runtimeDirectory </> "host" </> "incoming")
           environment <- minimalEnvironment
           let args =
                 [ "--quiet"
@@ -111,10 +109,6 @@ startContainer config containers generations tid = mask $ \restore -> do
                 , "--private-network"
                 , "--tmpfs"
                 , "/tmp"
-                , "--bind"
-                , runtimeDirectory <> ":/run"
-                , "--bind"
-                , runtimeDirectory </> "host" </> "incoming" <> ":/run/host/incoming"
                 , "--bind-ro"
                 , nspawnStore config <> ":/nix/store"
                 , "--bind"

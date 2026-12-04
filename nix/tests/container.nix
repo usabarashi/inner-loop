@@ -20,12 +20,10 @@ pkgs.testers.nixosTest {
     machine.succeed("test -x ${rootfs}/sw/bin/fake-pi")
     machine.succeed("mkdir -p /tmp/inner-loop-workspace")
     machine.succeed("chown 1000:1000 /tmp/inner-loop-workspace")
-    machine.succeed("mkdir -p /tmp/inner-loop-run/host/incoming /tmp/inner-loop-incoming")
     machine.succeed(
         "systemd-nspawn --quiet --settings=no --uid=1000 "
         "--directory ${rootfs} --read-only "
-        "--private-network --tmpfs /tmp --bind /tmp/inner-loop-run:/run "
-        "--bind /tmp/inner-loop-incoming:/run/host/incoming "
+        "--private-network --tmpfs /tmp "
         "--bind-ro /nix/store:/nix/store "
         "--bind /tmp/inner-loop-workspace:/workspace --chdir /workspace "
         "-- ${pkgs.runtimeShell} -c '"
