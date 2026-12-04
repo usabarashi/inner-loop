@@ -29,6 +29,7 @@ main = do
         , nspawnWorkspaceRoot = workspaceRoot
         , nspawnPiPath = piPath
         , nspawnModel = model
+        , nspawnUser = "1000"
         , nspawnStore = store
         , nspawnBeforeSpawn = Nothing
         , nspawnAfterSpawn = Nothing

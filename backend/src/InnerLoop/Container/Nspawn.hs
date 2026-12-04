@@ -29,6 +29,7 @@ data NspawnConfig = NspawnConfig
   , nspawnWorkspaceRoot :: FilePath
   , nspawnPiPath :: FilePath
   , nspawnModel :: String
+  , nspawnUser :: String
   , nspawnStore :: FilePath
   , nspawnBeforeSpawn :: Maybe (IO ())
   , nspawnAfterSpawn :: Maybe (ProcessHandle -> IO ())
@@ -98,6 +99,9 @@ startContainer config containers generations tid = mask $ \restore -> do
           environment <- minimalEnvironment
           let args =
                 [ "--quiet"
+                , "--settings=no"
+                , "--user"
+                , nspawnUser config
                 , "--directory"
                 , nspawnRootfs config
                 , "--read-only"

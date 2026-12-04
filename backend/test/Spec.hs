@@ -649,6 +649,7 @@ main = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnUser = "1000"
           , nspawnStore = "/nix/store"
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
@@ -661,6 +662,9 @@ main = hspec $ do
         canonicalTask <- canonicalizePath taskDirectory
         lines <$> readFile argsFile `shouldReturn`
           [ "--quiet"
+          , "--settings=no"
+          , "--user"
+          , "1000"
           , "--directory"
           , directory </> "rootfs"
           , "--read-only"
@@ -710,6 +714,7 @@ main = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnUser = "1000"
           , nspawnStore = "/nix/store"
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
@@ -747,6 +752,7 @@ main = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnUser = "1000"
           , nspawnStore = "/nix/store"
           , nspawnBeforeSpawn = Just hook
           , nspawnAfterSpawn = Nothing
@@ -783,6 +789,7 @@ main = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnUser = "1000"
           , nspawnStore = "/nix/store"
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Just hook
@@ -832,6 +839,7 @@ main = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnUser = "1000"
           , nspawnStore = "/nix/store"
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Just hook
