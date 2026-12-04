@@ -23,6 +23,7 @@ import GHC.Conc (ThreadStatus (..), threadStatus)
 import InnerLoop.Config
 import InnerLoop.Container
 import InnerLoop.Container.Helper
+import InnerLoop.Container.Nspawn
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
@@ -629,6 +630,37 @@ main = hspec $ do
         `shouldReturn` ContainerFailed "not_found"
       handleContainerRequest containers actions (StopContainer sampleTaskId)
         `shouldReturn` ContainerFailed "not_found"
+
+  describe "nspawn actions" $ do
+    it "starts, waits, stops, and destroys with fixed arguments" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            argsFile = directory </> "args"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True taskDirectory
+        writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> argsFile <> "\nexit 0\n")
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          }
+        started <- helperStart actions runnerTaskId
+        started `shouldBe` Right "task-2"
+        helperWait actions "task-2" `shouldReturn` Right (0, Nothing)
+        helperWait actions "task-2" `shouldReturn` Right (0, Nothing)
+        helperStop actions "task-2" `shouldReturn` Right ()
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        helperWait actions "task-2" `shouldReturn` Left "not_found"
+        args <- readFile argsFile
+        T.pack args `shouldSatisfy` T.isInfixOf "--private-network"
+        T.pack args `shouldSatisfy` T.isInfixOf "--read-only"
+        T.pack args `shouldSatisfy` T.isInfixOf "/workspace"
+        T.pack args `shouldSatisfy` T.isInfixOf "/sw/bin/fake-pi"
 
   describe "container helper server" $ do
     it "serves requests over a peer-checked Unix socket" $
