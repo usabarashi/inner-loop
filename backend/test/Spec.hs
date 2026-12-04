@@ -964,7 +964,7 @@ main = hspec $ do
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
           }
-        helperStart actions runnerTaskId `shouldThrow` \(_ :: IOException) -> True
+        helperStart actions runnerTaskId `shouldReturn` Left "workspace_exists"
         readFile sentinel `shouldReturn` "keep"
         removeDirectoryRecursive taskDirectory
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"

@@ -1,3 +1,4 @@
+{-# LANGUAGE DeriveDataTypeable #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module InnerLoop.Container.Nspawn
@@ -7,7 +8,7 @@ module InnerLoop.Container.Nspawn
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
-import Control.Exception (IOException, SomeAsyncException, SomeException, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
+import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
 import Data.Map.Strict (Map)
@@ -19,7 +20,7 @@ import System.Directory (canonicalizePath, createDirectory, removeDirectoryRecur
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), makeRelative, splitDirectories)
 import System.IO (Handle)
-import System.Posix.Files (setOwnerAndGroup)
+import System.Posix.Files (setFileMode, setOwnerAndGroup)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CGid, CUid)
 import System.Posix.User (getEffectiveUserID)
@@ -37,6 +38,9 @@ data NspawnConfig = NspawnConfig
   , nspawnAfterSpawn :: Maybe (ProcessHandle -> IO ())
   , nspawnTerminate :: Maybe (ProcessHandle -> IO Bool)
   }
+
+data WorkspaceExists = WorkspaceExists deriving (Show)
+instance Exception WorkspaceExists
 
 data ContainerSlot
   = Reserved Integer
@@ -62,7 +66,7 @@ nspawnActions config = do
   generations <- newIORef 0
   pure
     HelperActions
-      { helperStart = startContainer config containers generations
+      { helperStart = \tid -> catch (startContainer config containers generations tid) (\WorkspaceExists -> pure (Left "workspace_exists"))
       , helperWait = waitContainer containers
       , helperStop = stopContainer config containers
       , helperDestroy = destroyContainer config containers
@@ -185,7 +189,11 @@ startContainer config containers generations tid = mask $ \restore -> do
 prepareWorkspace :: FilePath -> IO Bool
 prepareWorkspace path = do
   uid <- getEffectiveUserID
-  createDirectory path
+  created <- try (createDirectory path) :: IO (Either IOException ())
+  case created of
+    Left _ -> throwIO WorkspaceExists
+    Right () -> pure ()
+  setFileMode path 0o700
   if uid == 0
     then setOwnerAndGroup path workspaceUid workspaceGid `onException` removeDirectoryRecursive path
     else pure ()
