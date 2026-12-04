@@ -26,5 +26,6 @@
         fi
       ''
   }
+  printf '%s\n' '{"type":"fake","ok":true}'
   exit 0
 ''
