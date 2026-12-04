@@ -54,7 +54,7 @@
           container-system =
             self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel;
           container-rootfs = pkgs.runCommand "inner-loop-container-rootfs" { } ''
-            mkdir -p $out/nix/store $out/run $out/tmp $out/var $out/workspace $out/usr
+            mkdir -p $out/nix/store $out/run $out/tmp $out/var $out/workspace $out/usr $out/sys $out/proc $out/dev
             cp -a ${
               self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel
             }/. $out/
