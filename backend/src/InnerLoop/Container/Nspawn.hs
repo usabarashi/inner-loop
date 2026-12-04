@@ -284,17 +284,22 @@ destroyContainer config containers containerId = mask $ \restore -> do
     Right (generation, container) -> do
       result <- try (restore (destroyOwned generation container)) :: IO (Either SomeException (Either String ()))
       case result of
-        Right value -> pure value
+        Right (Right ()) -> do
+          removeIfSame containers containerId generation
+          pure (Right ())
+        Right (Left code) -> do
+          restoreDestroyFailed containers containerId generation container
+          pure (Left code)
         Left err -> do
           restoreDestroyFailed containers containerId generation container
           case fromException err :: Maybe SomeAsyncException of
             Just _ -> throwIO err
-            Nothing -> restoreDestroyFailed containers containerId generation container >> pure (Left "destroy_failed")
+            Nothing -> pure (Left "destroy_failed")
   where
-    destroyOwned generation container = do
+    destroyOwned _generation container = do
       reaped <- terminateHandle config (containerProcess container)
       if not reaped
-        then restoreDestroyFailed containers containerId generation container >> pure (Left "destroy_failed")
+        then pure (Left "destroy_failed")
         else do
           exited <- timeout 2000000 (containerWait container)
           case exited of
@@ -303,10 +308,8 @@ destroyContainer config containers containerId = mask $ \restore -> do
               let workspace = nspawnWorkspaceRoot config </> containerId
               removed <- try (removeDirectoryRecursive workspace) :: IO (Either IOException ())
               case removed of
-                Left err | not (isDoesNotExistError err) -> restoreDestroyFailed containers containerId generation container >> pure (Left "destroy_failed")
-                _ -> do
-                  removeIfSame containers containerId generation
-                  pure (Right ())
+                Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
+                _ -> pure (Right ())
 
 restoreDestroyFailed :: MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO ()
 restoreDestroyFailed containers containerId generation container =
