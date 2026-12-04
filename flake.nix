@@ -53,19 +53,10 @@
           };
           container-system =
             self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel;
-          container-rootfs = pkgs.runCommand "inner-loop-container-rootfs" { } ''
-            mkdir -p $out/nix/store $out/run/host/incoming $out/tmp $out/var $out/workspace $out/usr $out/sys $out/proc $out/dev
-            cp -a ${
-              self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel
-            }/. $out/
-            rm -rf $out/etc
-            mkdir -p $out/etc
-            cp -a ${
-              self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel
-            }/etc/. $out/etc/
-            grep -q '^task:' $out/etc/passwd || echo 'task:x:1000:1000::/workspace:/bin/sh' >> $out/etc/passwd
-            grep -q '^task:' $out/etc/group || echo 'task:x:1000:' >> $out/etc/group
-          '';
+          container-rootfs = import ./nix/container-rootfs.nix {
+            inherit pkgs;
+            fakePi = pkgs.writeShellScriptBin "fake-pi" (import ./nix/fake-pi.nix { });
+          };
         }
       );
 

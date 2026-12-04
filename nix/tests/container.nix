@@ -17,17 +17,17 @@ pkgs.testers.nixosTest {
   };
 
   testScript = ''
-    machine.succeed("test -x ${rootfs}/sw/bin/fake-pi")
+    machine.succeed("test -x ${rootfs}/bin/fake-pi")
     machine.succeed("mkdir -p /tmp/inner-loop-workspace")
     machine.succeed("chown 1000:1000 /tmp/inner-loop-workspace")
     machine.succeed(
         "systemd-nspawn --quiet --settings=no --uid=1000 "
-        "--directory ${rootfs} --read-only "
+        "--directory ${rootfs} --volatile=overlay --as-pid2 "
         "--private-network --tmpfs /tmp "
         "--bind-ro /nix/store:/nix/store "
         "--bind /tmp/inner-loop-workspace:/workspace --chdir /workspace "
-        "-- ${pkgs.runtimeShell} -c '"
-        "/sw/bin/fake-pi --mode json > /workspace/out.json"
+        "-- /bin/bash -c '"
+        "/bin/fake-pi --mode json > /workspace/out.json"
         " && ${pkgs.coreutils}/bin/id -u | ${pkgs.gnugrep}/bin/grep -qx 1000"
         " && ${pkgs.coreutils}/bin/touch /workspace/out"
         " && ${pkgs.gnugrep}/bin/grep -E \" / .* ro,\" /proc/mounts"

@@ -105,7 +105,8 @@ startContainer config containers generations tid = mask $ \restore -> do
                 , nspawnUser config
                 , "--directory"
                 , nspawnRootfs config
-                , "--read-only"
+                , "--volatile=overlay"
+                , "--as-pid2"
                 , "--private-network"
                 , "--tmpfs"
                 , "/tmp"
