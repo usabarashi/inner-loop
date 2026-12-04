@@ -1106,7 +1106,7 @@ main = hspec $ do
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
         createDirectoryIfMissing True workspace
-        writeFile script "#!/bin/sh\ntrap '' TERM\nmkfifo .pipe\ntouch .ready\nexec 3>.pipe\nwhile :; do printf x >&3; sleep 1; done\n"
+        writeFile script "#!/bin/sh\ntrap '' TERM\nsleep 60 &\necho $! > .child-pid\ntouch .ready\nwhile :; do sleep 1; done\n"
         callProcess "chmod" ["755", script]
         handleRef <- newEmptyMVar
         entered <- newEmptyMVar
@@ -1168,10 +1168,6 @@ main = hspec $ do
           (do
             helperStart actions runnerTaskId `shouldReturn` Right "task-2"
             waitForFile (taskDirectory </> ".ready")
-            pipe <- openFile (taskDirectory </> ".pipe") ReadMode
-            writeIORef pipeRef (Just pipe)
-            handshake <- timeout 2000000 (hGetChar pipe)
-            handshake `shouldBe` Just 'x'
             done <- newEmptyMVar
             worker <- forkFinally (helperDestroy actions "task-2") (putMVar done)
             writeIORef workerRef (Just worker)
@@ -1192,14 +1188,8 @@ main = hspec $ do
           Right () -> expectationFailure "injected failure did not propagate"
         errors <- readIORef cleanupErrors
         unless (null errors) (expectationFailure (intercalate "; " (reverse errors)))
-        pipe <- readIORef pipeRef
-        case pipe of
-          Just handle -> do
-            eof <- timeout 10000000 (try (hGetChar handle))
-            case eof of
-              Just (Left err) | isEOFError err -> pure ()
-              other -> expectationFailure ("expected pipe EOF, got " <> show other)
-          Nothing -> expectationFailure "pipe was not opened"
+        childPid <- readFile (taskDirectory </> ".child-pid") >>= readIO
+        waitForProcessGone childPid
         seen <- readMVar handleRef
         case seen of
           Just (handle, Just _) -> do
