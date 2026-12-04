@@ -103,6 +103,7 @@ executable inner-loop-container-helper
   main-is: ContainerHelperMain.hs
   build-depends:
       base
+    , filepath
     , inner-loop-api
   default-language: GHC2021
   ghc-options: -Wall -threaded
