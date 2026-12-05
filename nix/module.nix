@@ -137,6 +137,11 @@ in
         default = null;
         description = "Prepared nspawn root filesystem. Required when the helper is enabled.";
       };
+      workspaceRoot = lib.mkOption {
+        type = lib.types.path;
+        default = "/var/lib/inner-loop-helper";
+        description = "Root-owned parent for task workspaces created by the helper. The API user must not be able to replace it.";
+      };
       store = lib.mkOption {
         type = lib.types.str;
         default = "/nix/store";
@@ -163,6 +168,19 @@ in
       {
         assertion = !cfg.containerHelper.enable || cfg.containerHelper.rootfs != null;
         message = "services.inner-loop.containerHelper.rootfs is required when the helper is enabled.";
+      }
+      {
+        assertion = !cfg.containerHelper.enable || lib.hasPrefix "/" cfg.piPath;
+        message = "services.inner-loop.piPath must be absolute when the container helper is enabled.";
+      }
+      {
+        assertion =
+          !cfg.containerHelper.enable
+          || (
+            !lib.hasPrefix "${cfg.home}/" (toString cfg.containerHelper.workspaceRoot)
+            && !lib.hasPrefix "${cfg.workspaceRoot}/" (toString cfg.containerHelper.workspaceRoot)
+          );
+        message = "services.inner-loop.containerHelper.workspaceRoot must not be under a user-writable directory.";
       }
       {
         assertion =
@@ -194,7 +212,8 @@ in
       "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -"
       "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
     ]
-    ++ lib.optional cfg.containerHelper.enable "d /run/inner-loop 0750 root ${cfg.group} -";
+    ++ lib.optional cfg.containerHelper.enable "d /run/inner-loop 0750 root ${cfg.group} -"
+    ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -";
 
     systemd.services.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
       description = "inner-loop root container helper";
@@ -221,7 +240,7 @@ in
       };
       environment = {
         INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
-        INNER_LOOP_HELPER_WORKSPACE_ROOT = cfg.workspaceRoot;
+        INNER_LOOP_HELPER_WORKSPACE_ROOT = cfg.containerHelper.workspaceRoot;
         INNER_LOOP_HELPER_ROOTFS = toString cfg.containerHelper.rootfs;
         INNER_LOOP_HELPER_PI = cfg.piPath;
         INNER_LOOP_HELPER_MODEL = cfg.model;
