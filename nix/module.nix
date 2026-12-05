@@ -165,8 +165,15 @@ in
         message = "services.inner-loop.containerHelper.rootfs is required when the helper is enabled.";
       }
       {
-        assertion = !cfg.containerHelper.enable || lib.hasPrefix "/run/inner-loop/" cfg.containerHelper.socketPath;
-        message = "services.inner-loop.containerHelper.socketPath must be under /run/inner-loop.";
+        assertion =
+          !cfg.containerHelper.enable
+          || (
+            builtins.dirOf cfg.containerHelper.socketPath == "/run/inner-loop"
+            && builtins.baseNameOf cfg.containerHelper.socketPath != ""
+            && builtins.baseNameOf cfg.containerHelper.socketPath != "."
+            && builtins.baseNameOf cfg.containerHelper.socketPath != ".."
+          );
+        message = "services.inner-loop.containerHelper.socketPath must name one file directly under /run/inner-loop.";
       }
     ];
 
@@ -186,23 +193,33 @@ in
       "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -"
       "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -"
       "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
-      "d /run/inner-loop 0750 root ${cfg.group} -"
-    ];
+    ]
+    ++ lib.optional cfg.containerHelper.enable "d /run/inner-loop 0750 root ${cfg.group} -";
 
     systemd.services.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
       description = "inner-loop root container helper";
       wantedBy = [ "multi-user.target" ];
       after = [ "systemd-tmpfiles-setup.service" ];
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/inner-loop-container-helper";
+        ExecStart = pkgs.writeShellScript "inner-loop-container-helper" ''
+          set -euo pipefail
+          uid="$(${pkgs.coreutils}/bin/id -u -- ${lib.escapeShellArg cfg.user})"
+          gid="$(${pkgs.getent}/bin/getent group ${lib.escapeShellArg cfg.group} | ${pkgs.coreutils}/bin/cut -d: -f3)"
+          case "$uid" in
+            ""|*[!0-9]*) echo "cannot resolve helper user" >&2; exit 1 ;;
+          esac
+          case "$gid" in
+            ""|*[!0-9]*) echo "cannot resolve helper group" >&2; exit 1 ;;
+          esac
+          export INNER_LOOP_HELPER_UID="$uid" INNER_LOOP_HELPER_GID="$gid"
+          exec ${cfg.package}/bin/inner-loop-container-helper
+        '';
         User = "root";
         Group = "root";
         Restart = "on-failure";
       };
       environment = {
         INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
-        INNER_LOOP_HELPER_UID = toString config.ids.uids.${cfg.user};
-        INNER_LOOP_HELPER_GID = toString config.ids.gids.${cfg.group};
         INNER_LOOP_HELPER_WORKSPACE_ROOT = cfg.workspaceRoot;
         INNER_LOOP_HELPER_ROOTFS = toString cfg.containerHelper.rootfs;
         INNER_LOOP_HELPER_PI = cfg.piPath;
