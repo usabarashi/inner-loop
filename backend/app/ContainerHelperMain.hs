@@ -31,6 +31,7 @@ main = do
         , nspawnModel = model
         , nspawnStore = store
         , nspawnSetOwner = Nothing
+        , nspawnRemoveWorkspace = Nothing
         , nspawnBeforeSpawn = Nothing
         , nspawnAfterSpawn = Nothing
         , nspawnTerminate = Nothing

@@ -37,6 +37,7 @@ data NspawnConfig = NspawnConfig
   , nspawnModel :: String
   , nspawnStore :: FilePath
   , nspawnSetOwner :: Maybe (FilePath -> IO ())
+  , nspawnRemoveWorkspace :: Maybe (FilePath -> IO ())
   , nspawnBeforeSpawn :: Maybe (IO ())
   , nspawnAfterSpawn :: Maybe (ProcessHandle -> IO ())
   , nspawnTerminate :: Maybe (ProcessHandle -> IO Bool)
@@ -95,10 +96,12 @@ startContainer config containers generations tid = mask $ \restore -> do
       reserved <- modifyMVar containers $ \current ->
         case Map.lookup containerId current of
           Nothing -> pure (Map.insert containerId (Reserved generation) current, Right ())
-          Just (CleanupPending pendingGeneration pendingContainer) -> pure (current, Left (Just (pendingGeneration, pendingContainer)))
-          Just _ -> pure (current, Left Nothing)
+          Just (CleanupPending pendingGeneration pendingContainer) -> pure (current, Left (Right (Just (pendingGeneration, pendingContainer))))
+          Just (DestroyFailed _ _) -> pure (current, Left (Left "not_ready"))
+          Just _ -> pure (current, Left (Right Nothing))
       case reserved of
-        Left (Just (pendingGeneration, _pendingContainer)) -> do
+        Left (Left code) -> pure (Left code)
+        Left (Right (Just (pendingGeneration, _pendingContainer))) -> do
           claimed <- modifyMVar containers $ \current ->
             case Map.lookup containerId current of
               Just (CleanupPending currentGeneration currentContainer) | currentGeneration == pendingGeneration ->
@@ -114,7 +117,7 @@ startContainer config containers generations tid = mask $ \restore -> do
                   removeDirectoryRecursive pendingWorkspace `finally` removeIfGeneration containers containerId pendingGeneration
                   startContainer config containers generations tid
                 else pure (Left "cleanup_pending")
-        Left Nothing -> pure (Left "already_started")
+        Left (Right Nothing) -> pure (Left "already_started")
         Right () -> do
           prepareWorkspace config directory
             `onException` removeIfGeneration containers containerId generation
@@ -224,6 +227,9 @@ prepareWorkspace config path = do
       Nothing | uid == 0 -> setOwnerAndGroup path workspaceUid workspaceGid
       Nothing -> pure ()
 
+removeWorkspace :: NspawnConfig -> FilePath -> IO ()
+removeWorkspace config path = maybe (removeDirectoryRecursive path) ($ path) (nspawnRemoveWorkspace config)
+
 workspaceDirectory :: NspawnConfig -> String -> IO FilePath
 workspaceDirectory config containerId =
   (</> containerId) <$> canonicalizePath (nspawnWorkspaceRoot config)
@@ -306,7 +312,7 @@ destroyContainer config containers containerId = mask $ \restore -> do
             Nothing -> pure (Left "destroy_failed")
             Just _ -> do
               workspace <- workspaceDirectory config containerId
-              removed <- try (removeDirectoryRecursive workspace) :: IO (Either IOException ())
+              removed <- try (removeWorkspace config workspace) :: IO (Either IOException ())
               case removed of
                 Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
                 _ -> pure (Right ())

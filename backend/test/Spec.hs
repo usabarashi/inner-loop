@@ -652,6 +652,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
+          , nspawnRemoveWorkspace = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
@@ -719,6 +720,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
+          , nspawnRemoveWorkspace = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
@@ -756,6 +758,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
+          , nspawnRemoveWorkspace = Nothing
           , nspawnBeforeSpawn = Just hook
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
@@ -793,6 +796,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
+          , nspawnRemoveWorkspace = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Just hook
           , nspawnTerminate = Nothing
@@ -843,6 +847,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
+          , nspawnRemoveWorkspace = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Just hook
           , nspawnTerminate = Just $ \handle -> do
@@ -967,6 +972,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
+          , nspawnRemoveWorkspace = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
@@ -991,6 +997,7 @@ main = hspec $ do
                 , nspawnModel = "test/model"
                 , nspawnStore = "/nix/store"
                 , nspawnSetOwner = hook
+                , nspawnRemoveWorkspace = Nothing
                 , nspawnBeforeSpawn = Nothing
                 , nspawnAfterSpawn = Nothing
                 , nspawnTerminate = Nothing
@@ -1048,6 +1055,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
+          , nspawnRemoveWorkspace = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Just $ \handle -> do
               putMVar handleRef (Just (handle, Nothing))
@@ -1145,6 +1153,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
+          , nspawnRemoveWorkspace = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Just $ \handle -> do
               putMVar handleRef (Just (handle, Nothing))
@@ -1214,6 +1223,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
+          , nspawnRemoveWorkspace = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Just $ \handle -> do
@@ -1228,11 +1238,50 @@ main = hspec $ do
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperDestroy actions "task-2" `shouldReturn` Left "destroy_failed"
-        helperStart actions runnerTaskId `shouldReturn` Left "already_started"
+        helperStart actions runnerTaskId `shouldReturn` Left "not_ready"
         writeIORef allow True
         result <- timeout 3000000 (helperDestroy actions "task-2")
         result `shouldBe` Just (Right ())
         doesDirectoryExist taskDirectory `shouldReturn` False
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+
+    it "keeps the reservation when workspace removal fails" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
+        callProcess "chmod" ["755", script]
+        removeCalls <- newIORef (0 :: Int)
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnSetOwner = Nothing
+          , nspawnRemoveWorkspace = Just $ \path -> do
+              attempt <- atomicModifyIORef' removeCalls (\value -> (value + 1, value))
+              if attempt == 0 then ioError (userError "remove failed") else removeDirectoryRecursive path
+          , nspawnBeforeSpawn = Nothing
+          , nspawnAfterSpawn = Nothing
+          , nspawnTerminate = Just $ \handle -> do
+              pid <- getPid handle
+              case pid of
+                Just value -> signalProcess sigKILL (negate value)
+                Nothing -> pure ()
+              pure True
+          }
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        waitForFile (taskDirectory </> ".ready")
+        helperDestroy actions "task-2" `shouldReturn` Left "destroy_failed"
+        helperStart actions runnerTaskId `shouldReturn` Left "not_ready"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
 
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
@@ -1253,6 +1302,7 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
           , nspawnSetOwner = Nothing
+          , nspawnRemoveWorkspace = Nothing
           , nspawnBeforeSpawn = Nothing
           , nspawnAfterSpawn = Nothing
           , nspawnTerminate = Nothing
