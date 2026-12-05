@@ -110,7 +110,8 @@ startContainer config containers generations tid = mask $ \restore -> do
               reaped <- runCleanup config containers containerId pendingGeneration currentContainer
               if reaped
                 then do
-                  workspaceDirectory config (T.unpack (taskIdText tid)) >>= removeDirectoryRecursive
+                  pendingWorkspace <- workspaceDirectory config (T.unpack (taskIdText tid))
+                  removeDirectoryRecursive pendingWorkspace `finally` removeIfGeneration containers containerId pendingGeneration
                   startContainer config containers generations tid
                 else pure (Left "cleanup_pending")
         Left Nothing -> pure (Left "already_started")
@@ -169,7 +170,7 @@ startContainer config containers generations tid = mask $ \restore -> do
                   cleanupStart = do
                     setCleaning containers containerId generation container
                     reaped <- runCleanup config containers containerId generation container
-                    if reaped then removeDirectoryRecursive directory else pure ()
+                    if reaped then (removeDirectoryRecursive directory `finally` removeIfGeneration containers containerId generation) else pure ()
               (do
                  maybe (pure ()) (\hook -> hook handle) (nspawnAfterSpawn config)
                  published <- modifyMVar containers $ \current ->
@@ -184,7 +185,9 @@ startContainer config containers generations tid = mask $ \restore -> do
                      claimCleanup containers containerId generation cleanedContainer
                      reaped <- runCleanup config containers containerId generation cleanedContainer
                      if reaped
-                       then removeDirectoryRecursive directory >> pure (Left "already_started")
+                       then do
+                         removeDirectoryRecursive directory `finally` removeIfGeneration containers containerId generation
+                         pure (Left "already_started")
                        else pure (Left "start_failed")
                 )
                 `onException` cleanupStart
@@ -338,7 +341,7 @@ runCleanup :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> Integ
 runCleanup config containers containerId generation container = do
   result <- try (terminateHandle config (containerProcess container)) :: IO (Either SomeException Bool)
   case result of
-    Right True -> removeIfGeneration containers containerId generation >> pure True
+    Right True -> pure True
     Right False -> setCleanupPending containers containerId generation container >> pure False
     Left err | Just (_ :: SomeAsyncException) <- fromException err -> do
       setCleanupPending containers containerId generation container
