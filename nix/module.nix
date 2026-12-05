@@ -286,7 +286,8 @@ in
     systemd.services.inner-loop = {
       description = "inner-loop task API";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ];
+      after = [ "network.target" ] ++ lib.optional cfg.containerHelper.enable "inner-loop-container-helper.socket";
+      requires = lib.optional cfg.containerHelper.enable "inner-loop-container-helper.socket";
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/inner-loop-server";
         User = cfg.user;

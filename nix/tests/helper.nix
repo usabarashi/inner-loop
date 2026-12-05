@@ -62,7 +62,14 @@ pkgs.testers.nixosTest {
         "| ${pkgs.socat}/bin/socat - UNIX-CONNECT:/run/inner-loop/helper.sock'"
     )
     response = __import__("json").loads(accepted)
-    assert (response["op"], response.get("message")) in {("started", None), ("failed", "start_failed")}, response
+    assert (response["op"], response.get("message")) == ("started", None), response
     assert machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip() == socket_inode
+
+    destroyed = machine.succeed(
+        "su -s ${pkgs.bash}/bin/bash inner-loop -c "
+        "'printf "%s\n" "{\"op\":\"destroy\",\"task_id\":\"task-1\"}" "
+        "| ${pkgs.socat}/bin/socat - UNIX-CONNECT:/run/inner-loop/helper.sock'"
+    )
+    assert __import__("json").loads(destroyed)["op"] == "destroyed", destroyed
   '';
 }
