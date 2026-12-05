@@ -19,8 +19,10 @@ pkgs.testers.nixosTest {
   };
 
   testScript = ''
-    machine.wait_for_unit("inner-loop-container-helper.service")
+    machine.wait_for_unit("inner-loop-container-helper.socket")
+    assert machine.succeed("systemctl show -p ActiveState --value inner-loop-container-helper.service").strip() == "inactive"
     machine.wait_for_file("/run/inner-loop/helper.sock")
+    socket_inode = machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip()
     machine.succeed("mkdir -p /srv/inner-loop-untrusted/workspace")
     machine.succeed("chmod 0755 /srv/inner-loop-untrusted/workspace")
     machine.succeed("chmod 0777 /srv/inner-loop-untrusted")
@@ -30,6 +32,7 @@ pkgs.testers.nixosTest {
         "'printf \"%s\\n\" \"{\\\"op\\\":\\\"start\\\",\\\"task_id\\\":\\\"task-1\\\"}\" "
         "| ${pkgs.socat}/bin/socat - UNIX-CONNECT:/run/inner-loop/helper.sock'"
     )
+    machine.wait_for_unit("inner-loop-container-helper.service")
     response = __import__("json").loads(rejected)
     assert response["op"] == "failed", response
     assert response["message"] == "workspace_ownership_failed", response
@@ -42,5 +45,6 @@ pkgs.testers.nixosTest {
     )
     response = __import__("json").loads(accepted)
     assert (response["op"], response.get("message")) in {("started", None), ("failed", "start_failed")}, response
+    assert machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip() == socket_inode
   '';
 }

@@ -37,8 +37,8 @@ import System.Directory (removeFile)
 import System.FilePath (isAbsolute, splitDirectories, takeDirectory)
 import System.IO.Error (isDoesNotExistError, isResourceVanishedError)
 import System.Posix.Files (fileMode, fileOwner, getFileStatus, setFileCreationMask, setFileMode, setOwnerAndGroup)
-import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
-import System.Posix.Types (CGid, CUid)
+import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat), OpenMode (ReadWrite), closeFd, defaultFileFlags, dupTo, openFd, setLock)
+import System.Posix.Types (CGid, CUid, Fd (..))
 import System.IO (SeekMode (AbsoluteSeek))
 import System.Timeout (timeout)
 
@@ -89,6 +89,7 @@ data HelperConfig = HelperConfig
   , helperRequireProtectedDirectory :: Bool
   , helperMaxConnections :: Int
   , helperRequestTimeoutMicros :: Int
+  , helperListeningFd :: Maybe Int
   , helperActions :: HelperActions
   }
 
@@ -222,16 +223,28 @@ deleteState containers tid expected =
 serveContainerHelper :: HelperConfig -> IO ()
 serveContainerHelper config = do
   checkProtectedDirectory config
-  withStartupLock (helperSocketPath config <> ".lock") $ do
-    prepareSocketPath config
-    bracket (socket AF_UNIX Stream defaultProtocol) close $ \listener ->
-      bracket
-        (bindSocket config listener)
-        (const (removeSocket (helperSocketPath config)))
-        (\() -> do
-           protectSocketPath config
-           listen listener (max 1 (helperMaxConnections config + 1))
-           serveLoop config listener)
+  case helperListeningFd config of
+    Just fd ->
+      bracket (socket AF_UNIX Stream defaultProtocol) close $ \listener -> do
+        targetFd <- fdSocket listener
+        let target = Fd targetFd
+        when (target /= Fd (fromIntegral fd)) $ do
+          _ <- dupTo (Fd (fromIntegral fd)) target
+          closeFd (Fd (fromIntegral fd))
+        setNonBlockIfNeeded targetFd
+        setCloseOnExecIfNeeded targetFd
+        serveLoop config listener
+    Nothing ->
+      withStartupLock (helperSocketPath config <> ".lock") $ do
+        prepareSocketPath config
+        bracket (socket AF_UNIX Stream defaultProtocol) close $ \listener ->
+          bracket
+            (bindSocket config listener)
+            (const (removeSocket (helperSocketPath config)))
+            (\() -> do
+               protectSocketPath config
+               listen listener (max 1 (helperMaxConnections config + 1))
+               serveLoop config listener)
 
 bindSocket :: HelperConfig -> Socket -> IO ()
 bindSocket config listener =

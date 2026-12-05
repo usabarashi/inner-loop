@@ -237,10 +237,22 @@ in
     ++ lib.optional cfg.containerHelper.enable "d /run/inner-loop 0750 root ${cfg.group} -"
     ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -";
 
+    systemd.sockets.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
+      description = "inner-loop container helper socket";
+      wantedBy = [ "sockets.target" ];
+      listenStreams = [ cfg.containerHelper.socketPath ];
+      socketConfig = {
+        SocketMode = "0660";
+        SocketUser = "root";
+        SocketGroup = cfg.group;
+        RemoveOnStop = true;
+      };
+    };
+
     systemd.services.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
       description = "inner-loop root container helper";
-      wantedBy = [ "multi-user.target" ];
       after = [ "systemd-tmpfiles-setup.service" ];
+      sockets = [ "inner-loop-container-helper.socket" ];
       # nspawn sets up mounts and namespaces; validate any systemd sandboxing changes in a Linux VM.
       serviceConfig = {
         ExecStart = pkgs.writeShellScript "inner-loop-container-helper" ''
@@ -262,6 +274,7 @@ in
       };
       environment = {
         INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
+        INNER_LOOP_HELPER_LISTEN_FD = "3";
         INNER_LOOP_HELPER_WORKSPACE_ROOT = cfg.containerHelper.workspaceRoot;
         INNER_LOOP_HELPER_ROOTFS = toString cfg.containerHelper.rootfs;
         INNER_LOOP_HELPER_PI = cfg.piPath;

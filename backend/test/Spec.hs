@@ -1348,6 +1348,8 @@ main = hspec $ do
                   , helperRequireProtectedDirectory = False
                   , helperMaxConnections = 16
                   , helperRequestTimeoutMicros = 2000000
+                  , helperListeningFd = Nothing
+
                   , helperActions = actions
                   }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1386,6 +1388,8 @@ main = hspec $ do
                   , helperRequireProtectedDirectory = False
                   , helperMaxConnections = 16
                   , helperRequestTimeoutMicros = 2000000
+                  , helperListeningFd = Nothing
+
                   , helperActions = actions
                   }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1424,6 +1428,8 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
+
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1465,6 +1471,7 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = True
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
                 , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ()))
                 }
         serveContainerHelper config `shouldThrow` (\(_ :: IOException) -> True)
@@ -1490,6 +1497,8 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
+
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1515,6 +1524,8 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
+
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1540,6 +1551,8 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 100000
+                , helperListeningFd = Nothing
+
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1564,6 +1577,8 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 1
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
+
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1603,6 +1618,7 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 1
                 , helperRequestTimeoutMicros = 100000
+                , helperListeningFd = Nothing
                 , helperActions = waiting
                 }
             requestOn request = do
@@ -1644,6 +1660,7 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 1
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
                 , helperActions = slowStart
                 }
             withServer cfg action =

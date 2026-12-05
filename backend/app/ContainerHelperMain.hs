@@ -21,6 +21,7 @@ main = do
   model <- readModelEnv "INNER_LOOP_HELPER_MODEL"
   store <- readPathEnv "INNER_LOOP_HELPER_STORE"
   timeoutSeconds <- readTimeoutEnv "INNER_LOOP_HELPER_TIMEOUT_SECONDS"
+  listeningFd <- readOptionalIdEnv "INNER_LOOP_HELPER_LISTEN_FD"
   actions <-
     nspawnActions
       NspawnConfig
@@ -40,6 +41,7 @@ main = do
       , helperRequireProtectedDirectory = True
       , helperMaxConnections = 16
       , helperRequestTimeoutMicros = timeoutSeconds * 1000000
+      , helperListeningFd = listeningFd
       , helperActions = actions
       }
 
@@ -61,6 +63,13 @@ readIdEnv :: String -> IO CUInt
 readIdEnv name = do
   raw <- readStringEnv name
   either (\message -> die (name <> ": " <> message)) pure (parseId raw)
+
+readOptionalIdEnv :: String -> IO (Maybe Int)
+readOptionalIdEnv name = do
+  raw <- lookupEnv name
+  case raw of
+    Nothing -> pure Nothing
+    Just value -> either (\message -> die (name <> ": " <> message)) (pure . Just . fromIntegral) (parseId value)
 
 readTimeoutEnv :: String -> IO Int
 readTimeoutEnv name = do
