@@ -25,6 +25,7 @@ import InnerLoop.Config
 import InnerLoop.Container
 import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
+import qualified InnerLoop.Container.State as State
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
@@ -1301,6 +1302,25 @@ main = hspec $ do
         doesDirectoryExist (workspace </> "task-2") `shouldReturn` False
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
+
+  describe "launch state" $ do
+    it "round trips a launch record" $
+      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+        createDirectoryIfMissing True (directory </> "state")
+        let path = State.statePath directory "task-1"
+            record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+        State.writeLaunchRecord path record
+        State.readLaunchRecord path `shouldReturn` Right record
+
+    it "replaces a record atomically" $
+      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+        createDirectoryIfMissing True (directory </> "state")
+        let path = State.statePath directory "task-1"
+            first = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+            second = first { State.launchPhase = State.Running, State.launchInvocation = Just "abc" }
+        State.writeLaunchRecord path first
+        State.writeLaunchRecord path second
+        State.readLaunchRecord path `shouldReturn` Right second
 
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
