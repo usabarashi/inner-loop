@@ -11,7 +11,6 @@ import Data.List (find, isSuffixOf, stripPrefix)
 import Data.Maybe (mapMaybe)
 import System.Exit (ExitCode (..))
 import System.Process (readProcessWithExitCode)
-import System.Timeout (timeout)
 import InnerLoop.Container.State (UnitSnapshot (..))
 
 unitRunnerArgs :: String -> Integer -> [String] -> [String]
@@ -28,19 +27,17 @@ unitRunnerArgs unit generation command =
 
 stopUnit :: String -> IO (Either String ())
 stopUnit unit = do
-  result <- timeout 5000000 (readProcessWithExitCode "systemctl" ["stop", scopeUnit unit] "")
-  pure $ case result of
-    Nothing -> Left "systemctl stop timed out"
-    Just (ExitSuccess, _, _) -> Right ()
-    Just (ExitFailure _, _, err) -> Left err
+  (code, _, err) <- readProcessWithExitCode "timeout" ["10", "systemctl", "stop", scopeUnit unit] ""
+  pure $ case code of
+    ExitSuccess -> Right ()
+    ExitFailure _ -> Left err
 
 readUnitSnapshot :: String -> IO (Either String UnitSnapshot)
 readUnitSnapshot unit = do
-  result <- timeout 1000000 (readProcessWithExitCode "systemctl" ["show", "--no-pager", scopeUnit unit] "")
-  pure $ case result of
-    Nothing -> Left "systemctl show timed out"
-    Just (ExitSuccess, output, _) -> parseUnitShow output
-    Just (ExitFailure _, _, err) -> Left err
+  (code, output, err) <- readProcessWithExitCode "timeout" ["1", "systemctl", "show", "--no-pager", scopeUnit unit] ""
+  pure $ case code of
+    ExitSuccess -> parseUnitShow output
+    ExitFailure _ -> Left err
 
 scopeUnit :: String -> String
 scopeUnit unit
