@@ -125,6 +125,29 @@ in
       default = [ ];
       description = "Additional host:port values for the HTTP Host allowlist.";
     };
+    containerHelper = {
+      enable = lib.mkEnableOption "the root container helper";
+      socketPath = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/inner-loop/helper.sock";
+        description = "Unix socket used by the API to reach the root container helper.";
+      };
+      rootfs = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = "Prepared nspawn root filesystem. Required when the helper is enabled.";
+      };
+      store = lib.mkOption {
+        type = lib.types.str;
+        default = "/nix/store";
+        description = "Host store bound read-only into the container.";
+      };
+      timeoutSeconds = lib.mkOption {
+        type = lib.types.ints.between 1 3600;
+        default = 30;
+        description = "Per-request helper deadline in seconds.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -136,6 +159,14 @@ in
       {
         assertion = loopbackHost || cfg.allowedHosts != [ ];
         message = "A non-loopback API address requires services.inner-loop.allowedHosts.";
+      }
+      {
+        assertion = !cfg.containerHelper.enable || cfg.containerHelper.rootfs != null;
+        message = "services.inner-loop.containerHelper.rootfs is required when the helper is enabled.";
+      }
+      {
+        assertion = !cfg.containerHelper.enable || lib.hasPrefix "/run/inner-loop/" cfg.containerHelper.socketPath;
+        message = "services.inner-loop.containerHelper.socketPath must be under /run/inner-loop.";
       }
     ];
 
@@ -155,7 +186,31 @@ in
       "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -"
       "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -"
       "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
+      "d /run/inner-loop 0750 root ${cfg.group} -"
     ];
+
+    systemd.services.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
+      description = "inner-loop root container helper";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "systemd-tmpfiles-setup.service" ];
+      serviceConfig = {
+        ExecStart = "${cfg.package}/bin/inner-loop-container-helper";
+        User = "root";
+        Group = "root";
+        Restart = "on-failure";
+      };
+      environment = {
+        INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
+        INNER_LOOP_HELPER_UID = toString config.ids.uids.${cfg.user};
+        INNER_LOOP_HELPER_GID = toString config.ids.gids.${cfg.group};
+        INNER_LOOP_HELPER_WORKSPACE_ROOT = cfg.workspaceRoot;
+        INNER_LOOP_HELPER_ROOTFS = toString cfg.containerHelper.rootfs;
+        INNER_LOOP_HELPER_PI = cfg.piPath;
+        INNER_LOOP_HELPER_MODEL = cfg.model;
+        INNER_LOOP_HELPER_STORE = cfg.containerHelper.store;
+        INNER_LOOP_HELPER_TIMEOUT_SECONDS = toString cfg.containerHelper.timeoutSeconds;
+      };
+    };
 
     systemd.services.inner-loop = {
       description = "inner-loop task API";
@@ -195,6 +250,9 @@ in
         INNER_LOOP_MAX_CONCURRENCY = toString cfg.max_concurrency;
         INNER_LOOP_TIMEOUT_SECONDS = toString cfg.timeout;
         INNER_LOOP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
+      }
+      // lib.optionalAttrs cfg.containerHelper.enable {
+        INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
       }
       // lib.optionalAttrs (cfg.agentGhOpRef != null) {
         AGENT_GH_OP_REF = cfg.agentGhOpRef;
