@@ -20,7 +20,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import InnerLoop.Container.Helper (HelperActions (..))
 import InnerLoop.Types (TaskId, taskIdText)
-import System.Directory (removeDirectory, removeDirectoryRecursive)
+import System.Directory (canonicalizePath, removeDirectory, removeDirectoryRecursive)
 import qualified System.Posix.Directory as Posix
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory)
@@ -89,9 +89,11 @@ nspawnActions config = do
   generations <- newIORef 0
   pure
     HelperActions
-      { helperStart = \tid -> catch (startContainer config containers generations tid) (\WorkspaceExists -> pure (Left "workspace_exists"))
-            `catch` (\WorkspaceCreateFailed -> pure (Left "workspace_create_failed"))
-            `catch` (\WorkspaceOwnershipFailed -> pure (Left "workspace_ownership_failed"))
+      { helperStart = \tid ->
+          ( (startContainer config containers generations tid `catch` \WorkspaceExists -> pure (Left "workspace_exists"))
+              `catch` \WorkspaceCreateFailed -> pure (Left "workspace_create_failed")
+          )
+            `catch` \WorkspaceOwnershipFailed -> pure (Left "workspace_ownership_failed")
       , helperWait = waitContainer containers
       , helperStop = stopContainer config containers
       , helperDestroy = destroyContainer config containers
@@ -249,16 +251,23 @@ removeWorkspace config path = maybe (removeDirectoryRecursive path) ($ path) (ho
 
 requireRootOwnedParent :: FilePath -> IO ()
 requireRootOwnedParent path = do
-  when (not (isAbsolute path)) (throwIO WorkspaceOwnershipFailed)
-  forM_ (scanl1 (</>) (splitDirectories (takeDirectory path))) $ \directory -> do
-    status <- getSymbolicLinkStatus directory
-    when
-      ( isSymbolicLink status
-          || not (isDirectory status)
-          || fileOwner status /= 0
-          || fileMode status .&. 0o022 /= 0
-      )
-      (throwIO WorkspaceOwnershipFailed)
+  result <- try (checkParent path) :: IO (Either IOException ())
+  either (const (throwIO WorkspaceOwnershipFailed)) pure result
+  where
+    checkParent target = do
+      when (not (isAbsolute target)) (ioError (userError "workspace path is relative"))
+      let parent = takeDirectory target
+      resolvedParent <- canonicalizePath parent
+      when (resolvedParent /= parent) (ioError (userError "workspace parent is a symlink"))
+      forM_ (scanl1 (</>) (splitDirectories parent)) $ \directory -> do
+        status <- getSymbolicLinkStatus directory
+        when
+          ( isSymbolicLink status
+              || not (isDirectory status)
+              || fileOwner status /= 0
+              || fileMode status .&. 0o022 /= 0
+          )
+          (ioError (userError "workspace parent is not root-owned"))
 
 workspaceDirectory :: NspawnConfig -> String -> IO FilePath
 workspaceDirectory config containerId = pure (nspawnWorkspaceRoot config </> containerId)
