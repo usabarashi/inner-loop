@@ -1317,6 +1317,15 @@ main = hspec $ do
       State.launchUnitName "Task-1" 7 `shouldBe` Nothing
       State.launchUnitName "task-1" 0 `shouldBe` Nothing
 
+    it "lists only state files" $
+      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+        createDirectoryIfMissing True (directory </> "state")
+        let first = State.LaunchRecord "task-1" "task-1" 1 State.Creating "inner-loop-task-1-1" Nothing
+        State.writeLaunchRecord (State.statePath directory "task-1") first
+        writeFile (directory </> "state" </> "ignored.txt") "x"
+        records <- State.listLaunchRecords directory
+        map (either (const Nothing) (Just . T.unpack . State.launchTaskId) . snd) records `shouldBe` [Just "task-1"]
+
     it "reports corrupt state instead of inventing a launch" $
       withSystemTempDirectory "inner-loop-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")

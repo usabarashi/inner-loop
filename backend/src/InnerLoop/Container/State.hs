@@ -8,6 +8,7 @@ module InnerLoop.Container.State
   , statePath
   , writeLaunchRecord
   , readLaunchRecord
+  , listLaunchRecords
   , removeLaunchRecord
   , UnitSnapshot (..)
   , LaunchDecision (..)
@@ -21,8 +22,8 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text, unpack)
 import GHC.Generics (Generic)
 import qualified System.Directory as Directory
-import System.Directory (renameFile)
-import System.FilePath ((</>))
+import System.Directory (doesDirectoryExist, listDirectory, renameFile)
+import System.FilePath ((</>), takeExtension)
 import System.IO (IOMode (WriteMode), hClose, hFlush, openBinaryFile)
 
 
@@ -74,6 +75,21 @@ launchUnitName taskId generation
   | otherwise = Just ("inner-loop-" <> unpack taskId <> "-" <> show generation)
   where
     valid c = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+
+listLaunchRecords :: FilePath -> IO [(FilePath, Either String LaunchRecord)]
+listLaunchRecords root = do
+  let directory = root </> "state"
+  present <- doesDirectoryExist directory
+  if not present
+    then pure []
+    else do
+      entries <- listDirectory directory
+      mapM
+        (\entry -> do
+           let path = directory </> entry
+           record <- readLaunchRecord path
+           pure (path, record))
+        [entry | entry <- entries, takeExtension entry == ".json"]
 
 statePath :: FilePath -> Text -> FilePath
 statePath root taskId = root </> "state" </> unpack taskId <> ".json"
