@@ -160,25 +160,37 @@ handleContainerRequest containers actions request =
           Stopping containerId -> waitFor containerId
           Stopped containerId -> waitFor containerId
           _ -> pure (ContainerFailed "not_ready")
-        Nothing -> pure (ContainerFailed "not_found")
+        Nothing -> do
+          result <- safeAction (helperWait actions (T.unpack (taskIdText tid)))
+          pure $ case result of
+            Left (ActionRejected "not_ready") -> ContainerFailed "not_ready"
+            _ -> ContainerFailed "not_found"
     StopContainer tid -> do
-      transition <- modifyMVar containers $ \current ->
-        case Map.lookup tid current of
-          Nothing -> pure (current, Left (Nothing, "not_found"))
-          Just (Running containerId) -> pure (Map.insert tid (Stopping containerId) current, Right (Running containerId, containerId))
-          Just _ -> pure (current, Left (Nothing, "not_ready"))
-      case transition of
-        Left (_, code) -> pure (ContainerFailed code)
-        Right (previous, containerId) -> do
-          result <- safeAction (helperStop actions containerId)
-          case result of
-            Left (ActionRejected _) -> do
-              revertState containers tid (Stopping containerId) previous
-              pure (ContainerFailed "stop_failed")
-            Left ActionThrew -> pure (ContainerFailed "stop_failed")
-            Right () -> do
-              setState containers tid (Stopping containerId) (Stopped containerId)
-              pure ContainerStopped
+      known <- Map.member tid <$> readMVar containers
+      if not known
+        then do
+          result <- safeAction (helperStop actions (T.unpack (taskIdText tid)))
+          pure $ case result of
+            Left (ActionRejected "not_ready") -> ContainerFailed "not_ready"
+            _ -> ContainerFailed "not_found"
+        else do
+          transition <- modifyMVar containers $ \current ->
+            case Map.lookup tid current of
+              Nothing -> pure (current, Left (Nothing, "not_found"))
+              Just (Running containerId) -> pure (Map.insert tid (Stopping containerId) current, Right (Running containerId, containerId))
+              Just _ -> pure (current, Left (Nothing, "not_ready"))
+          case transition of
+            Left (_, code) -> pure (ContainerFailed code)
+            Right (previous, containerId) -> do
+              result <- safeAction (helperStop actions containerId)
+              case result of
+                Left (ActionRejected _) -> do
+                  revertState containers tid (Stopping containerId) previous
+                  pure (ContainerFailed "stop_failed")
+                Left ActionThrew -> pure (ContainerFailed "stop_failed")
+                Right () -> do
+                  setState containers tid (Stopping containerId) (Stopped containerId)
+                  pure ContainerStopped
     DestroyContainer tid -> do
       known <- Map.member tid <$> readMVar containers
       if not known
