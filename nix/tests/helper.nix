@@ -43,7 +43,8 @@ pkgs.testers.nixosTest {
             "su -s ${pkgs.bash}/bin/bash inner-loop -c " + shlex.quote(command)
         )
 
-    machine.wait_for_unit("inner-loop-container-helper.service")
+    machine.wait_for_unit("inner-loop-container-helper.socket")
+    assert machine.succeed("systemctl show -p ActiveState --value inner-loop-container-helper.service").strip() == "inactive"
     machine.wait_for_file("/run/inner-loop/helper.sock")
     socket_inode = machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip()
 
@@ -68,11 +69,16 @@ pkgs.testers.nixosTest {
     assert response["op"] == "failed", response
     assert response["message"] == "workspace_ownership_failed", response
 
+    machine.wait_for_unit("inner-loop-container-helper.service")
     machine.succeed("chmod 0755 /srv/inner-loop-untrusted")
     response = json.loads(request("start", "task-1"))
     assert (response["op"], response.get("message")) == ("started", None), response
     assert machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip() == socket_inode
 
+
+    machine.succeed("test -f /srv/inner-loop-untrusted/workspace/state/task-1.json")
+    machine.succeed("systemctl restart inner-loop-container-helper.service")
+    machine.succeed("test -f /srv/inner-loop-untrusted/workspace/state/task-1.json")
 
     response = json.loads(request("destroy", "task-1"))
     assert response["op"] == "destroyed", response

@@ -27,10 +27,11 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Map.Strict (Map)
+import qualified Data.Text as T
 import qualified Data.Map.Strict as Map
 import Foreign.C.Types (CUInt)
 import InnerLoop.Container
-import InnerLoop.Types (TaskId)
+import InnerLoop.Types (TaskId, taskIdText)
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory (removeFile)
@@ -179,24 +180,32 @@ handleContainerRequest containers actions request =
               setState containers tid (Stopping containerId) (Stopped containerId)
               pure ContainerStopped
     DestroyContainer tid -> do
-      transition <- modifyMVar containers $ \current ->
-        case Map.lookup tid current of
-          Nothing -> pure (current, Left (Nothing, "not_found"))
-          Just state@(Running containerId) -> pure (Map.insert tid (Destroying containerId) current, Right (state, containerId))
-          Just state@(Stopped containerId) -> pure (Map.insert tid (Destroying containerId) current, Right (state, containerId))
-          Just _ -> pure (current, Left (Nothing, "not_ready"))
-      case transition of
-        Left (_, code) -> pure (ContainerFailed code)
-        Right (previous, containerId) -> do
-          result <- safeAction (helperDestroy actions containerId)
-          case result of
-            Left (ActionRejected _) -> do
-              revertState containers tid (Destroying containerId) previous
-              pure (ContainerFailed "destroy_failed")
-            Left ActionThrew -> pure (ContainerFailed "destroy_failed")
-            Right () -> do
-              deleteState containers tid (Destroying containerId)
-              pure ContainerDestroyed
+      known <- Map.member tid <$> readMVar containers
+      if not known
+        then do
+          result <- safeAction (helperDestroy actions (T.unpack (taskIdText tid)))
+          pure $ case result of
+            Right () -> ContainerDestroyed
+            Left _ -> ContainerFailed "destroy_failed"
+        else do
+          transition <- modifyMVar containers $ \current ->
+            case Map.lookup tid current of
+              Nothing -> pure (current, Left (Nothing, "not_found"))
+              Just state@(Running containerId) -> pure (Map.insert tid (Destroying containerId) current, Right (state, containerId))
+              Just state@(Stopped containerId) -> pure (Map.insert tid (Destroying containerId) current, Right (state, containerId))
+              Just _ -> pure (current, Left (Nothing, "not_ready"))
+          case transition of
+            Left (_, code) -> pure (ContainerFailed code)
+            Right (previous, containerId) -> do
+              result <- safeAction (helperDestroy actions containerId)
+              case result of
+                Left (ActionRejected _) -> do
+                  revertState containers tid (Destroying containerId) previous
+                  pure (ContainerFailed "destroy_failed")
+                Left ActionThrew -> pure (ContainerFailed "destroy_failed")
+                Right () -> do
+                  deleteState containers tid (Destroying containerId)
+                  pure ContainerDestroyed
   where
     finishStart tid response = do
       deleteState containers tid Starting

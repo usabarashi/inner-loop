@@ -36,7 +36,7 @@ main = do
         , nspawnPiPath = piPath
         , nspawnModel = model
         , nspawnStore = store
-        , nspawnHooks = defaultNspawnHooks
+        , nspawnHooks = defaultNspawnHooks { hookSystemd = True }
         }
   serveContainerHelper
     HelperConfig
