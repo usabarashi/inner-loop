@@ -252,7 +252,6 @@ in
     systemd.services.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
       description = "inner-loop root container helper";
       after = [ "systemd-tmpfiles-setup.service" ];
-      sockets = [ "inner-loop-container-helper.socket" ];
       # nspawn sets up mounts and namespaces; validate any systemd sandboxing changes in a Linux VM.
       serviceConfig = {
         ExecStart = pkgs.writeShellScript "inner-loop-container-helper" ''
