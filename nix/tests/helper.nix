@@ -23,6 +23,22 @@ pkgs.testers.nixosTest {
     assert machine.succeed("systemctl show -p ActiveState --value inner-loop-container-helper.service").strip() == "inactive"
     machine.wait_for_file("/run/inner-loop/helper.sock")
     socket_inode = machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip()
+    machine.succeed("mkdir -p /srv/safe-workspace")
+    machine.succeed("chmod 0755 /srv/safe-workspace")
+    machine.succeed("rm -rf /srv/inner-loop-untrusted/workspace")
+    machine.succeed("ln -s /srv/safe-workspace /srv/inner-loop-untrusted/workspace")
+    machine.succeed("chmod 0755 /srv/inner-loop-untrusted")
+
+    symlinked = machine.succeed(
+        "su -s ${pkgs.bash}/bin/bash inner-loop -c "
+        "'printf \"%s\\n\" \"{\\\"op\\\":\\\"start\\\",\\\"task_id\\\":\\\"task-2\\\"}\" "
+        "| ${pkgs.socat}/bin/socat - UNIX-CONNECT:/run/inner-loop/helper.sock'"
+    )
+    response = __import__("json").loads(symlinked)
+    assert response["op"] == "failed", response
+    assert response["message"] == "workspace_ownership_failed", response
+
+    machine.succeed("rm /srv/inner-loop-untrusted/workspace")
     machine.succeed("mkdir -p /srv/inner-loop-untrusted/workspace")
     machine.succeed("chmod 0755 /srv/inner-loop-untrusted/workspace")
     machine.succeed("chmod 0777 /srv/inner-loop-untrusted")

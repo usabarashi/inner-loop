@@ -20,7 +20,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import InnerLoop.Container.Helper (HelperActions (..))
 import InnerLoop.Types (TaskId, taskIdText)
-import System.Directory (canonicalizePath, removeDirectory, removeDirectoryRecursive)
+import System.Directory (removeDirectory, removeDirectoryRecursive)
 import qualified System.Posix.Directory as Posix
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory)
@@ -213,9 +213,9 @@ startContainer config containers generations tid = mask $ \restore -> do
   where
     containerId = T.unpack (taskIdText tid)
     workspacePath tid' = do
-      canonicalRoot <- canonicalizePath (nspawnWorkspaceRoot config)
-      path <- workspaceDirectory config (T.unpack (taskIdText tid'))
-      if validRelative canonicalRoot path
+      let root = nspawnWorkspaceRoot config
+          path = root </> T.unpack (taskIdText tid')
+      if validRelative root path
         then pure (Right path)
         else pure (Left "invalid_workspace")
     validRelative root workspace =
@@ -261,8 +261,7 @@ requireRootOwnedParent path = do
       (throwIO WorkspaceOwnershipFailed)
 
 workspaceDirectory :: NspawnConfig -> String -> IO FilePath
-workspaceDirectory config containerId =
-  (</> containerId) <$> canonicalizePath (nspawnWorkspaceRoot config)
+workspaceDirectory config containerId = pure (nspawnWorkspaceRoot config </> containerId)
 
 removeWorkspaceQuietly :: FilePath -> IO ()
 removeWorkspaceQuietly path = do
