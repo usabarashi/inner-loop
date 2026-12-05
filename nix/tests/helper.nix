@@ -108,5 +108,30 @@ pkgs.testers.nixosTest {
     response = json.loads(request("destroy", "task-3"))
     assert response["op"] == "failed", response
     machine.succeed("test -e /srv/inner-loop-untrusted/workspace/task-3/sentinel")
+    machine.succeed("mkdir -p /srv/inner-loop-untrusted/workspace/task-4")
+    machine.succeed("touch /srv/inner-loop-untrusted/workspace/task-4/sentinel")
+    creating = '{"launchTaskId":"task-4","launchContainerId":"task-4","launchGeneration":100,"launchPhase":"Creating","launchUnit":"inner-loop-task-4-100","launchInvocation":null}'
+    machine.succeed("printf '%s' " + shlex.quote(creating) + " > /srv/inner-loop-untrusted/workspace/state/task-4.json")
+    machine.succeed("systemctl restart inner-loop-container-helper.service")
+    activate()
+
+    response = json.loads(request("start", "task-4"))
+    assert (response["op"], response.get("message")) == ("failed", "not_ready"), response
+    response = json.loads(request("destroy", "task-4"))
+    assert response["op"] == "failed", response
+    machine.succeed("test -e /srv/inner-loop-untrusted/workspace/task-4/sentinel")
+
+    machine.succeed("mkdir -p /srv/inner-loop-untrusted/workspace/task-5")
+    machine.succeed("touch /srv/inner-loop-untrusted/workspace/task-5/sentinel")
+    stuck = '{"launchTaskId":"task-5","launchContainerId":"task-5","launchGeneration":77,"launchPhase":"Creating","launchUnit":"inner-loop-task-5-77","launchInvocation":null}'
+    machine.succeed("printf '%s' " + shlex.quote(stuck) + " > /srv/inner-loop-untrusted/workspace/state/task-5.json")
+    machine.succeed("systemd-run --quiet --unit=inner-loop-task-5-77 --property=Environment=INNER_LOOP_GENERATION=77 -- bash -c 'trap \"\" TERM; while :; do /bin/sleep 1; done'")
+    machine.succeed("systemctl restart inner-loop-container-helper.service")
+    activate()
+
+    response = json.loads(request("destroy", "task-5"))
+    assert response["op"] == "failed", response
+    machine.succeed("test -e /srv/inner-loop-untrusted/workspace/task-5/sentinel")
+
   '';
 }
