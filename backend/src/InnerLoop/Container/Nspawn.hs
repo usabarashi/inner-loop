@@ -8,7 +8,7 @@ module InnerLoop.Container.Nspawn
   , nspawnActions
   ) where
 
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, void, when)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, finally, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
@@ -70,10 +70,15 @@ data ContainerSlot
   | Cleaning Integer RunningContainer
   | DestroyFailed Integer RunningContainer
 
-data RunningContainer = RunningContainer
-  { containerProcess :: ProcessHandle
-  , containerWait :: IO ExitCode
-  }
+data RunningContainer
+  = LiveContainer
+      { containerProcess :: ProcessHandle
+      , containerWait :: IO ExitCode
+      }
+  | RecoveredContainer
+      { containerUnit :: String
+      , containerInvocation :: String
+      }
 
 slotGeneration :: ContainerSlot -> Integer
 slotGeneration slot = case slot of
@@ -182,13 +187,15 @@ startContainer config containers generations tid = mask $ \restore -> do
               pure (Left (show err))
             Right (_, _, _, handle) -> do
               wait <- memoizeWait (waitForProcess handle)
-              let container = RunningContainer handle wait
+              let container = LiveContainer handle wait
                   cleanupStart = do
                     setCleaning containers containerId generation container
                     reaped <- runCleanup config containers containerId generation container
                     if reaped
                       then do
-                        _ <- timeout 2000000 (containerWait container)
+                        case container of
+                          LiveContainer _ wait -> void (timeout 2000000 wait)
+                          RecoveredContainer _ _ -> pure ()
                         (removeWorkspace config directory >> removeIfGeneration containers containerId generation)
                           `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
                       else pure ()
@@ -197,12 +204,12 @@ startContainer config containers generations tid = mask $ \restore -> do
                  published <- modifyMVar containers $ \current ->
                    case Map.lookup containerId current of
                      Just (Reserved currentGeneration) | currentGeneration == generation ->
-                       pure (Map.insert containerId (Active generation (RunningContainer handle wait)) current, True)
+                       pure (Map.insert containerId (Active generation (LiveContainer handle wait)) current, True)
                      _ -> pure (current, False)
                  if published
                    then pure (Right containerId)
                    else do
-                     let cleanedContainer = RunningContainer handle wait
+                     let cleanedContainer = LiveContainer handle wait
                      claimCleanup containers containerId generation cleanedContainer
                      reaped <- runCleanup config containers containerId generation cleanedContainer
                      if reaped
@@ -295,8 +302,9 @@ waitContainer containers containerId = do
     Just (CleanupPending _ _) -> pure (Left "not_ready")
     Just (Cleaning _ _) -> pure (Left "not_ready")
     Just (DestroyFailed _ _) -> pure (Left "not_ready")
-    Just (Active _ container) -> do
-      result <- try (containerWait container)
+    Just (Active _ (RecoveredContainer _ _)) -> pure (Left "exit_status_unavailable")
+    Just (Active _ (LiveContainer _ wait)) -> do
+      result <- try wait
       pure $ case result of
         Left (_ :: IOException) -> Left "wait_failed"
         Right ExitSuccess -> Right (0, Nothing)
@@ -311,8 +319,9 @@ stopContainer config containers containerId = do
     Just (CleanupPending _ _) -> pure (Left "not_ready")
     Just (Cleaning _ _) -> pure (Left "not_ready")
     Just (DestroyFailed _ _) -> pure (Left "not_ready")
-    Just (Active _ container) -> do
-      reaped <- terminateHandle config (containerProcess container)
+    Just (Active _ (RecoveredContainer _ _)) -> pure (Left "not_ready")
+    Just (Active _ (LiveContainer process _)) -> do
+      reaped <- terminateHandle config process
       if reaped then pure (Right ()) else ioError (userError "stop_failed")
 
 destroyContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> IO (Either String ())
@@ -340,9 +349,10 @@ destroyContainer config containers containerId = mask $ \restore -> do
             Just _ -> throwIO err
             Nothing -> pure (Left "destroy_failed")
   where
-    destroyOwned _generation container = do
-      _ <- terminateHandle config (containerProcess container)
-      exited <- timeout 5000000 (containerWait container)
+    destroyOwned _generation (RecoveredContainer _ _) = pure (Left "destroy_failed")
+    destroyOwned _generation (LiveContainer process wait) = do
+      _ <- terminateHandle config process
+      exited <- timeout 5000000 wait
       case exited of
         Nothing -> pure (Left "destroy_failed")
         Just _ -> do
@@ -386,15 +396,17 @@ setCleaning containers containerId generation container =
       _ -> current
 
 runCleanup :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO Bool
-runCleanup config containers containerId generation container = do
-  result <- try (terminateHandle config (containerProcess container)) :: IO (Either SomeException Bool)
+runCleanup _ containers containerId generation recovered@(RecoveredContainer _ _) =
+  setDestroyFailed containers containerId generation recovered >> pure False
+runCleanup config containers containerId generation live@(LiveContainer process _) = do
+  result <- try (terminateHandle config process) :: IO (Either SomeException Bool)
   case result of
     Right True -> pure True
-    Right False -> setCleanupPending containers containerId generation container >> pure False
+    Right False -> setCleanupPending containers containerId generation live >> pure False
     Left err | Just (_ :: SomeAsyncException) <- fromException err -> do
-      setCleanupPending containers containerId generation container
+      setCleanupPending containers containerId generation live
       throwIO err
-    Left _ -> setCleanupPending containers containerId generation container >> pure False
+    Left _ -> setCleanupPending containers containerId generation live >> pure False
 
 claimCleanup :: MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO ()
 claimCleanup containers containerId generation container =
