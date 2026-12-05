@@ -651,11 +651,7 @@ main = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnRemoveWorkspace = Nothing
-          , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Nothing
-          , nspawnTerminate = Nothing
+          , nspawnHooks = defaultNspawnHooks
           }
         started <- helperStart actions runnerTaskId
         started `shouldBe` Right "task-2"
@@ -719,11 +715,7 @@ main = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnRemoveWorkspace = Nothing
-          , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Nothing
-          , nspawnTerminate = Nothing
+          , nspawnHooks = defaultNspawnHooks
           }
         first <- newEmptyMVar
         second <- newEmptyMVar
@@ -757,11 +749,9 @@ main = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnRemoveWorkspace = Nothing
-          , nspawnBeforeSpawn = Just hook
-          , nspawnAfterSpawn = Nothing
-          , nspawnTerminate = Nothing
+          , nspawnHooks = defaultNspawnHooks
+            { hookBeforeSpawn = Just hook
+            }
           }
         worker <- forkFinally (helperStart actions runnerTaskId) (putMVar done)
         takeMVar entered
@@ -795,11 +785,9 @@ main = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnRemoveWorkspace = Nothing
-          , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Just hook
-          , nspawnTerminate = Nothing
+          , nspawnHooks = defaultNspawnHooks
+            { hookAfterSpawn = Just hook
+            }
           }
         worker <- forkFinally (helperStart actions runnerTaskId) (putMVar done)
         takeMVar entered
@@ -846,11 +834,9 @@ main = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnRemoveWorkspace = Nothing
-          , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Just hook
-          , nspawnTerminate = Just $ \handle -> do
+          , nspawnHooks = defaultNspawnHooks
+            { hookAfterSpawn = Just hook
+            , hookTerminate = Just $ \handle -> do
               modifyIORef' terminateCalls (+ 1)
               allowed <- readIORef reapAllowed
               if not allowed
@@ -866,6 +852,7 @@ main = hspec $ do
                     Nothing -> pure ()
                   _ <- waitForProcess handle
                   pure True
+            }
           }
         worker <- forkFinally (helperStart actions runnerTaskId) (putMVar done)
         takeMVar entered
@@ -971,11 +958,7 @@ main = hspec $ do
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnRemoveWorkspace = Nothing
-          , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Nothing
-          , nspawnTerminate = Nothing
+          , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions runnerTaskId `shouldReturn` Left "workspace_create_failed"
 
@@ -996,11 +979,9 @@ main = hspec $ do
                 , nspawnPiPath = "/bin/fake-pi"
                 , nspawnModel = "test/model"
                 , nspawnStore = "/nix/store"
-                , nspawnSetOwner = hook
-                , nspawnRemoveWorkspace = Nothing
-                , nspawnBeforeSpawn = Nothing
-                , nspawnAfterSpawn = Nothing
-                , nspawnTerminate = Nothing
+                , nspawnHooks = defaultNspawnHooks
+                  { hookSetOwner = hook
+                  }
                 }
         failing <- nspawnActions (config (Just (\_ -> ioError (userError "chown failed"))))
         helperStart failing runnerTaskId `shouldReturn` Left "workspace_ownership_failed"
@@ -1054,10 +1035,8 @@ main = hspec $ do
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnRemoveWorkspace = Nothing
-          , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Just $ \handle -> do
+          , nspawnHooks = defaultNspawnHooks
+            { hookAfterSpawn = Just $ \handle -> do
               putMVar handleRef (Just (handle, Nothing))
               pid <- getPid handle
               case pid of
@@ -1065,7 +1044,7 @@ main = hspec $ do
                   group <- getProcessGroupIDOf (fromIntegral value)
                   modifyMVar_ handleRef (\_ -> pure (Just (handle, if fromIntegral group == value then Just value else Nothing)))
                 Nothing -> pure ()
-          , nspawnTerminate = Just $ \handle -> do
+            , hookTerminate = Just $ \handle -> do
               modifyIORef' terminateCalls (+ 1)
               first <- modifyMVar gate (\value -> pure (False, value))
               if first then putMVar entered () >> takeMVar release else pure ()
@@ -1074,6 +1053,7 @@ main = hspec $ do
                 Just value -> signalProcess sigKILL (negate value)
                 Nothing -> pure ()
               pure True
+            }
           }
         (do
           helperStart actions runnerTaskId `shouldReturn` Right "task-2"
@@ -1152,10 +1132,8 @@ main = hspec $ do
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnRemoveWorkspace = Nothing
-          , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Just $ \handle -> do
+          , nspawnHooks = defaultNspawnHooks
+            { hookAfterSpawn = Just $ \handle -> do
               putMVar handleRef (Just (handle, Nothing))
               pid <- getPid handle
               case pid of
@@ -1163,7 +1141,7 @@ main = hspec $ do
                   group <- getProcessGroupIDOf (fromIntegral value)
                   modifyMVar_ handleRef (\_ -> pure (Just (handle, if fromIntegral group == value then Just value else Nothing)))
                 Nothing -> pure ()
-          , nspawnTerminate = Just $ \handle -> do
+            , hookTerminate = Just $ \handle -> do
               first <- modifyMVar gate (\value -> pure (False, value))
               if first then putMVar entered () >> takeMVar release else pure ()
               pid <- getPid handle
@@ -1171,6 +1149,7 @@ main = hspec $ do
                 Just value -> signalProcess sigKILL (negate value)
                 Nothing -> pure ()
               pure True
+            }
           }
         result <- try $
           (do
@@ -1222,11 +1201,8 @@ main = hspec $ do
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnRemoveWorkspace = Nothing
-          , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Nothing
-          , nspawnTerminate = Just $ \handle -> do
+          , nspawnHooks = defaultNspawnHooks
+            { hookTerminate = Just $ \handle -> do
               permitted <- readIORef allow
               if not permitted then pure False else do
                 pid <- getPid handle
@@ -1234,6 +1210,7 @@ main = hspec $ do
                   Just value -> signalProcess sigKILL (negate value)
                   Nothing -> pure ()
                 pure True
+            }
           }
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
@@ -1262,18 +1239,17 @@ main = hspec $ do
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnRemoveWorkspace = Just $ \path -> do
+          , nspawnHooks = defaultNspawnHooks
+            { hookRemoveWorkspace = Just $ \path -> do
               attempt <- atomicModifyIORef' removeCalls (\value -> (value + 1, value))
               if attempt == 0 then ioError (userError "remove failed") else removeDirectoryRecursive path
-          , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Nothing
-          , nspawnTerminate = Just $ \handle -> do
+            , hookTerminate = Just $ \handle -> do
               pid <- getPid handle
               case pid of
                 Just value -> signalProcess sigKILL (negate value)
                 Nothing -> pure ()
               pure True
+            }
           }
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
@@ -1301,11 +1277,7 @@ main = hspec $ do
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
-          , nspawnSetOwner = Nothing
-          , nspawnRemoveWorkspace = Nothing
-          , nspawnBeforeSpawn = Nothing
-          , nspawnAfterSpawn = Nothing
-          , nspawnTerminate = Nothing
+          , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions runnerTaskId `shouldReturn` Left "workspace_exists"
         readFile sentinel `shouldReturn` "keep"

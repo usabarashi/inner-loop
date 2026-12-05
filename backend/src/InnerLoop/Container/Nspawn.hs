@@ -3,6 +3,8 @@
 
 module InnerLoop.Container.Nspawn
   ( NspawnConfig (..)
+  , NspawnHooks (..)
+  , defaultNspawnHooks
   , nspawnActions
   ) where
 
@@ -36,12 +38,19 @@ data NspawnConfig = NspawnConfig
   , nspawnPiPath :: FilePath
   , nspawnModel :: String
   , nspawnStore :: FilePath
-  , nspawnSetOwner :: Maybe (FilePath -> IO ())
-  , nspawnRemoveWorkspace :: Maybe (FilePath -> IO ())
-  , nspawnBeforeSpawn :: Maybe (IO ())
-  , nspawnAfterSpawn :: Maybe (ProcessHandle -> IO ())
-  , nspawnTerminate :: Maybe (ProcessHandle -> IO Bool)
+  , nspawnHooks :: NspawnHooks
   }
+
+data NspawnHooks = NspawnHooks
+  { hookSetOwner :: Maybe (FilePath -> IO ())
+  , hookRemoveWorkspace :: Maybe (FilePath -> IO ())
+  , hookBeforeSpawn :: Maybe (IO ())
+  , hookAfterSpawn :: Maybe (ProcessHandle -> IO ())
+  , hookTerminate :: Maybe (ProcessHandle -> IO Bool)
+  }
+
+defaultNspawnHooks :: NspawnHooks
+defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing
 
 data WorkspaceExists = WorkspaceExists deriving (Show)
 instance Exception WorkspaceExists
@@ -122,7 +131,7 @@ startContainer config containers generations tid = mask $ \restore -> do
           prepareWorkspace config directory
             `onException` removeIfGeneration containers containerId generation
           let cleanupWorkspace = removeDirectoryRecursive directory
-          (restore (maybe (pure ()) id (nspawnBeforeSpawn config)))
+          (restore (maybe (pure ()) id (hookBeforeSpawn (nspawnHooks config))))
             `onException` (cleanupWorkspace `finally` removeIfGeneration containers containerId generation)
           environment <- minimalEnvironment
           let args =
@@ -175,7 +184,7 @@ startContainer config containers generations tid = mask $ \restore -> do
                     reaped <- runCleanup config containers containerId generation container
                     if reaped then (removeDirectoryRecursive directory `finally` removeIfGeneration containers containerId generation) else pure ()
               (do
-                 maybe (pure ()) (\hook -> hook handle) (nspawnAfterSpawn config)
+                 maybe (pure ()) (\hook -> hook handle) (hookAfterSpawn (nspawnHooks config))
                  published <- modifyMVar containers $ \current ->
                    case Map.lookup containerId current of
                      Just (Reserved currentGeneration) | currentGeneration == generation ->
@@ -222,13 +231,13 @@ prepareWorkspace config path = do
       throwIO WorkspaceOwnershipFailed
     Right () -> pure ()
   where
-    applyOwner uid = case nspawnSetOwner config of
+    applyOwner uid = case hookSetOwner (nspawnHooks config) of
       Just setOwner -> setOwner path
       Nothing | uid == 0 -> setOwnerAndGroup path workspaceUid workspaceGid
       Nothing -> pure ()
 
 removeWorkspace :: NspawnConfig -> FilePath -> IO ()
-removeWorkspace config path = maybe (removeDirectoryRecursive path) ($ path) (nspawnRemoveWorkspace config)
+removeWorkspace config path = maybe (removeDirectoryRecursive path) ($ path) (hookRemoveWorkspace (nspawnHooks config))
 
 workspaceDirectory :: NspawnConfig -> String -> IO FilePath
 workspaceDirectory config containerId =
@@ -373,7 +382,7 @@ setCleanupPending containers containerId generation container =
       _ -> current
 
 terminateHandle :: NspawnConfig -> ProcessHandle -> IO Bool
-terminateHandle config handle = maybe (terminateGroup handle) (\action -> action handle) (nspawnTerminate config)
+terminateHandle config handle = maybe (terminateGroup handle) (\action -> action handle) (hookTerminate (nspawnHooks config))
 
 terminateGroup :: ProcessHandle -> IO Bool
 terminateGroup handle = do
