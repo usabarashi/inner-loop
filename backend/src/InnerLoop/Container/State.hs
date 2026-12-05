@@ -4,6 +4,7 @@
 module InnerLoop.Container.State
   ( LaunchPhase (..)
   , LaunchRecord (..)
+  , launchUnitName
   , statePath
   , writeLaunchRecord
   , readLaunchRecord
@@ -17,7 +18,7 @@ import Control.Exception (IOException, bracket, try)
 import Data.Aeson (FromJSON, ToJSON, eitherDecodeStrict', encode)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
-import Data.Text (Text)
+import Data.Text (Text, unpack)
 import GHC.Generics (Generic)
 import qualified System.Directory as Directory
 import System.Directory (renameFile)
@@ -65,8 +66,17 @@ reconcileLaunch record snapshot =
       | launchInvocation record == Just (unitInvocation unit) -> RecoverLaunch
       | otherwise -> PreserveLaunch
 
+launchUnitName :: Text -> Integer -> Maybe String
+launchUnitName taskId generation
+  | null (unpack taskId) || length (unpack taskId) > 64 = Nothing
+  | any (\c -> not (valid c)) (unpack taskId) = Nothing
+  | generation < 1 = Nothing
+  | otherwise = Just ("inner-loop-" <> unpack taskId <> "-" <> show generation)
+  where
+    valid c = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+
 statePath :: FilePath -> Text -> FilePath
-statePath root taskId = root </> "state" </> show taskId <> ".json"
+statePath root taskId = root </> "state" </> unpack taskId <> ".json"
 
 writeLaunchRecord :: FilePath -> LaunchRecord -> IO ()
 writeLaunchRecord path record = do

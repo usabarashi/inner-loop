@@ -1312,6 +1312,11 @@ main = hspec $ do
         State.writeLaunchRecord path record
         State.readLaunchRecord path `shouldReturn` Right record
 
+    it "builds a bounded unit name" $ do
+      State.launchUnitName "task-1" 7 `shouldBe` Just "inner-loop-task-1-7"
+      State.launchUnitName "Task-1" 7 `shouldBe` Nothing
+      State.launchUnitName "task-1" 0 `shouldBe` Nothing
+
     it "reconciles creating launches by generation" $ do
       let record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
           matching = State.UnitSnapshot 7 "abc" True
