@@ -23,6 +23,7 @@ pkgs.testers.nixosTest {
     assert machine.succeed("systemctl show -p ActiveState --value inner-loop-container-helper.service").strip() == "inactive"
     machine.wait_for_file("/run/inner-loop/helper.sock")
     socket_inode = machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip()
+    machine.succeed("mkdir -p /srv/inner-loop-untrusted")
     machine.succeed("mkdir -p /srv/safe-workspace")
     machine.succeed("chmod 0755 /srv/safe-workspace")
     machine.succeed("rm -rf /srv/inner-loop-untrusted/workspace")
@@ -37,6 +38,7 @@ pkgs.testers.nixosTest {
     response = __import__("json").loads(symlinked)
     assert response["op"] == "failed", response
     assert response["message"] == "workspace_ownership_failed", response
+    machine.succeed("test ! -e /srv/safe-workspace/task-2")
 
     machine.succeed("rm /srv/inner-loop-untrusted/workspace")
     machine.succeed("mkdir -p /srv/inner-loop-untrusted/workspace")
