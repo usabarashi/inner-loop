@@ -1317,6 +1317,12 @@ main = hspec $ do
       State.launchUnitName "Task-1" 7 `shouldBe` Nothing
       State.launchUnitName "task-1" 0 `shouldBe` Nothing
 
+    it "creates a private state directory" $
+      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+        State.ensureStateDirectory directory
+        status <- getFileStatus (directory </> "state")
+        fileMode status .&. 0o777 `shouldBe` 0o700
+
     it "lists only state files" $
       withSystemTempDirectory "inner-loop-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")

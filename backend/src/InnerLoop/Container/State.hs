@@ -5,6 +5,7 @@ module InnerLoop.Container.State
   ( LaunchPhase (..)
   , LaunchRecord (..)
   , launchUnitName
+  , ensureStateDirectory
   , statePath
   , writeLaunchRecord
   , readLaunchRecord
@@ -22,8 +23,9 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text, unpack)
 import GHC.Generics (Generic)
 import qualified System.Directory as Directory
-import System.Directory (doesDirectoryExist, listDirectory, renameFile)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, listDirectory, renameFile)
 import System.FilePath ((</>), takeExtension)
+import System.Posix.Files (setFileMode)
 import System.IO (IOMode (WriteMode), hClose, hFlush, openBinaryFile)
 
 
@@ -90,6 +92,12 @@ listLaunchRecords root = do
            record <- readLaunchRecord path
            pure (path, record))
         [entry | entry <- entries, takeExtension entry == ".json"]
+
+ensureStateDirectory :: FilePath -> IO ()
+ensureStateDirectory root = do
+  let directory = root </> "state"
+  createDirectoryIfMissing True directory
+  setFileMode directory 0o700
 
 statePath :: FilePath -> Text -> FilePath
 statePath root taskId = root </> "state" </> unpack taskId <> ".json"
