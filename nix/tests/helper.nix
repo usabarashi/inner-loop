@@ -46,6 +46,8 @@ pkgs.testers.nixosTest {
     machine.wait_for_unit("inner-loop-container-helper.socket")
     assert machine.succeed("systemctl show -p ActiveState --value inner-loop-container-helper.service").strip() == "inactive"
     machine.wait_for_file("/run/inner-loop/helper.sock")
+    machine.succeed("${pkgs.socat}/bin/socat - UNIX-CONNECT:/run/inner-loop/helper.sock < /dev/null")
+    machine.wait_for_unit("inner-loop-container-helper.service")
     socket_inode = machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip()
 
     machine.succeed("mkdir -p /srv/inner-loop-untrusted")
