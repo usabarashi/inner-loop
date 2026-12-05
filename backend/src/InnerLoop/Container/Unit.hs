@@ -36,7 +36,7 @@ stopUnit unit = do
 
 readUnitSnapshot :: String -> IO (Either String UnitSnapshot)
 readUnitSnapshot unit = do
-  result <- timeout 2000000 (readProcessWithExitCode "systemctl" ["show", "--no-pager", scopeUnit unit] "")
+  result <- timeout 1000000 (readProcessWithExitCode "systemctl" ["show", "--no-pager", scopeUnit unit] "")
   pure $ case result of
     Nothing -> Left "systemctl show timed out"
     Just (ExitSuccess, output, _) -> parseUnitShow output

@@ -85,14 +85,14 @@ data RunningContainer
       }
 
 waitUnitSnapshot :: String -> IO (Either String State.UnitSnapshot)
-waitUnitSnapshot unit = go (20 :: Int)
+waitUnitSnapshot unit = go (5 :: Int)
   where
     go 0 = pure (Left "unit snapshot timeout")
     go remaining = do
       result <- readUnitSnapshot unit
       case result of
         Right value -> pure (Right value)
-        Left _ -> threadDelay 50000 >> go (remaining - 1)
+        Left _ -> threadDelay 200000 >> go (remaining - 1)
 
 slotGeneration :: ContainerSlot -> Integer
 slotGeneration slot = case slot of
