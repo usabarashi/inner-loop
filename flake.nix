@@ -51,6 +51,11 @@
             inherit pkgs;
             rootfs = self.packages.${pkgs.stdenv.hostPlatform.system}.container-rootfs;
           };
+          api-nspawn-test = import ./nix/tests/api-nspawn.nix {
+            inherit pkgs;
+            package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+            rootfs = self.packages.${pkgs.stdenv.hostPlatform.system}.container-rootfs;
+          };
           helper-test = import ./nix/tests/helper.nix {
             inherit pkgs;
             package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;

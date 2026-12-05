@@ -150,6 +150,8 @@ handleContainerRequest containers actions request =
       let waitFor containerId = do
             result <- safeAction (helperWait actions containerId)
             pure $ case result of
+              Left (ActionRejected code)
+                | code `elem` ["not_ready", "exit_status_unavailable"] -> ContainerFailed code
               Left _ -> ContainerFailed "wait_failed"
               Right (code, signal) -> case mapM_ validSignal signal of
                 Left _ -> ContainerFailed "wait_failed"

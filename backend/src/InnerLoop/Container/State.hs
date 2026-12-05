@@ -11,6 +11,9 @@ module InnerLoop.Container.State
   , readLaunchRecord
   , listLaunchRecords
   , removeLaunchRecord
+  , exitPath
+  , writeExitRecord
+  , readExitRecord
   , UnitSnapshot (..)
   , LaunchDecision (..)
   , reconcileLaunch
@@ -23,7 +26,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text, unpack)
 import GHC.Generics (Generic)
 import qualified System.Directory as Directory
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, listDirectory, renameFile)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, renameFile)
 import System.FilePath ((</>), takeExtension)
 import System.Posix.Files (setFileMode)
 import System.IO (IOMode (WriteMode), hClose, hFlush, openBinaryFile)
@@ -53,6 +56,7 @@ data LaunchRecord = LaunchRecord
   , launchPhase :: LaunchPhase
   , launchUnit :: String
   , launchInvocation :: Maybe String
+  , launchExitStatus :: Maybe Int
   }
   deriving (Eq, Show, Generic)
 
@@ -99,6 +103,26 @@ ensureStateDirectory root = do
   let directory = root </> "state"
   createDirectoryIfMissing True directory
   setFileMode directory 0o700
+
+exitPath :: FilePath -> Text -> FilePath
+exitPath root taskId = root </> "state" </> show taskId <> ".exit"
+
+writeExitRecord :: FilePath -> String -> String -> String -> String -> IO ()
+writeExitRecord path result code status invocation = do
+  let temporary = path <> ".tmp"
+  writeFile temporary (unlines [result, code, status, invocation])
+  renameFile temporary path
+
+readExitRecord :: FilePath -> IO (Maybe (String, String, String, String))
+readExitRecord path = do
+  exists <- doesFileExist path
+  if not exists
+    then pure Nothing
+    else do
+      values <- lines <$> readFile path
+      pure $ case values of
+        [result, code, status, invocation] -> Just (result, code, status, invocation)
+        _ -> Nothing
 
 statePath :: FilePath -> Text -> FilePath
 statePath root taskId = root </> "state" </> unpack taskId <> ".json"

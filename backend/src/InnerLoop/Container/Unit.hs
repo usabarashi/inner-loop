@@ -20,7 +20,6 @@ unitRunnerArgs :: String -> Integer -> [String] -> [String]
 unitRunnerArgs unit generation command =
   [ "systemd-run"
   , "--quiet"
-  , "--collect"
   , "--unit=" <> unit
   , "--property=Environment=INNER_LOOP_GENERATION=" <> show generation
   , "--"
@@ -28,13 +27,17 @@ unitRunnerArgs unit generation command =
   ++ command
 
 waitUnitExit :: String -> IO ExitCode
-waitUnitExit unit = go (600 :: Int)
+waitUnitExit unit = go (50 :: Int)
   where
     go 0 = pure (ExitFailure 124)
     go remaining = do
       snapshot <- readUnitSnapshot unit
       case snapshot of
-        Right value | not (unitActive value) -> pure (ExitFailure (maybe 125 id (unitExitStatus value)))
+        Right value | not (unitActive value) -> do
+          pure $ case unitExitStatus value of
+            Just 0 -> ExitSuccess
+            Just code -> ExitFailure code
+            Nothing -> ExitFailure 125
         _ -> threadDelay 100000 >> go (remaining - 1)
 
 stopUnit :: String -> IO (Either String ())

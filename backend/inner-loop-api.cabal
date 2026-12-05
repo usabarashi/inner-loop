@@ -108,6 +108,7 @@ executable inner-loop-container-helper
   build-depends:
       base
     , inner-loop-api
+    , text
     , unix
   default-language: GHC2021
   ghc-options: -Wall -threaded

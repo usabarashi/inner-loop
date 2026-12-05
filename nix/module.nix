@@ -275,6 +275,7 @@ in
       environment = {
         INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
         INNER_LOOP_HELPER_LISTEN_FD = "3";
+        INNER_LOOP_HELPER_RECORDER = "${cfg.package}/bin/inner-loop-container-helper";
         INNER_LOOP_HELPER_WORKSPACE_ROOT = cfg.containerHelper.workspaceRoot;
         INNER_LOOP_HELPER_ROOTFS = toString cfg.containerHelper.rootfs;
         INNER_LOOP_HELPER_PI = cfg.piPath;

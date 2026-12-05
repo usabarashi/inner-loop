@@ -1353,7 +1353,7 @@ main = hspec $ do
   describe "systemd unit launch" $ do
     it "builds fixed systemd-run arguments" $
       unitRunnerArgs "inner-loop-task-1-7" 7 ["/bin/nspawn", "--quiet"]
-        `shouldBe` [ "systemd-run", "--quiet", "--collect"
+        `shouldBe` [ "systemd-run", "--quiet"
                     , "--unit=inner-loop-task-1-7"
                     , "--property=Environment=INNER_LOOP_GENERATION=7"
                     , "--", "/bin/nspawn", "--quiet" ]
@@ -1370,7 +1370,7 @@ main = hspec $ do
       withSystemTempDirectory "inner-loop-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
         let path = State.statePath directory "task-1"
-            record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+            record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing Nothing
         State.writeLaunchRecord path record
         State.readLaunchRecord path `shouldReturn` Right record
 
@@ -1388,7 +1388,7 @@ main = hspec $ do
     it "lists only state files" $
       withSystemTempDirectory "inner-loop-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
-        let first = State.LaunchRecord "task-1" "task-1" 1 State.Creating "inner-loop-task-1-1" Nothing
+        let first = State.LaunchRecord "task-1" "task-1" 1 State.Creating "inner-loop-task-1-1" Nothing Nothing
         State.writeLaunchRecord (State.statePath directory "task-1") first
         writeFile (directory </> "state" </> "ignored.txt") "x"
         records <- State.listLaunchRecords directory
@@ -1405,7 +1405,7 @@ main = hspec $ do
         doesFileExist path `shouldReturn` False
 
     it "reconciles creating launches by generation" $ do
-      let record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+      let record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing Nothing
           matching = State.UnitSnapshot 7 "abc" True Nothing
           mismatched = State.UnitSnapshot 8 "abc" True Nothing
       State.reconcileLaunch record (Just matching) `shouldBe` State.RecoverLaunch
@@ -1413,7 +1413,7 @@ main = hspec $ do
       State.reconcileLaunch record Nothing `shouldBe` State.PreserveLaunch
 
     it "requires invocation match for running launches" $ do
-      let record = State.LaunchRecord "task-1" "task-1" 7 State.Running "inner-loop-task-1-7" (Just "abc")
+      let record = State.LaunchRecord "task-1" "task-1" 7 State.Running "inner-loop-task-1-7" (Just "abc") Nothing
       State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" True Nothing)) `shouldBe` State.RecoverLaunch
       State.reconcileLaunch record (Just (State.UnitSnapshot 7 "other" True Nothing)) `shouldBe` State.PreserveLaunch
       State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" False Nothing)) `shouldBe` State.RemoveFinishedLaunch
@@ -1422,7 +1422,7 @@ main = hspec $ do
       withSystemTempDirectory "inner-loop-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
         let path = State.statePath directory "task-1"
-            first = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+            first = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing Nothing
             second = first { State.launchPhase = State.Running, State.launchInvocation = Just "abc" }
         State.writeLaunchRecord path first
         State.writeLaunchRecord path second

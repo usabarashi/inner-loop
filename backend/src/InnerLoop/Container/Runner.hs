@@ -12,16 +12,19 @@ import InnerLoop.Container.Client (sendContainerRequest)
 import InnerLoop.Runner (RunnerSpawn, RunnerStop, RunnerTarget (..), RunnerTargetBackend (..))
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Exit (ExitCode (..))
+import System.IO (IOMode (ReadMode), openFile)
 
 nspawnSpawn :: FilePath -> RunnerSpawn
 nspawnSpawn socket tid _workspace _spec = do
   response <- sendContainerRequest socket (StartContainer tid)
-  pure $ case response of
-    Left err -> Left err
-    Right (ContainerStarted containerId) ->
-      Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) (waitFor socket tid) (ContainerProcess containerId))
-    Right (ContainerFailed code) -> Left code
-    Right _ -> Left "unexpected start response"
+  case response of
+    Left err -> pure (Left err)
+    Right (ContainerStarted containerId) -> do
+      outHandle <- openFile "/dev/null" ReadMode
+      errHandle <- openFile "/dev/null" ReadMode
+      pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) (waitFor socket tid) (ContainerProcess containerId)))
+    Right (ContainerFailed code) -> pure (Left code)
+    Right _ -> pure (Left "unexpected start response")
 
 nspawnStop :: FilePath -> RunnerStop
 nspawnStop socket _ target = do
@@ -41,5 +44,6 @@ waitFor socket tid = go
         _ -> threadDelay 100000 >> go
 
 exitFor :: Int -> Maybe Int -> ExitCode
+exitFor 0 Nothing = ExitSuccess
 exitFor code Nothing = ExitFailure code
 exitFor _ (Just signal) = ExitFailure (128 + signal)
