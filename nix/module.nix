@@ -288,9 +288,6 @@ in
         INNER_LOOP_TIMEOUT_SECONDS = toString cfg.timeout;
         INNER_LOOP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
       }
-      // lib.optionalAttrs cfg.containerHelper.enable {
-        INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
-      }
       // lib.optionalAttrs (cfg.agentGhOpRef != null) {
         AGENT_GH_OP_REF = cfg.agentGhOpRef;
       };
