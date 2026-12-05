@@ -3,11 +3,15 @@
 module Main (main) where
 
 import Control.Exception (IOException, catch)
+import Control.Monad (unless, when)
 import Foreign.C.Types (CUInt)
 import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
 import System.Environment (getEnv, lookupEnv)
 import System.Exit (exitFailure)
+import System.Posix.Files (getFdStatus, isSocket)
+import System.Posix.Process (getProcessID)
+import System.Posix.Types (Fd (..))
 import System.IO (hPutStrLn, stderr)
 
 main :: IO ()
@@ -22,6 +26,7 @@ main = do
   store <- readPathEnv "INNER_LOOP_HELPER_STORE"
   timeoutSeconds <- readTimeoutEnv "INNER_LOOP_HELPER_TIMEOUT_SECONDS"
   listeningFd <- readOptionalIdEnv "INNER_LOOP_HELPER_LISTEN_FD"
+  mapM_ validateActivation listeningFd
   actions <-
     nspawnActions
       NspawnConfig
@@ -63,6 +68,16 @@ readIdEnv :: String -> IO CUInt
 readIdEnv name = do
   raw <- readStringEnv name
   either (\message -> die (name <> ": " <> message)) pure (parseId raw)
+
+validateActivation :: Int -> IO ()
+validateActivation fd = do
+  when (fd /= 3) (die "INNER_LOOP_HELPER_LISTEN_FD must be 3")
+  listenFds <- getEnv "LISTEN_FDS"
+  listenPid <- getEnv "LISTEN_PID"
+  currentPid <- getProcessID
+  unless (listenFds == "1" && listenPid == show currentPid) (die "invalid systemd socket activation environment")
+  status <- getFdStatus (Fd (fromIntegral fd)) `catch` \(err :: IOException) -> die ("INNER_LOOP_HELPER_LISTEN_FD: " <> show err)
+  unless (isSocket status) (die "INNER_LOOP_HELPER_LISTEN_FD is not a socket")
 
 readOptionalIdEnv :: String -> IO (Maybe Int)
 readOptionalIdEnv name = do
