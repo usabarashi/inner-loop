@@ -129,7 +129,7 @@ handleContainerRequest containers actions request =
           result <- restore (helperStart actions tid)
           case result of
             Left code
-              | code `elem` ["workspace_exists", "workspace_create_failed", "workspace_ownership_failed", "invalid_workspace"] ->
+              | code `elem` ["workspace_exists", "workspace_create_failed", "workspace_ownership_failed", "invalid_workspace", "invalid_task_id"] ->
                   finishStart tid (ContainerFailed code)
             Left _ -> finishStart tid (ContainerFailed "start_failed")
             Right containerId ->
@@ -186,6 +186,7 @@ handleContainerRequest containers actions request =
           result <- safeAction (helperDestroy actions (T.unpack (taskIdText tid)))
           pure $ case result of
             Right () -> ContainerDestroyed
+            Left (ActionRejected "not_found") -> ContainerFailed "not_found"
             Left _ -> ContainerFailed "destroy_failed"
         else do
           transition <- modifyMVar containers $ \current ->

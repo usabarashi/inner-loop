@@ -72,10 +72,14 @@ readIdEnv name = do
 validateActivation :: Int -> IO ()
 validateActivation fd = do
   when (fd /= 3) (die "INNER_LOOP_HELPER_LISTEN_FD must be 3")
-  listenFds <- getEnv "LISTEN_FDS"
-  listenPid <- getEnv "LISTEN_PID"
+  listenFds <- lookupEnv "LISTEN_FDS"
+  listenPid <- lookupEnv "LISTEN_PID"
   currentPid <- getProcessID
-  unless (listenFds == "1" && listenPid == show currentPid) (die "invalid systemd socket activation environment")
+  case (listenFds, listenPid) of
+    (Just "1", Just pid) | pid == show currentPid -> pure ()
+    (Nothing, _) -> die "LISTEN_FDS is missing"
+    (_, Nothing) -> die "LISTEN_PID is missing"
+    _ -> die "invalid systemd socket activation environment"
   status <- getFdStatus (Fd (fromIntegral fd)) `catch` \(err :: IOException) -> die ("INNER_LOOP_HELPER_LISTEN_FD: " <> show err)
   unless (isSocket status) (die "INNER_LOOP_HELPER_LISTEN_FD is not a socket")
 

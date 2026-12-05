@@ -15,7 +15,7 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, finally, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.Bits ((.&.))
 import Data.List (isPrefixOf)
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -57,6 +57,9 @@ data NspawnHooks = NspawnHooks
 
 defaultNspawnHooks :: NspawnHooks
 defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing False
+
+data InvalidTaskId = InvalidTaskId deriving (Show)
+instance Exception InvalidTaskId
 
 data WorkspaceExists = WorkspaceExists deriving (Show)
 instance Exception WorkspaceExists
@@ -115,6 +118,7 @@ nspawnActions config = do
               `catch` \WorkspaceCreateFailed -> pure (Left "workspace_create_failed")
           )
             `catch` \WorkspaceOwnershipFailed -> pure (Left "workspace_ownership_failed")
+            `catch` \InvalidTaskId -> pure (Left "invalid_task_id")
       , helperWait = waitContainer containers
       , helperStop = stopContainer config containers
       , helperDestroy = destroyContainer config containers
@@ -145,6 +149,7 @@ recoverContainers config containers generations = do
 
 startContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> IO (Either String String)
 startContainer config containers generations tid = mask $ \restore -> do
+  when (hookSystemd (nspawnHooks config) && isNothing (State.launchUnitName (taskIdText tid) 1)) (throwIO InvalidTaskId)
   workspace <- restore (workspacePath tid)
   case workspace of
     Left message -> pure (Left message)
@@ -500,6 +505,16 @@ setCleaning containers containerId generation container =
 runCleanup :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO Bool
 runCleanup _ containers containerId generation recovered@(RecoveredContainer _ _) =
   setDestroyFailed containers containerId generation recovered >> pure False
+runCleanup _ containers containerId generation live@(LiveContainer _ _ (Just unit)) = do
+  result <- try (stopUnit unit) :: IO (Either SomeException (Either String ()))
+  case result of
+    Right (Right ()) -> do
+      exited <- timeout 5000000 (waitUnitExit unit)
+      case exited of
+        Just (ExitFailure 124) -> setCleanupPending containers containerId generation live >> pure False
+        Just _ -> pure True
+        Nothing -> setCleanupPending containers containerId generation live >> pure False
+    _ -> setCleanupPending containers containerId generation live >> pure False
 runCleanup config containers containerId generation live@(LiveContainer process _ Nothing) = do
   result <- try (terminateHandle config process) :: IO (Either SomeException Bool)
   case result of

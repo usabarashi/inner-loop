@@ -46,8 +46,8 @@ stopUnit unit = do
       (code, _, _) <- readProcessWithExitCode "timeout" ["10", "systemctl", "stop", unit <> suffix] ""
       case code of
         ExitSuccess -> do
-          _ <- waitInactive (unit <> suffix) (20 :: Int)
-          pure (Right ())
+          stopped <- waitInactive (unit <> suffix) (20 :: Int)
+          if stopped then pure (Right ()) else go rest
         ExitFailure _ -> go rest
 
 readUnitSnapshot :: String -> IO (Either String UnitSnapshot)
@@ -64,13 +64,13 @@ readUnitSnapshot unit = do
             Left _ -> go rest
         ExitFailure _ -> go rest
 
-waitInactive :: String -> Int -> IO ()
-waitInactive _ 0 = pure ()
+waitInactive :: String -> Int -> IO Bool
+waitInactive _ 0 = pure False
 waitInactive unit remaining = do
   (code, _, _) <- readProcessWithExitCode "timeout" ["1", "systemctl", "is-active", "--quiet", unit] ""
   case code of
     ExitSuccess -> threadDelay 100000 >> waitInactive unit (remaining - 1)
-    ExitFailure _ -> pure ()
+    ExitFailure _ -> pure True
 
 scopeUnit :: String -> String
 scopeUnit unit
