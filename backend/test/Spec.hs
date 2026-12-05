@@ -26,6 +26,7 @@ import InnerLoop.Container
 import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
 import qualified InnerLoop.Container.State as State
+import InnerLoop.Container.Unit
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
@@ -1302,6 +1303,21 @@ main = hspec $ do
         doesDirectoryExist (workspace </> "task-2") `shouldReturn` False
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
+
+  describe "systemd unit launch" $ do
+    it "builds fixed systemd-run arguments" $
+      unitRunnerArgs "inner-loop-task-1-7" 7 ["/bin/nspawn", "--quiet"]
+        `shouldBe` [ "systemd-run", "--quiet", "--scope", "--collect"
+                    , "--unit=inner-loop-task-1-7"
+                    , "--property=Environment=INNER_LOOP_GENERATION=7"
+                    , "--", "/bin/nspawn", "--quiet" ]
+
+    it "parses unit state" $
+      parseUnitShow "InvocationID=abc\nActiveState=active\nEnvironment=INNER_LOOP_GENERATION=7\n"
+        `shouldBe` Right (State.UnitSnapshot 7 "abc" True)
+
+    it "rejects incomplete unit state" $
+      parseUnitShow "InvocationID=abc\n" `shouldSatisfy` isLeft
 
   describe "launch state" $ do
     it "round trips a launch record" $

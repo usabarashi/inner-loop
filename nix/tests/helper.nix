@@ -64,5 +64,7 @@ pkgs.testers.nixosTest {
 
     response = json.loads(request("destroy", "task-1"))
     assert response["op"] == "destroyed", response
+    machine.succeed("test ! -e /srv/inner-loop-untrusted/workspace/task-1")
+
   '';
 }
