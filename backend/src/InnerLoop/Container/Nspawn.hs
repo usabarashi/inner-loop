@@ -24,15 +24,20 @@ import qualified InnerLoop.Container.State as State
 import InnerLoop.Container.Unit (readUnitSnapshot, stopUnit, unitRunnerArgs, waitUnitExit)
 import InnerLoop.Types (TaskId, taskIdText)
 import System.Directory (canonicalizePath, removeDirectory, removeDirectoryRecursive)
-import qualified System.Posix.Directory as Posix
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory)
+import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory, takeFileName)
 import System.IO (Handle)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setOwnerAndGroup)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
-import System.Posix.Types (CGid, CUid)
+import System.Posix.Types (CGid, CMode (..), CUid, Fd (..))
 import System.Posix.User (getEffectiveUserID)
+import System.Posix.IO (OpenFileFlags (directory, nofollow), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd, openFdAt)
+import Control.Exception (bracket)
+import Foreign.C (CString)
+import Foreign.C.Error (throwErrnoIfMinus1_)
+import Foreign.C.Types (CInt (..))
+import Foreign.C.String (withCString)
 import System.Process
 import System.Timeout (timeout)
 
@@ -57,6 +62,8 @@ data NspawnHooks = NspawnHooks
 
 defaultNspawnHooks :: NspawnHooks
 defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing False
+
+foreign import ccall unsafe "mkdirat" c_mkdirat :: CInt -> CString -> CMode -> IO CInt
 
 data InvalidTaskId = InvalidTaskId deriving (Show)
 instance Exception InvalidTaskId
@@ -307,11 +314,30 @@ startContainer config containers generations tid = mask $ \restore -> do
       let relative = makeRelative root workspace
        in null relative || (not (".." `elem` splitDirectories relative) && not ("/" `isPrefixOf` relative))
 
+createWorkspaceDirectory :: FilePath -> IO ()
+createWorkspaceDirectory path = do
+  let parent = takeDirectory path
+      components = filter (/= "/") (splitDirectories parent)
+  bracket
+    (openFd "/" ReadOnly defaultFileFlags { directory = True, nofollow = True })
+    closeFd
+    (\root -> walk root components)
+  where
+    name = takeFileName path
+
+    walk (Fd fd) [] =
+      withCString name (\cname -> throwErrnoIfMinus1_ "mkdirat" (c_mkdirat fd cname 0o700))
+    walk fd (component : rest) =
+      bracket
+        (openFdAt (Just fd) component ReadOnly defaultFileFlags { directory = True, nofollow = True })
+        closeFd
+        (\next -> walk next rest)
+
 prepareWorkspace :: NspawnConfig -> FilePath -> IO ()
 prepareWorkspace config path = do
   uid <- getEffectiveUserID
   when (uid == 0) (requireRootOwnedParent path)
-  created <- try (Posix.createDirectory path 0o700) :: IO (Either IOException ())
+  created <- try (createWorkspaceDirectory path) :: IO (Either IOException ())
   case created of
     Left err
       | isAlreadyExistsError err -> throwIO WorkspaceExists

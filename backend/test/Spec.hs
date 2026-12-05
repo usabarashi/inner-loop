@@ -3,7 +3,7 @@
 module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
-import Control.Concurrent.MVar (modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, bracketOnError, catch, finally, fromException, throwIO, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, unless, void, when)
@@ -628,6 +628,52 @@ main = hspec $ do
         `shouldReturn` ContainerFailed "destroy_failed"
       handleContainerRequest containers actions (WaitContainer sampleTaskId)
         `shouldReturn` ContainerExited 0 Nothing
+    it "serializes an unknown destroy against a same-ID start" $ do
+      containers <- newMVar Map.empty
+      entered <- newEmptyMVar
+      release <- newEmptyMVar
+      done <- newEmptyMVar :: IO (MVar (Either SomeException ContainerResponse))
+      let serialized = actions
+            { helperDestroy = \_ -> putMVar entered () >> takeMVar release >> pure (Right ())
+            , helperStart = \_ -> ioError (userError "start ran during destroy")
+            }
+      worker <- forkFinally (handleContainerRequest containers serialized (DestroyContainer sampleTaskId)) (putMVar done)
+      takeMVar entered
+      handleContainerRequest containers serialized (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "already_started"
+      putMVar release ()
+      result <- takeMVar done
+      case result of
+        Right ContainerDestroyed -> pure ()
+        _ -> expectationFailure ("unexpected destroy result: " <> show (either (const "exception") show result))
+      void (killThread worker)
+
+    it "releases an unknown destroy reservation when cancelled" $ do
+      containers <- newMVar Map.empty
+      entered <- newEmptyMVar
+      done <- newEmptyMVar
+      let blocking = actions
+            { helperDestroy = \_ -> putMVar entered () >> threadDelay 10000000 >> pure (Right ())
+            , helperStart = \_ -> pure (Right "container-2")
+            }
+      worker <- forkFinally (handleContainerRequest containers blocking (DestroyContainer sampleTaskId)) (putMVar done)
+      takeMVar entered
+      killThread worker
+      void (takeMVar done)
+      handleContainerRequest containers blocking (StartContainer sampleTaskId)
+        `shouldReturn` ContainerStarted "container-2"
+
+    it "does not call wait or stop for unknown tasks" $ do
+      containers <- newMVar Map.empty
+      let inert = actions
+            { helperWait = \_ -> ioError (userError "wait was called")
+            , helperStop = \_ -> ioError (userError "stop was called")
+            }
+      handleContainerRequest containers inert (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_found"
+      handleContainerRequest containers inert (StopContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_found"
+
     it "reports not_found for wait and stop" $ do
       containers <- newMVar Map.empty
       handleContainerRequest containers actions (WaitContainer sampleTaskId)
