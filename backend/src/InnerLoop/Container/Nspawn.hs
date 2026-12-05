@@ -182,7 +182,12 @@ startContainer config containers generations tid = mask $ \restore -> do
                   cleanupStart = do
                     setCleaning containers containerId generation container
                     reaped <- runCleanup config containers containerId generation container
-                    if reaped then (removeDirectoryRecursive directory `finally` removeIfGeneration containers containerId generation) else pure ()
+                    if reaped
+                      then do
+                        _ <- timeout 2000000 (containerWait container)
+                        (removeWorkspace config directory >> removeIfGeneration containers containerId generation)
+                          `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
+                      else pure ()
               (do
                  maybe (pure ()) (\hook -> hook handle) (hookAfterSpawn (nspawnHooks config))
                  published <- modifyMVar containers $ \current ->
@@ -312,19 +317,23 @@ destroyContainer config containers containerId = mask $ \restore -> do
             Nothing -> pure (Left "destroy_failed")
   where
     destroyOwned _generation container = do
-      reaped <- terminateHandle config (containerProcess container)
-      if not reaped
-        then pure (Left "destroy_failed")
-        else do
-          exited <- timeout 2000000 (containerWait container)
-          case exited of
-            Nothing -> pure (Left "destroy_failed")
-            Just _ -> do
+      _ <- terminateHandle config (containerProcess container)
+      exited <- timeout 5000000 (containerWait container)
+      case exited of
+        Nothing -> pure (Left "destroy_failed")
+        Just _ -> do
               workspace <- workspaceDirectory config containerId
               removed <- try (removeWorkspace config workspace) :: IO (Either IOException ())
               case removed of
                 Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
                 _ -> pure (Right ())
+
+setDestroyFailed :: MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO ()
+setDestroyFailed containers containerId generation container =
+  modifyMVar_ containers $ \current ->
+    pure $ case Map.lookup containerId current of
+      Just slot | slotGeneration slot == generation -> Map.insert containerId (DestroyFailed generation container) current
+      _ -> current
 
 restoreDestroyFailed :: MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO ()
 restoreDestroyFailed containers containerId generation container =

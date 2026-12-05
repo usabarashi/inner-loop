@@ -1259,6 +1259,40 @@ main = hspec $ do
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
+    it "keeps automatic cleanup retryable when workspace removal fails" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\ntouch .ready\nwhile :; do sleep 1; done\n"
+        callProcess "chmod" ["755", script]
+        entered <- newEmptyMVar
+        done <- newEmptyMVar
+        removeCalls <- newIORef (0 :: Int)
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+            { hookAfterSpawn = Just $ \_ -> putMVar entered () >> threadDelay 2000000
+            , hookRemoveWorkspace = Just $ \path -> do
+                attempt <- atomicModifyIORef' removeCalls (\value -> (value + 1, value))
+                if attempt == 0 then ioError (userError "remove failed") else removeDirectoryRecursive path
+            }
+          }
+        worker <- forkFinally (helperStart actions runnerTaskId) (putMVar done)
+        takeMVar entered
+        killThread worker
+        finished <- timeout 10000000 (takeMVar done)
+        finished `shouldSatisfy` isJust
+        helperStart actions runnerTaskId `shouldReturn` Left "not_ready"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
