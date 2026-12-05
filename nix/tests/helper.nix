@@ -35,7 +35,13 @@ pkgs.testers.nixosTest {
     import time
 
     def activate():
-        machine.succeed("${pkgs.socat}/bin/socat - UNIX-CONNECT:/run/inner-loop/helper.sock < /dev/null")
+        for _ in range(50):
+            status, _ = machine.execute("${pkgs.socat}/bin/socat - UNIX-CONNECT:/run/inner-loop/helper.sock < /dev/null")
+            if status == 0:
+                break
+            time.sleep(0.1)
+        else:
+            machine.fail("helper socket did not accept a connection")
         machine.wait_for_unit("inner-loop-container-helper.service")
 
     def request(op, task):
@@ -132,6 +138,16 @@ pkgs.testers.nixosTest {
     response = json.loads(request("destroy", "task-5"))
     assert response["op"] == "failed", response
     machine.succeed("test -e /srv/inner-loop-untrusted/workspace/task-5/sentinel")
+    machine.succeed("systemctl kill -s KILL inner-loop-task-5-77.service")
+    machine.succeed("systemctl reset-failed inner-loop-task-5-77.service || true")
+    machine.succeed("systemctl stop inner-loop-container-helper.service")
+    machine.succeed("systemctl reset-failed inner-loop-container-helper.service || true")
+    machine.succeed("systemctl reset-failed inner-loop-container-helper.socket || true")
+    machine.succeed("systemctl restart inner-loop-container-helper.socket")
+    machine.wait_for_unit("inner-loop-container-helper.socket")
+    activate()
+    machine.succeed("test ! -e /srv/inner-loop-untrusted/workspace/task-5/sentinel")
+    machine.succeed("test ! -e /srv/inner-loop-untrusted/workspace/state/task-5.json")
 
   '';
 }

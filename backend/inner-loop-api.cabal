@@ -12,6 +12,8 @@ library
       InnerLoop.Container
       InnerLoop.Container.Helper
       InnerLoop.Container.Nspawn
+      InnerLoop.Container.Client
+      InnerLoop.Container.Runner
       InnerLoop.Container.State
       InnerLoop.Container.Unit
       InnerLoop.StateMachine

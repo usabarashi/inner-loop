@@ -158,8 +158,8 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.runner == "local";
-        message = "The nspawn runner is not implemented yet; set services.inner-loop.runner = \"local\".";
+        assertion = cfg.runner == "local" || cfg.containerHelper.enable;
+        message = "The nspawn runner requires services.inner-loop.containerHelper.enable.";
       }
       {
         assertion = loopbackHost || cfg.allowedHosts != [ ];
@@ -323,6 +323,9 @@ in
         INNER_LOOP_MAX_CONCURRENCY = toString cfg.max_concurrency;
         INNER_LOOP_TIMEOUT_SECONDS = toString cfg.timeout;
         INNER_LOOP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
+      }
+      // lib.optionalAttrs (cfg.runner == "nspawn" && cfg.containerHelper.enable) {
+        INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
       }
       // lib.optionalAttrs (cfg.agentGhOpRef != null) {
         AGENT_GH_OP_REF = cfg.agentGhOpRef;

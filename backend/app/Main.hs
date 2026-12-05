@@ -9,7 +9,8 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnv, shutdownApp)
 import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded)
-import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawn, newRunner, piArguments)
+import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawn, localStop, newRunner, piArguments)
+import InnerLoop.Container.Runner (nspawnSpawn, nspawnStop)
 import InnerLoop.Store (emptyStore)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
 import System.Directory (doesDirectoryExist)
@@ -32,10 +33,15 @@ main = do
   model <- lookupModel
   maxConcurrency <- readPositiveIntBounded "INNER_LOOP_MAX_CONCURRENCY" 2 64
   timeoutSeconds <- readPositiveIntBounded "INNER_LOOP_TIMEOUT_SECONDS" 1800 86400
+  helperSocket <- lookupEnv "INNER_LOOP_HELPER_SOCKET"
   store <- newTVarIO emptyStore
-  let runnerConfig =
+  let (spawn, stop) = case helperSocket of
+        Just socket -> (nspawnSpawn socket, nspawnStop socket)
+        Nothing -> (localSpawn piPath (piArguments model), localStop)
+      runnerConfig =
         (defaultRunnerConfig piPath workspace)
-          { runnerSpawn = localSpawn piPath (piArguments model)
+          { runnerSpawn = spawn
+          , runnerStop = stop
           , runnerMaxConcurrency = maxConcurrency
           , runnerDefaultTimeoutSeconds = timeoutSeconds
           , runnerLogRoot = logRoot
