@@ -8,6 +8,9 @@ module InnerLoop.Container.State
   , writeLaunchRecord
   , readLaunchRecord
   , removeLaunchRecord
+  , UnitSnapshot (..)
+  , LaunchDecision (..)
+  , reconcileLaunch
   ) where
 
 import Control.Exception (IOException, bracket, try)
@@ -28,6 +31,16 @@ data LaunchPhase = Creating | Running
 instance ToJSON LaunchPhase
 instance FromJSON LaunchPhase
 
+data UnitSnapshot = UnitSnapshot
+  { unitGeneration :: Integer
+  , unitInvocation :: String
+  , unitActive :: Bool
+  }
+  deriving (Eq, Show)
+
+data LaunchDecision = RecoverLaunch | PreserveLaunch | RemoveFinishedLaunch
+  deriving (Eq, Show)
+
 data LaunchRecord = LaunchRecord
   { launchTaskId :: Text
   , launchContainerId :: Text
@@ -40,6 +53,17 @@ data LaunchRecord = LaunchRecord
 
 instance ToJSON LaunchRecord
 instance FromJSON LaunchRecord
+
+reconcileLaunch :: LaunchRecord -> Maybe UnitSnapshot -> LaunchDecision
+reconcileLaunch record snapshot =
+  case snapshot of
+    Nothing -> PreserveLaunch
+    Just unit
+      | launchGeneration record /= unitGeneration unit -> PreserveLaunch
+      | not (unitActive unit) -> RemoveFinishedLaunch
+      | launchPhase record == Creating -> RecoverLaunch
+      | launchInvocation record == Just (unitInvocation unit) -> RecoverLaunch
+      | otherwise -> PreserveLaunch
 
 statePath :: FilePath -> Text -> FilePath
 statePath root taskId = root </> "state" </> show taskId <> ".json"

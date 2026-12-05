@@ -1312,6 +1312,20 @@ main = hspec $ do
         State.writeLaunchRecord path record
         State.readLaunchRecord path `shouldReturn` Right record
 
+    it "reconciles creating launches by generation" $ do
+      let record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+          matching = State.UnitSnapshot 7 "abc" True
+          mismatched = State.UnitSnapshot 8 "abc" True
+      State.reconcileLaunch record (Just matching) `shouldBe` State.RecoverLaunch
+      State.reconcileLaunch record (Just mismatched) `shouldBe` State.PreserveLaunch
+      State.reconcileLaunch record Nothing `shouldBe` State.PreserveLaunch
+
+    it "requires invocation match for running launches" $ do
+      let record = State.LaunchRecord "task-1" "task-1" 7 State.Running "inner-loop-task-1-7" (Just "abc")
+      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" True)) `shouldBe` State.RecoverLaunch
+      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "other" True)) `shouldBe` State.PreserveLaunch
+      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" False)) `shouldBe` State.RemoveFinishedLaunch
+
     it "replaces a record atomically" $
       withSystemTempDirectory "inner-loop-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
