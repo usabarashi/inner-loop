@@ -51,6 +51,11 @@
             inherit pkgs;
             rootfs = self.packages.${pkgs.stdenv.hostPlatform.system}.container-rootfs;
           };
+          helper-test = import ./nix/tests/helper.nix {
+            inherit pkgs;
+            package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+            rootfs = self.packages.${pkgs.stdenv.hostPlatform.system}.container-rootfs;
+          };
           container-system =
             self.nixosConfigurations.${pkgs.stdenv.hostPlatform.system}.config.system.build.toplevel;
           container-rootfs = import ./nix/container-rootfs.nix {
@@ -96,10 +101,70 @@
         };
       });
 
-      checks = forAllSystems (pkgs: {
-        haskell = haskellPackage pkgs;
+      checks = forAllSystems (
+        pkgs:
+        {
+          haskell = haskellPackage pkgs;
 
-        tla =
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          module-eval =
+            let
+              base = {
+                boot.loader.grub.devices = [ "/dev/sda" ];
+                fileSystems."/" = {
+                  device = "/dev/sda1";
+                  fsType = "ext4";
+                };
+                system.stateVersion = "24.05";
+                services.inner-loop = {
+                  enable = true;
+                  package = pkgs.hello;
+                  piPath = "/bin/pi";
+                  home = "/srv/inner-loop-home";
+                  workspaceRoot = "/srv/inner-loop-workspace";
+                  logRoot = "/srv/inner-loop-logs";
+                  containerHelper = {
+                    enable = true;
+                    rootfs = "/tmp/rootfs";
+                  };
+                };
+              };
+              assertions = extra: (nixpkgs.lib.nixosSystem {
+                system = pkgs.stdenv.hostPlatform.system;
+                modules = [
+                  ./nix/module.nix
+                  base
+                  extra
+                ];
+              }).config.assertions;
+              workspaceFailure = extra:
+                builtins.any
+                  (entry:
+                    nixpkgs.lib.hasPrefix
+                      "services.inner-loop.containerHelper.workspaceRoot must not be equal to or under a user-writable directory."
+                      entry.message)
+                  (builtins.filter (entry: !entry.assertion) (assertions extra));
+              safe = !(workspaceFailure { });
+              rejects = extra: workspaceFailure extra;
+            in
+            if
+              safe
+              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home"; }
+              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-workspace"; }
+              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-logs"; }
+              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home/child"; }
+              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv//inner-loop-home/./child"; }
+              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home/../other"; }
+              && rejects { services.inner-loop.home = nixpkgs.lib.mkForce "/"; }
+              && !(workspaceFailure { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home-other"; })
+            then
+              pkgs.runCommand "inner-loop-module-eval" { } "touch $out"
+            else
+              throw "inner-loop module assertions did not reject unsafe workspace paths";
+        }
+        // {
+          tla =
           pkgs.runCommand "inner-loop-tla"
             {
               nativeBuildInputs = [

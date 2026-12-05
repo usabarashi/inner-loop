@@ -125,6 +125,34 @@ in
       default = [ ];
       description = "Additional host:port values for the HTTP Host allowlist.";
     };
+    containerHelper = {
+      enable = lib.mkEnableOption "the root container helper";
+      socketPath = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/inner-loop/helper.sock";
+        description = "Unix socket used by the API to reach the root container helper.";
+      };
+      rootfs = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = "Prepared nspawn root filesystem. Required when the helper is enabled.";
+      };
+      workspaceRoot = lib.mkOption {
+        type = lib.types.path;
+        default = "/var/lib/inner-loop-helper";
+        description = "Root-owned parent for task workspaces created by the helper. The API user must not be able to replace it.";
+      };
+      store = lib.mkOption {
+        type = lib.types.str;
+        default = "/nix/store";
+        description = "Host store bound read-only into the container.";
+      };
+      timeoutSeconds = lib.mkOption {
+        type = lib.types.ints.between 1 3600;
+        default = 30;
+        description = "Per-request helper deadline in seconds.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -136,6 +164,56 @@ in
       {
         assertion = loopbackHost || cfg.allowedHosts != [ ];
         message = "A non-loopback API address requires services.inner-loop.allowedHosts.";
+      }
+      {
+        assertion = !cfg.containerHelper.enable || cfg.containerHelper.rootfs != null;
+        message = "services.inner-loop.containerHelper.rootfs is required when the helper is enabled.";
+      }
+      {
+        assertion = !cfg.containerHelper.enable || lib.hasPrefix "/" cfg.piPath;
+        message = "services.inner-loop.piPath must be absolute when the container helper is enabled.";
+      }
+      {
+        assertion =
+          !cfg.containerHelper.enable
+          || (
+            let
+              parts = value:
+                builtins.filter (part: part != "" && part != ".") (lib.splitString "/" (toString value));
+              normalize = value: "/" + lib.concatStringsSep "/" (parts value);
+              isNormal = value: lib.hasPrefix "/" (toString value) && !(builtins.any (part: part == "..") (parts value));
+              path = normalize cfg.containerHelper.workspaceRoot;
+              userPaths = map normalize [
+                cfg.home
+                cfg.workspaceRoot
+                cfg.logRoot
+              ];
+            in
+            isNormal cfg.containerHelper.workspaceRoot
+            && builtins.all (userPath: isNormal userPath) [
+              cfg.home
+              cfg.workspaceRoot
+              cfg.logRoot
+            ]
+            && builtins.all
+              (userPath:
+                path != userPath
+                && userPath != "/"
+                && !lib.hasPrefix "${userPath}/" path)
+              userPaths
+          );
+        message = "services.inner-loop.containerHelper.workspaceRoot must not be equal to or under a user-writable directory.";
+      }
+      {
+        assertion =
+          !cfg.containerHelper.enable
+          || (
+            builtins.dirOf cfg.containerHelper.socketPath == "/run/inner-loop"
+            && builtins.baseNameOf cfg.containerHelper.socketPath != ""
+            && builtins.baseNameOf cfg.containerHelper.socketPath != "."
+            && builtins.baseNameOf cfg.containerHelper.socketPath != ".."
+          );
+        message = "services.inner-loop.containerHelper.socketPath must name one file directly under /run/inner-loop.";
       }
     ];
 
@@ -155,12 +233,62 @@ in
       "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -"
       "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -"
       "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
-    ];
+    ]
+    ++ lib.optional cfg.containerHelper.enable "d /run/inner-loop 0750 root ${cfg.group} -"
+    ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -";
+
+    systemd.sockets.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
+      description = "inner-loop container helper socket";
+      wantedBy = [ "sockets.target" ];
+      listenStreams = [ cfg.containerHelper.socketPath ];
+      socketConfig = {
+        SocketMode = "0660";
+        SocketUser = "root";
+        SocketGroup = cfg.group;
+        RemoveOnStop = true;
+      };
+    };
+
+    systemd.services.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
+      description = "inner-loop root container helper";
+      after = [ "systemd-tmpfiles-setup.service" ];
+      # nspawn sets up mounts and namespaces; validate any systemd sandboxing changes in a Linux VM.
+      serviceConfig = {
+        ExecStart = pkgs.writeShellScript "inner-loop-container-helper" ''
+          set -euo pipefail
+          uid="$(${pkgs.coreutils}/bin/id -u -- ${lib.escapeShellArg cfg.user})"
+          gid="$(${pkgs.getent}/bin/getent group ${lib.escapeShellArg cfg.group} | ${pkgs.coreutils}/bin/cut -d: -f3)"
+          case "$uid" in
+            ""|*[!0-9]*) echo "cannot resolve helper user" >&2; exit 1 ;;
+          esac
+          case "$gid" in
+            ""|*[!0-9]*) echo "cannot resolve helper group" >&2; exit 1 ;;
+          esac
+          export INNER_LOOP_HELPER_UID="$uid" INNER_LOOP_HELPER_GID="$gid"
+          exec ${cfg.package}/bin/inner-loop-container-helper
+        '';
+        User = "root";
+        Group = "root";
+        Restart = "on-failure";
+        KillMode = "process";
+      };
+      environment = {
+        INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
+        INNER_LOOP_HELPER_LISTEN_FD = "3";
+        INNER_LOOP_HELPER_WORKSPACE_ROOT = cfg.containerHelper.workspaceRoot;
+        INNER_LOOP_HELPER_ROOTFS = toString cfg.containerHelper.rootfs;
+        INNER_LOOP_HELPER_PI = cfg.piPath;
+        INNER_LOOP_HELPER_MODEL = cfg.model;
+        INNER_LOOP_HELPER_STORE = cfg.containerHelper.store;
+        INNER_LOOP_HELPER_TIMEOUT_SECONDS = toString cfg.containerHelper.timeoutSeconds;
+      };
+    };
 
     systemd.services.inner-loop = {
       description = "inner-loop task API";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ];
+      after = [ "network.target" ] ++ lib.optional cfg.containerHelper.enable "inner-loop-container-helper.socket";
+      requires = lib.optional cfg.containerHelper.enable "inner-loop-container-helper.socket";
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/inner-loop-server";
         User = cfg.user;

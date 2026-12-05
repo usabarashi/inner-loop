@@ -27,18 +27,19 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Map.Strict (Map)
+import qualified Data.Text as T
 import qualified Data.Map.Strict as Map
 import Foreign.C.Types (CUInt)
 import InnerLoop.Container
-import InnerLoop.Types (TaskId)
+import InnerLoop.Types (TaskId, taskIdText)
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory (removeFile)
 import System.FilePath (isAbsolute, splitDirectories, takeDirectory)
 import System.IO.Error (isDoesNotExistError, isResourceVanishedError)
 import System.Posix.Files (fileMode, fileOwner, getFileStatus, setFileCreationMask, setFileMode, setOwnerAndGroup)
-import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
-import System.Posix.Types (CGid, CUid)
+import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat), OpenMode (ReadWrite), closeFd, defaultFileFlags, dupTo, openFd, setLock)
+import System.Posix.Types (CGid, CUid, Fd (..))
 import System.IO (SeekMode (AbsoluteSeek))
 import System.Timeout (timeout)
 
@@ -89,6 +90,7 @@ data HelperConfig = HelperConfig
   , helperRequireProtectedDirectory :: Bool
   , helperMaxConnections :: Int
   , helperRequestTimeoutMicros :: Int
+  , helperListeningFd :: Maybe Int
   , helperActions :: HelperActions
   }
 
@@ -126,6 +128,9 @@ handleContainerRequest containers actions request =
         Right () -> do
           result <- restore (helperStart actions tid)
           case result of
+            Left code
+              | code `elem` ["workspace_exists", "workspace_create_failed", "workspace_ownership_failed", "invalid_workspace", "invalid_task_id"] ->
+                  finishStart tid (ContainerFailed code)
             Left _ -> finishStart tid (ContainerFailed "start_failed")
             Right containerId ->
               case validContainerId containerId of
@@ -159,11 +164,11 @@ handleContainerRequest containers actions request =
     StopContainer tid -> do
       transition <- modifyMVar containers $ \current ->
         case Map.lookup tid current of
-          Nothing -> pure (current, Left (Nothing, "not_found"))
+          Nothing -> pure (current, Left "not_found")
           Just (Running containerId) -> pure (Map.insert tid (Stopping containerId) current, Right (Running containerId, containerId))
-          Just _ -> pure (current, Left (Nothing, "not_ready"))
+          Just _ -> pure (current, Left "not_ready")
       case transition of
-        Left (_, code) -> pure (ContainerFailed code)
+        Left code -> pure (ContainerFailed code)
         Right (previous, containerId) -> do
           result <- safeAction (helperStop actions containerId)
           case result of
@@ -175,24 +180,40 @@ handleContainerRequest containers actions request =
               setState containers tid (Stopping containerId) (Stopped containerId)
               pure ContainerStopped
     DestroyContainer tid -> do
-      transition <- modifyMVar containers $ \current ->
-        case Map.lookup tid current of
-          Nothing -> pure (current, Left (Nothing, "not_found"))
-          Just state@(Running containerId) -> pure (Map.insert tid (Destroying containerId) current, Right (state, containerId))
-          Just state@(Stopped containerId) -> pure (Map.insert tid (Destroying containerId) current, Right (state, containerId))
-          Just _ -> pure (current, Left (Nothing, "not_ready"))
-      case transition of
-        Left (_, code) -> pure (ContainerFailed code)
-        Right (previous, containerId) -> do
-          result <- safeAction (helperDestroy actions containerId)
-          case result of
-            Left (ActionRejected _) -> do
-              revertState containers tid (Destroying containerId) previous
-              pure (ContainerFailed "destroy_failed")
-            Left ActionThrew -> pure (ContainerFailed "destroy_failed")
-            Right () -> do
-              deleteState containers tid (Destroying containerId)
-              pure ContainerDestroyed
+      known <- Map.member tid <$> readMVar containers
+      if not known
+        then mask $ \restore -> do
+          claimed <- modifyMVar containers $ \current ->
+            pure $ case Map.lookup tid current of
+              Nothing -> (Map.insert tid (Destroying "") current, True)
+              Just _ -> (current, False)
+          if not claimed
+            then pure (ContainerFailed "not_ready")
+            else do
+              result <- restore (safeAction (helperDestroy actions (T.unpack (taskIdText tid)))) `finally` deleteState containers tid (Destroying "")
+              pure $ case result of
+                Right () -> ContainerDestroyed
+                Left (ActionRejected "not_found") -> ContainerFailed "not_found"
+                Left _ -> ContainerFailed "destroy_failed"
+        else do
+          transition <- modifyMVar containers $ \current ->
+            case Map.lookup tid current of
+              Nothing -> pure (current, Left "not_found")
+              Just state@(Running containerId) -> pure (Map.insert tid (Destroying containerId) current, Right (state, containerId))
+              Just state@(Stopped containerId) -> pure (Map.insert tid (Destroying containerId) current, Right (state, containerId))
+              Just _ -> pure (current, Left "not_ready")
+          case transition of
+            Left code -> pure (ContainerFailed code)
+            Right (previous, containerId) -> do
+              result <- safeAction (helperDestroy actions containerId)
+              case result of
+                Left (ActionRejected _) -> do
+                  revertState containers tid (Destroying containerId) previous
+                  pure (ContainerFailed "destroy_failed")
+                Left ActionThrew -> pure (ContainerFailed "destroy_failed")
+                Right () -> do
+                  deleteState containers tid (Destroying containerId)
+                  pure ContainerDestroyed
   where
     finishStart tid response = do
       deleteState containers tid Starting
@@ -222,16 +243,28 @@ deleteState containers tid expected =
 serveContainerHelper :: HelperConfig -> IO ()
 serveContainerHelper config = do
   checkProtectedDirectory config
-  withStartupLock (helperSocketPath config <> ".lock") $ do
-    prepareSocketPath config
-    bracket (socket AF_UNIX Stream defaultProtocol) close $ \listener ->
-      bracket
-        (bindSocket config listener)
-        (const (removeSocket (helperSocketPath config)))
-        (\() -> do
-           protectSocketPath config
-           listen listener (max 1 (helperMaxConnections config + 1))
-           serveLoop config listener)
+  case helperListeningFd config of
+    Just fd ->
+      bracket (socket AF_UNIX Stream defaultProtocol) close $ \listener -> do
+        targetFd <- fdSocket listener
+        let target = Fd targetFd
+        when (target /= Fd (fromIntegral fd)) $ do
+          _ <- dupTo (Fd (fromIntegral fd)) target
+          closeFd (Fd (fromIntegral fd))
+        setNonBlockIfNeeded targetFd
+        setCloseOnExecIfNeeded targetFd
+        serveLoop config listener
+    Nothing ->
+      withStartupLock (helperSocketPath config <> ".lock") $ do
+        prepareSocketPath config
+        bracket (socket AF_UNIX Stream defaultProtocol) close $ \listener ->
+          bracket
+            (bindSocket config listener)
+            (const (removeSocket (helperSocketPath config)))
+            (\() -> do
+               protectSocketPath config
+               listen listener (max 1 (helperMaxConnections config + 1))
+               serveLoop config listener)
 
 bindSocket :: HelperConfig -> Socket -> IO ()
 bindSocket config listener =
@@ -340,12 +373,15 @@ prepareSocketPath config = do
       | otherwise -> probeSocket (helperSocketPath config)
 
 probeSocket :: FilePath -> IO ()
-probeSocket path =
-  bracket (socket AF_UNIX Stream defaultProtocol) close $ \probe -> do
-    connected <- try (connect probe (SockAddrUnix path))
-    case connected of
-      Right () -> ioError (userError "container helper socket is already in use")
-      Left (_ :: IOException) -> removeSocket path
+probeSocket path = go (20 :: Int)
+  where
+    go 0 = ioError (userError "container helper socket is already in use")
+    go remaining =
+      bracket (socket AF_UNIX Stream defaultProtocol) close $ \probe -> do
+        connected <- try (connect probe (SockAddrUnix path))
+        case connected of
+          Right () -> threadDelay 50000 >> go (remaining - 1)
+          Left (_ :: IOException) -> removeSocket path
 
 checkProtectedDirectory :: HelperConfig -> IO ()
 checkProtectedDirectory config =

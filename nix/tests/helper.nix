@@ -1,0 +1,88 @@
+{ pkgs, package, rootfs }:
+let
+  helperRootfs = pkgs.runCommand "inner-loop-helper-rootfs" { } ''
+    cp -r ${rootfs} $out
+    chmod -R u+w $out
+    cat > $out/bin/pi <<EOF
+#!${pkgs.bash}/bin/bash
+while :; do sleep 1; done
+EOF
+    chmod +x $out/bin/pi
+  '';
+in
+pkgs.testers.nixosTest {
+  name = "inner-loop-container-helper";
+
+  nodes.machine = { ... }: {
+    imports = [ ../module.nix ];
+    services.inner-loop = {
+      enable = true;
+      inherit package;
+      piPath = "/bin/pi";
+      model = "test/model";
+      home = "/var/lib/inner-loop-test-home";
+      containerHelper = {
+        enable = true;
+        rootfs = helperRootfs;
+        workspaceRoot = "/srv/inner-loop-untrusted/workspace";
+      };
+    };
+  };
+
+  testScript = ''
+    import json
+    import shlex
+
+    def request(op, task):
+        payload = json.dumps({"op": op, "task_id": task})
+        command = (
+            "printf '%s\\n' " + shlex.quote(payload)
+            + " | ${pkgs.socat}/bin/socat - UNIX-CONNECT:/run/inner-loop/helper.sock"
+        )
+        return machine.succeed(
+            "su -s ${pkgs.bash}/bin/bash inner-loop -c " + shlex.quote(command)
+        )
+
+    machine.wait_for_unit("inner-loop-container-helper.socket")
+    assert machine.succeed("systemctl show -p ActiveState --value inner-loop-container-helper.service").strip() == "inactive"
+    machine.wait_for_file("/run/inner-loop/helper.sock")
+    socket_inode = machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip()
+
+    machine.succeed("mkdir -p /srv/inner-loop-untrusted")
+    machine.succeed("mkdir -p /srv/safe-workspace")
+    machine.succeed("chmod 0755 /srv/safe-workspace")
+    machine.succeed("rm -rf /srv/inner-loop-untrusted/workspace")
+    machine.succeed("ln -s /srv/safe-workspace /srv/inner-loop-untrusted/workspace")
+    machine.succeed("chmod 0755 /srv/inner-loop-untrusted")
+
+    response = json.loads(request("start", "task-2"))
+    assert response["op"] == "failed", response
+    assert response["message"] == "workspace_ownership_failed", response
+    machine.succeed("test ! -e /srv/safe-workspace/task-2")
+
+    machine.succeed("rm /srv/inner-loop-untrusted/workspace")
+    machine.succeed("mkdir -p /srv/inner-loop-untrusted/workspace")
+    machine.succeed("chmod 0755 /srv/inner-loop-untrusted/workspace")
+    machine.succeed("chmod 0777 /srv/inner-loop-untrusted")
+
+    response = json.loads(request("start", "task-1"))
+    assert response["op"] == "failed", response
+    assert response["message"] == "workspace_ownership_failed", response
+
+    machine.wait_for_unit("inner-loop-container-helper.service")
+    machine.succeed("chmod 0755 /srv/inner-loop-untrusted")
+    response = json.loads(request("start", "task-1"))
+    assert (response["op"], response.get("message")) == ("started", None), response
+    assert machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip() == socket_inode
+
+
+    machine.succeed("test -f /srv/inner-loop-untrusted/workspace/state/task-1.json")
+    machine.succeed("systemctl restart inner-loop-container-helper.service")
+    machine.succeed("test -f /srv/inner-loop-untrusted/workspace/state/task-1.json")
+
+    response = json.loads(request("destroy", "task-1"))
+    assert response["op"] == "destroyed", response
+    machine.succeed("test ! -e /srv/inner-loop-untrusted/workspace/task-1")
+
+  '';
+}

@@ -3,8 +3,8 @@
 module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
-import Control.Concurrent.MVar (modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
-import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, catch, finally, fromException, throwIO, throwTo, try)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
+import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, bracketOnError, catch, finally, fromException, throwIO, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
@@ -25,6 +25,8 @@ import InnerLoop.Config
 import InnerLoop.Container
 import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
+import qualified InnerLoop.Container.State as State
+import InnerLoop.Container.Unit
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
@@ -626,6 +628,52 @@ main = hspec $ do
         `shouldReturn` ContainerFailed "destroy_failed"
       handleContainerRequest containers actions (WaitContainer sampleTaskId)
         `shouldReturn` ContainerExited 0 Nothing
+    it "serializes an unknown destroy against a same-ID start" $ do
+      containers <- newMVar Map.empty
+      entered <- newEmptyMVar
+      release <- newEmptyMVar
+      done <- newEmptyMVar :: IO (MVar (Either SomeException ContainerResponse))
+      let serialized = actions
+            { helperDestroy = \_ -> putMVar entered () >> takeMVar release >> pure (Right ())
+            , helperStart = \_ -> ioError (userError "start ran during destroy")
+            }
+      worker <- forkFinally (handleContainerRequest containers serialized (DestroyContainer sampleTaskId)) (putMVar done)
+      takeMVar entered
+      handleContainerRequest containers serialized (StartContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "already_started"
+      putMVar release ()
+      result <- takeMVar done
+      case result of
+        Right ContainerDestroyed -> pure ()
+        _ -> expectationFailure ("unexpected destroy result: " <> show (either (const "exception") show result))
+      void (killThread worker)
+
+    it "releases an unknown destroy reservation when cancelled" $ do
+      containers <- newMVar Map.empty
+      entered <- newEmptyMVar
+      done <- newEmptyMVar
+      let blocking = actions
+            { helperDestroy = \_ -> putMVar entered () >> threadDelay 10000000 >> pure (Right ())
+            , helperStart = \_ -> pure (Right "container-2")
+            }
+      worker <- forkFinally (handleContainerRequest containers blocking (DestroyContainer sampleTaskId)) (putMVar done)
+      takeMVar entered
+      killThread worker
+      void (takeMVar done)
+      handleContainerRequest containers blocking (StartContainer sampleTaskId)
+        `shouldReturn` ContainerStarted "container-2"
+
+    it "does not call wait or stop for unknown tasks" $ do
+      containers <- newMVar Map.empty
+      let inert = actions
+            { helperWait = \_ -> ioError (userError "wait was called")
+            , helperStop = \_ -> ioError (userError "stop was called")
+            }
+      handleContainerRequest containers inert (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_found"
+      handleContainerRequest containers inert (StopContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_found"
+
     it "reports not_found for wait and stop" $ do
       containers <- newMVar Map.empty
       handleContainerRequest containers actions (WaitContainer sampleTaskId)
@@ -1302,6 +1350,84 @@ main = hspec $ do
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
+  describe "systemd unit launch" $ do
+    it "builds fixed systemd-run arguments" $
+      unitRunnerArgs "inner-loop-task-1-7" 7 ["/bin/nspawn", "--quiet"]
+        `shouldBe` [ "systemd-run", "--quiet", "--collect"
+                    , "--unit=inner-loop-task-1-7"
+                    , "--property=Environment=INNER_LOOP_GENERATION=7"
+                    , "--", "/bin/nspawn", "--quiet" ]
+
+    it "parses unit state" $
+      parseUnitShow "InvocationID=abc\nActiveState=active\nEnvironment=INNER_LOOP_GENERATION=7\n"
+        `shouldBe` Right (State.UnitSnapshot 7 "abc" True Nothing)
+
+    it "rejects incomplete unit state" $
+      parseUnitShow "InvocationID=abc\n" `shouldSatisfy` isLeft
+
+  describe "launch state" $ do
+    it "round trips a launch record" $
+      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+        createDirectoryIfMissing True (directory </> "state")
+        let path = State.statePath directory "task-1"
+            record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+        State.writeLaunchRecord path record
+        State.readLaunchRecord path `shouldReturn` Right record
+
+    it "builds a bounded unit name" $ do
+      State.launchUnitName "task-1" 7 `shouldBe` Just "inner-loop-task-1-7"
+      State.launchUnitName "Task-1" 7 `shouldBe` Nothing
+      State.launchUnitName "task-1" 0 `shouldBe` Nothing
+
+    it "creates a private state directory" $
+      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+        State.ensureStateDirectory directory
+        status <- getFileStatus (directory </> "state")
+        fileMode status .&. 0o777 `shouldBe` 0o700
+
+    it "lists only state files" $
+      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+        createDirectoryIfMissing True (directory </> "state")
+        let first = State.LaunchRecord "task-1" "task-1" 1 State.Creating "inner-loop-task-1-1" Nothing
+        State.writeLaunchRecord (State.statePath directory "task-1") first
+        writeFile (directory </> "state" </> "ignored.txt") "x"
+        records <- State.listLaunchRecords directory
+        map (either (const Nothing) (Just . T.unpack . State.launchTaskId) . snd) records `shouldBe` [Just "task-1"]
+
+    it "reports corrupt state instead of inventing a launch" $
+      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+        createDirectoryIfMissing True (directory </> "state")
+        let path = State.statePath directory "task-1"
+        writeFile path "{not json"
+        result <- State.readLaunchRecord path
+        result `shouldSatisfy` isLeft
+        State.removeLaunchRecord path
+        doesFileExist path `shouldReturn` False
+
+    it "reconciles creating launches by generation" $ do
+      let record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+          matching = State.UnitSnapshot 7 "abc" True Nothing
+          mismatched = State.UnitSnapshot 8 "abc" True Nothing
+      State.reconcileLaunch record (Just matching) `shouldBe` State.RecoverLaunch
+      State.reconcileLaunch record (Just mismatched) `shouldBe` State.PreserveLaunch
+      State.reconcileLaunch record Nothing `shouldBe` State.PreserveLaunch
+
+    it "requires invocation match for running launches" $ do
+      let record = State.LaunchRecord "task-1" "task-1" 7 State.Running "inner-loop-task-1-7" (Just "abc")
+      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" True Nothing)) `shouldBe` State.RecoverLaunch
+      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "other" True Nothing)) `shouldBe` State.PreserveLaunch
+      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" False Nothing)) `shouldBe` State.RemoveFinishedLaunch
+
+    it "replaces a record atomically" $
+      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+        createDirectoryIfMissing True (directory </> "state")
+        let path = State.statePath directory "task-1"
+            first = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+            second = first { State.launchPhase = State.Running, State.launchInvocation = Just "abc" }
+        State.writeLaunchRecord path first
+        State.writeLaunchRecord path second
+        State.readLaunchRecord path `shouldReturn` Right second
+
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
@@ -1348,6 +1474,8 @@ main = hspec $ do
                   , helperRequireProtectedDirectory = False
                   , helperMaxConnections = 16
                   , helperRequestTimeoutMicros = 2000000
+                  , helperListeningFd = Nothing
+
                   , helperActions = actions
                   }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1386,6 +1514,8 @@ main = hspec $ do
                   , helperRequireProtectedDirectory = False
                   , helperMaxConnections = 16
                   , helperRequestTimeoutMicros = 2000000
+                  , helperListeningFd = Nothing
+
                   , helperActions = actions
                   }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1424,6 +1554,8 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
+
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1465,6 +1597,7 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = True
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
                 , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ()))
                 }
         serveContainerHelper config `shouldThrow` (\(_ :: IOException) -> True)
@@ -1490,6 +1623,8 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
+
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1515,6 +1650,8 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
+
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1540,6 +1677,8 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 100000
+                , helperListeningFd = Nothing
+
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1564,6 +1703,8 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 1
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
+
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -1603,6 +1744,7 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 1
                 , helperRequestTimeoutMicros = 100000
+                , helperListeningFd = Nothing
                 , helperActions = waiting
                 }
             requestOn request = do
@@ -1644,6 +1786,7 @@ main = hspec $ do
                 , helperRequireProtectedDirectory = False
                 , helperMaxConnections = 1
                 , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
                 , helperActions = slowStart
                 }
             withServer cfg action =
@@ -1663,9 +1806,18 @@ main = hspec $ do
                    waitForFile path
                    action (threadId, done))
             withConnection action =
-              bracket (socket AF_UNIX Stream defaultProtocol) close $ \connection -> do
+              bracket (connectLoop (100 :: Int)) close action
+            connectLoop 0 =
+              bracketOnError (socket AF_UNIX Stream defaultProtocol) close $ \connection -> do
                 connect connection (SockAddrUnix path)
-                action connection
+                pure connection
+            connectLoop remaining = do
+              attempt <- try (bracketOnError (socket AF_UNIX Stream defaultProtocol) close (\connection -> connect connection (SockAddrUnix path) >> pure connection)) :: IO (Either IOException Socket)
+              case attempt of
+                Right connection -> pure connection
+                Left err
+                  | isResourceVanishedError err || isDoesNotExistError err -> threadDelay 10000 >> connectLoop (remaining - 1)
+                  | otherwise -> throwIO err
         withServer config $ \(serverThread, serverDone) ->
           withConnection $ \connection -> do
             NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")

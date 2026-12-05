@@ -3,11 +3,15 @@
 module Main (main) where
 
 import Control.Exception (IOException, catch)
+import Control.Monad (unless, when)
 import Foreign.C.Types (CUInt)
 import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
 import System.Environment (getEnv, lookupEnv)
 import System.Exit (exitFailure)
+import System.Posix.Files (getFdStatus, isSocket)
+import System.Posix.Process (getProcessID)
+import System.Posix.Types (Fd (..))
 import System.IO (hPutStrLn, stderr)
 
 main :: IO ()
@@ -21,6 +25,8 @@ main = do
   model <- readModelEnv "INNER_LOOP_HELPER_MODEL"
   store <- readPathEnv "INNER_LOOP_HELPER_STORE"
   timeoutSeconds <- readTimeoutEnv "INNER_LOOP_HELPER_TIMEOUT_SECONDS"
+  listeningFd <- readOptionalIdEnv "INNER_LOOP_HELPER_LISTEN_FD"
+  mapM_ validateActivation listeningFd
   actions <-
     nspawnActions
       NspawnConfig
@@ -30,7 +36,7 @@ main = do
         , nspawnPiPath = piPath
         , nspawnModel = model
         , nspawnStore = store
-        , nspawnHooks = defaultNspawnHooks
+        , nspawnHooks = defaultNspawnHooks { hookSystemd = True }
         }
   serveContainerHelper
     HelperConfig
@@ -40,6 +46,7 @@ main = do
       , helperRequireProtectedDirectory = True
       , helperMaxConnections = 16
       , helperRequestTimeoutMicros = timeoutSeconds * 1000000
+      , helperListeningFd = listeningFd
       , helperActions = actions
       }
 
@@ -61,6 +68,27 @@ readIdEnv :: String -> IO CUInt
 readIdEnv name = do
   raw <- readStringEnv name
   either (\message -> die (name <> ": " <> message)) pure (parseId raw)
+
+validateActivation :: Int -> IO ()
+validateActivation fd = do
+  when (fd /= 3) (die "INNER_LOOP_HELPER_LISTEN_FD must be 3")
+  listenFds <- lookupEnv "LISTEN_FDS"
+  listenPid <- lookupEnv "LISTEN_PID"
+  currentPid <- getProcessID
+  case (listenFds, listenPid) of
+    (Just "1", Just pid) | pid == show currentPid -> pure ()
+    (Nothing, _) -> die "LISTEN_FDS is missing"
+    (_, Nothing) -> die "LISTEN_PID is missing"
+    _ -> die "invalid systemd socket activation environment"
+  status <- getFdStatus (Fd (fromIntegral fd)) `catch` \(err :: IOException) -> die ("INNER_LOOP_HELPER_LISTEN_FD: " <> show err)
+  unless (isSocket status) (die "INNER_LOOP_HELPER_LISTEN_FD is not a socket")
+
+readOptionalIdEnv :: String -> IO (Maybe Int)
+readOptionalIdEnv name = do
+  raw <- lookupEnv name
+  case raw of
+    Nothing -> pure Nothing
+    Just value -> either (\message -> die (name <> ": " <> message)) (pure . Just . fromIntegral) (parseId value)
 
 readTimeoutEnv :: String -> IO Int
 readTimeoutEnv name = do

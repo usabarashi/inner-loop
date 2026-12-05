@@ -1,0 +1,127 @@
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+module InnerLoop.Container.State
+  ( LaunchPhase (..)
+  , LaunchRecord (..)
+  , launchUnitName
+  , ensureStateDirectory
+  , statePath
+  , writeLaunchRecord
+  , readLaunchRecord
+  , listLaunchRecords
+  , removeLaunchRecord
+  , UnitSnapshot (..)
+  , LaunchDecision (..)
+  , reconcileLaunch
+  ) where
+
+import Control.Exception (IOException, bracket, try)
+import Data.Aeson (FromJSON, ToJSON, eitherDecodeStrict', encode)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
+import Data.Text (Text, unpack)
+import GHC.Generics (Generic)
+import qualified System.Directory as Directory
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, listDirectory, renameFile)
+import System.FilePath ((</>), takeExtension)
+import System.Posix.Files (setFileMode)
+import System.IO (IOMode (WriteMode), hClose, hFlush, openBinaryFile)
+
+
+data LaunchPhase = Creating | Running
+  deriving (Eq, Show, Generic)
+
+instance ToJSON LaunchPhase
+instance FromJSON LaunchPhase
+
+data UnitSnapshot = UnitSnapshot
+  { unitGeneration :: Integer
+  , unitInvocation :: String
+  , unitActive :: Bool
+  , unitExitStatus :: Maybe Int
+  }
+  deriving (Eq, Show)
+
+data LaunchDecision = RecoverLaunch | PreserveLaunch | RemoveFinishedLaunch
+  deriving (Eq, Show)
+
+data LaunchRecord = LaunchRecord
+  { launchTaskId :: Text
+  , launchContainerId :: Text
+  , launchGeneration :: Integer
+  , launchPhase :: LaunchPhase
+  , launchUnit :: String
+  , launchInvocation :: Maybe String
+  }
+  deriving (Eq, Show, Generic)
+
+instance ToJSON LaunchRecord
+instance FromJSON LaunchRecord
+
+reconcileLaunch :: LaunchRecord -> Maybe UnitSnapshot -> LaunchDecision
+reconcileLaunch record snapshot =
+  case snapshot of
+    Nothing -> PreserveLaunch
+    Just unit
+      | launchGeneration record /= unitGeneration unit -> PreserveLaunch
+      | not (unitActive unit) -> RemoveFinishedLaunch
+      | launchPhase record == Creating -> RecoverLaunch
+      | launchInvocation record == Just (unitInvocation unit) -> RecoverLaunch
+      | otherwise -> PreserveLaunch
+
+launchUnitName :: Text -> Integer -> Maybe String
+launchUnitName taskId generation
+  | null (unpack taskId) || length (unpack taskId) > 64 = Nothing
+  | any (\c -> not (valid c)) (unpack taskId) = Nothing
+  | generation < 1 = Nothing
+  | otherwise = Just ("inner-loop-" <> unpack taskId <> "-" <> show generation)
+  where
+    valid c = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+
+listLaunchRecords :: FilePath -> IO [(FilePath, Either String LaunchRecord)]
+listLaunchRecords root = do
+  let directory = root </> "state"
+  present <- doesDirectoryExist directory
+  if not present
+    then pure []
+    else do
+      entries <- listDirectory directory
+      mapM
+        (\entry -> do
+           let path = directory </> entry
+           record <- readLaunchRecord path
+           pure (path, record))
+        [entry | entry <- entries, takeExtension entry == ".json"]
+
+ensureStateDirectory :: FilePath -> IO ()
+ensureStateDirectory root = do
+  let directory = root </> "state"
+  createDirectoryIfMissing True directory
+  setFileMode directory 0o700
+
+statePath :: FilePath -> Text -> FilePath
+statePath root taskId = root </> "state" </> unpack taskId <> ".json"
+
+writeLaunchRecord :: FilePath -> LaunchRecord -> IO ()
+writeLaunchRecord path record = do
+  let temporary = path <> ".tmp"
+  bracket (openBinaryFile temporary WriteMode) hClose $ \handle -> do
+    BS.hPut handle (encodeRecord record)
+    hFlush handle
+  renameFile temporary path
+
+readLaunchRecord :: FilePath -> IO (Either String LaunchRecord)
+readLaunchRecord path = do
+  bytes <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
+  pure $ case bytes of
+    Left err -> Left (show err)
+    Right value -> eitherDecodeStrict' value
+
+removeLaunchRecord :: FilePath -> IO ()
+removeLaunchRecord path = do
+  _ <- try (Directory.removeFile path) :: IO (Either IOException ())
+  pure ()
+
+encodeRecord :: LaunchRecord -> BS.ByteString
+encodeRecord = BL.toStrict . encode
