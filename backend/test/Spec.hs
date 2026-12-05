@@ -1267,7 +1267,9 @@ main = hspec $ do
         writeFile script "#!/bin/sh\ntouch .ready\nwhile :; do sleep 1; done\n"
         callProcess "chmod" ["755", script]
         entered <- newEmptyMVar
+        release <- newEmptyMVar
         done <- newEmptyMVar
+        afterCalls <- newIORef (0 :: Int)
         removeCalls <- newIORef (0 :: Int)
         actions <- nspawnActions NspawnConfig
           { nspawnExecutable = script
@@ -1277,19 +1279,26 @@ main = hspec $ do
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
-            { hookAfterSpawn = Just $ \_ -> putMVar entered () >> threadDelay 2000000
+            { hookAfterSpawn = Just $ \_ -> do
+                n <- atomicModifyIORef' afterCalls (\value -> (value + 1, value))
+                if n == 0 then putMVar entered () >> takeMVar release else pure ()
             , hookRemoveWorkspace = Just $ \path -> do
                 attempt <- atomicModifyIORef' removeCalls (\value -> (value + 1, value))
                 if attempt == 0 then ioError (userError "remove failed") else removeDirectoryRecursive path
             }
           }
         worker <- forkFinally (helperStart actions runnerTaskId) (putMVar done)
-        takeMVar entered
-        killThread worker
-        finished <- timeout 10000000 (takeMVar done)
-        finished `shouldSatisfy` isJust
+        timeout 2000000 (takeMVar entered) >>= \value -> value `shouldSatisfy` isJust
+        finished <- timeout 5000000 (killThread worker >> takeMVar done)
+        case finished of
+          Just (Left err) | Just ThreadKilled <- fromException err -> pure ()
+          other -> expectationFailure ("start did not end with ThreadKilled: " <> show other)
+        readIORef removeCalls `shouldReturn` 1
+        doesDirectoryExist (workspace </> "task-2") `shouldReturn` True
         helperStart actions runnerTaskId `shouldReturn` Left "not_ready"
         helperDestroy actions "task-2" `shouldReturn` Right ()
+        readIORef removeCalls `shouldReturn` 2
+        doesDirectoryExist (workspace </> "task-2") `shouldReturn` False
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
