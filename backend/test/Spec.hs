@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
 import Control.Concurrent.MVar (modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
-import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, catch, finally, fromException, throwIO, throwTo, try)
+import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, bracketOnError, catch, finally, fromException, throwIO, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
@@ -1760,9 +1760,18 @@ main = hspec $ do
                    waitForFile path
                    action (threadId, done))
             withConnection action =
-              bracket (socket AF_UNIX Stream defaultProtocol) close $ \connection -> do
+              bracket (connectLoop (100 :: Int)) close action
+            connectLoop 0 =
+              bracketOnError (socket AF_UNIX Stream defaultProtocol) close $ \connection -> do
                 connect connection (SockAddrUnix path)
-                action connection
+                pure connection
+            connectLoop remaining = do
+              attempt <- try (bracketOnError (socket AF_UNIX Stream defaultProtocol) close (\connection -> connect connection (SockAddrUnix path) >> pure connection)) :: IO (Either IOException Socket)
+              case attempt of
+                Right connection -> pure connection
+                Left err
+                  | isResourceVanishedError err || isDoesNotExistError err -> threadDelay 10000 >> connectLoop (remaining - 1)
+                  | otherwise -> throwIO err
         withServer config $ \(serverThread, serverDone) ->
           withConnection $ \connection -> do
             NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
