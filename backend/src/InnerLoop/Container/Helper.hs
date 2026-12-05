@@ -356,12 +356,15 @@ prepareSocketPath config = do
       | otherwise -> probeSocket (helperSocketPath config)
 
 probeSocket :: FilePath -> IO ()
-probeSocket path =
-  bracket (socket AF_UNIX Stream defaultProtocol) close $ \probe -> do
-    connected <- try (connect probe (SockAddrUnix path))
-    case connected of
-      Right () -> ioError (userError "container helper socket is already in use")
-      Left (_ :: IOException) -> removeSocket path
+probeSocket path = go (20 :: Int)
+  where
+    go 0 = ioError (userError "container helper socket is already in use")
+    go remaining =
+      bracket (socket AF_UNIX Stream defaultProtocol) close $ \probe -> do
+        connected <- try (connect probe (SockAddrUnix path))
+        case connected of
+          Right () -> threadDelay 50000 >> go (remaining - 1)
+          Left (_ :: IOException) -> removeSocket path
 
 checkProtectedDirectory :: HelperConfig -> IO ()
 checkProtectedDirectory config =

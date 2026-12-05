@@ -1307,14 +1307,14 @@ main = hspec $ do
   describe "systemd unit launch" $ do
     it "builds fixed systemd-run arguments" $
       unitRunnerArgs "inner-loop-task-1-7" 7 ["/bin/nspawn", "--quiet"]
-        `shouldBe` [ "systemd-run", "--quiet", "--scope", "--collect"
+        `shouldBe` [ "systemd-run", "--quiet", "--collect"
                     , "--unit=inner-loop-task-1-7"
                     , "--property=Environment=INNER_LOOP_GENERATION=7"
                     , "--", "/bin/nspawn", "--quiet" ]
 
     it "parses unit state" $
       parseUnitShow "InvocationID=abc\nActiveState=active\nEnvironment=INNER_LOOP_GENERATION=7\n"
-        `shouldBe` Right (State.UnitSnapshot 7 "abc" True)
+        `shouldBe` Right (State.UnitSnapshot 7 "abc" True Nothing)
 
     it "rejects incomplete unit state" $
       parseUnitShow "InvocationID=abc\n" `shouldSatisfy` isLeft
@@ -1360,17 +1360,17 @@ main = hspec $ do
 
     it "reconciles creating launches by generation" $ do
       let record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
-          matching = State.UnitSnapshot 7 "abc" True
-          mismatched = State.UnitSnapshot 8 "abc" True
+          matching = State.UnitSnapshot 7 "abc" True Nothing
+          mismatched = State.UnitSnapshot 8 "abc" True Nothing
       State.reconcileLaunch record (Just matching) `shouldBe` State.RecoverLaunch
       State.reconcileLaunch record (Just mismatched) `shouldBe` State.PreserveLaunch
       State.reconcileLaunch record Nothing `shouldBe` State.PreserveLaunch
 
     it "requires invocation match for running launches" $ do
       let record = State.LaunchRecord "task-1" "task-1" 7 State.Running "inner-loop-task-1-7" (Just "abc")
-      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" True)) `shouldBe` State.RecoverLaunch
-      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "other" True)) `shouldBe` State.PreserveLaunch
-      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" False)) `shouldBe` State.RemoveFinishedLaunch
+      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" True Nothing)) `shouldBe` State.RecoverLaunch
+      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "other" True Nothing)) `shouldBe` State.PreserveLaunch
+      State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" False Nothing)) `shouldBe` State.RemoveFinishedLaunch
 
     it "replaces a record atomically" $
       withSystemTempDirectory "inner-loop-state" $ \directory -> do

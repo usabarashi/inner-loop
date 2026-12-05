@@ -39,6 +39,7 @@ data UnitSnapshot = UnitSnapshot
   { unitGeneration :: Integer
   , unitInvocation :: String
   , unitActive :: Bool
+  , unitExitStatus :: Maybe Int
   }
   deriving (Eq, Show)
 

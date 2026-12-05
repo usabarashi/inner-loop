@@ -1,4 +1,15 @@
 { pkgs, package, rootfs }:
+let
+  helperRootfs = pkgs.runCommand "inner-loop-helper-rootfs" { } ''
+    cp -r ${rootfs} $out
+    chmod -R u+w $out
+    cat > $out/bin/pi <<EOF
+#!${pkgs.bash}/bin/bash
+while :; do sleep 1; done
+EOF
+    chmod +x $out/bin/pi
+  '';
+in
 pkgs.testers.nixosTest {
   name = "inner-loop-container-helper";
 
@@ -12,7 +23,7 @@ pkgs.testers.nixosTest {
       home = "/var/lib/inner-loop-test-home";
       containerHelper = {
         enable = true;
-        inherit rootfs;
+        rootfs = helperRootfs;
         workspaceRoot = "/srv/inner-loop-untrusted/workspace";
       };
     };
@@ -61,6 +72,7 @@ pkgs.testers.nixosTest {
     response = json.loads(request("start", "task-1"))
     assert (response["op"], response.get("message")) == ("started", None), response
     assert machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip() == socket_inode
+
 
     response = json.loads(request("destroy", "task-1"))
     assert response["op"] == "destroyed", response

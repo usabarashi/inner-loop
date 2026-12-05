@@ -5,11 +5,14 @@ module InnerLoop.Container.Unit
   , parseUnitShow
   , readUnitSnapshot
   , stopUnit
+  , waitUnitExit
   ) where
 
 import Data.List (find, isSuffixOf, stripPrefix)
 import Data.Maybe (mapMaybe)
+import Text.Read (readMaybe)
 import System.Exit (ExitCode (..))
+import Control.Concurrent (threadDelay)
 import System.Process (readProcessWithExitCode)
 import InnerLoop.Container.State (UnitSnapshot (..))
 
@@ -17,13 +20,22 @@ unitRunnerArgs :: String -> Integer -> [String] -> [String]
 unitRunnerArgs unit generation command =
   [ "systemd-run"
   , "--quiet"
-  , "--scope"
   , "--collect"
   , "--unit=" <> unit
   , "--property=Environment=INNER_LOOP_GENERATION=" <> show generation
   , "--"
   ]
   ++ command
+
+waitUnitExit :: String -> IO ExitCode
+waitUnitExit unit = go (600 :: Int)
+  where
+    go 0 = pure (ExitFailure 124)
+    go remaining = do
+      snapshot <- readUnitSnapshot unit
+      case snapshot of
+        Right value | not (unitActive value) -> pure (ExitFailure (maybe 125 id (unitExitStatus value)))
+        _ -> threadDelay 100000 >> go (remaining - 1)
 
 stopUnit :: String -> IO (Either String ())
 stopUnit unit = do
@@ -33,7 +45,9 @@ stopUnit unit = do
     go (suffix : rest) = do
       (code, _, _) <- readProcessWithExitCode "timeout" ["10", "systemctl", "stop", unit <> suffix] ""
       case code of
-        ExitSuccess -> pure (Right ())
+        ExitSuccess -> do
+          _ <- waitInactive (unit <> suffix) (20 :: Int)
+          pure (Right ())
         ExitFailure _ -> go rest
 
 readUnitSnapshot :: String -> IO (Either String UnitSnapshot)
@@ -50,6 +64,14 @@ readUnitSnapshot unit = do
             Left _ -> go rest
         ExitFailure _ -> go rest
 
+waitInactive :: String -> Int -> IO ()
+waitInactive _ 0 = pure ()
+waitInactive unit remaining = do
+  (code, _, _) <- readProcessWithExitCode "timeout" ["1", "systemctl", "is-active", "--quiet", unit] ""
+  case code of
+    ExitSuccess -> threadDelay 100000 >> waitInactive unit (remaining - 1)
+    ExitFailure _ -> pure ()
+
 scopeUnit :: String -> String
 scopeUnit unit
   | ".scope" `isSuffixOf` unit = unit
@@ -65,6 +87,7 @@ parseUnitShow output = do
       { unitGeneration = generation
       , unitInvocation = invocation
       , unitActive = activeState == "active"
+      , unitExitStatus = lookup "ExecMainStatus" fields >>= readMaybe
       }
   where
     fields = mapMaybe splitField (lines output)

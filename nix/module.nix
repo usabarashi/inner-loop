@@ -259,6 +259,7 @@ in
         User = "root";
         Group = "root";
         Restart = "on-failure";
+        KillMode = "process";
       };
       environment = {
         INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
