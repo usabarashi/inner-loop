@@ -8,9 +8,11 @@ module InnerLoop.Container.Nspawn
   , nspawnActions
   ) where
 
+import Control.Monad (when)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, finally, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
+import Data.Bits ((.&.))
 import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
 import Data.Map.Strict (Map)
@@ -21,10 +23,10 @@ import InnerLoop.Types (TaskId, taskIdText)
 import System.Directory (canonicalizePath, removeDirectory, removeDirectoryRecursive)
 import qualified System.Posix.Directory as Posix
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>), makeRelative, splitDirectories)
+import System.FilePath ((</>), makeRelative, splitDirectories, takeDirectory)
 import System.IO (Handle)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
-import System.Posix.Files (setOwnerAndGroup)
+import System.Posix.Files (fileMode, fileOwner, getFileStatus, setOwnerAndGroup)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CGid, CUid)
 import System.Posix.User (getEffectiveUserID)
@@ -223,6 +225,7 @@ startContainer config containers generations tid = mask $ \restore -> do
 prepareWorkspace :: NspawnConfig -> FilePath -> IO ()
 prepareWorkspace config path = do
   uid <- getEffectiveUserID
+  when (uid == 0) (requireRootOwnedParent path)
   created <- try (Posix.createDirectory path 0o700) :: IO (Either IOException ())
   case created of
     Left err
@@ -243,6 +246,11 @@ prepareWorkspace config path = do
 
 removeWorkspace :: NspawnConfig -> FilePath -> IO ()
 removeWorkspace config path = maybe (removeDirectoryRecursive path) ($ path) (hookRemoveWorkspace (nspawnHooks config))
+
+requireRootOwnedParent :: FilePath -> IO ()
+requireRootOwnedParent path = do
+  status <- getFileStatus (takeDirectory path)
+  when (fileOwner status /= 0 || fileMode status .&. 0o022 /= 0) (throwIO WorkspaceOwnershipFailed)
 
 workspaceDirectory :: NspawnConfig -> String -> IO FilePath
 workspaceDirectory config containerId =

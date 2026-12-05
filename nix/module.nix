@@ -177,10 +177,17 @@ in
         assertion =
           !cfg.containerHelper.enable
           || (
-            !lib.hasPrefix "${cfg.home}/" (toString cfg.containerHelper.workspaceRoot)
-            && !lib.hasPrefix "${cfg.workspaceRoot}/" (toString cfg.containerHelper.workspaceRoot)
+            let
+              path = toString cfg.containerHelper.workspaceRoot;
+              userPaths = [
+                cfg.home
+                cfg.workspaceRoot
+                cfg.logRoot
+              ];
+            in
+            builtins.all (userPath: path != userPath && !lib.hasPrefix "${userPath}/" path) userPaths
           );
-        message = "services.inner-loop.containerHelper.workspaceRoot must not be under a user-writable directory.";
+        message = "services.inner-loop.containerHelper.workspaceRoot must not be equal to or under a user-writable directory.";
       }
       {
         assertion =
