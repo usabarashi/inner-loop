@@ -27,17 +27,28 @@ unitRunnerArgs unit generation command =
 
 stopUnit :: String -> IO (Either String ())
 stopUnit unit = do
-  (code, _, err) <- readProcessWithExitCode "timeout" ["10", "systemctl", "stop", scopeUnit unit] ""
-  pure $ case code of
-    ExitSuccess -> Right ()
-    ExitFailure _ -> Left err
+  go [".scope", ".service", ""]
+  where
+    go [] = pure (Left "unit stop failed")
+    go (suffix : rest) = do
+      (code, _, _) <- readProcessWithExitCode "timeout" ["10", "systemctl", "stop", unit <> suffix] ""
+      case code of
+        ExitSuccess -> pure (Right ())
+        ExitFailure _ -> go rest
 
 readUnitSnapshot :: String -> IO (Either String UnitSnapshot)
 readUnitSnapshot unit = do
-  (code, output, err) <- readProcessWithExitCode "timeout" ["1", "systemctl", "show", "--no-pager", scopeUnit unit] ""
-  pure $ case code of
-    ExitSuccess -> parseUnitShow output
-    ExitFailure _ -> Left err
+  go ["", ".scope", ".service"]
+  where
+    go [] = pure (Left "unit snapshot unavailable")
+    go (suffix : rest) = do
+      (code, output, err) <- readProcessWithExitCode "timeout" ["1", "systemctl", "show", "--no-pager", unit <> suffix] ""
+      case code of
+        ExitSuccess -> do
+          case parseUnitShow output of
+            Right value -> pure (Right value)
+            Left _ -> go rest
+        ExitFailure _ -> go rest
 
 scopeUnit :: String -> String
 scopeUnit unit

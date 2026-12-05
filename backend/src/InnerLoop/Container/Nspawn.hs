@@ -222,7 +222,7 @@ startContainer config containers generations tid = mask $ \restore -> do
                   { cwd = Just directory
                   , std_in = NoStream
                   , std_out = NoStream
-                  , std_err = NoStream
+                  , std_err = if hookSystemd (nspawnHooks config) then Inherit else NoStream
                   , create_group = True
                   , env = Just environment
                   }
