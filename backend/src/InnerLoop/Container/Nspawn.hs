@@ -8,7 +8,7 @@ module InnerLoop.Container.Nspawn
   , nspawnActions
   ) where
 
-import Control.Monad (when)
+import Control.Monad (forM_, when)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, finally, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
@@ -23,10 +23,10 @@ import InnerLoop.Types (TaskId, taskIdText)
 import System.Directory (canonicalizePath, removeDirectory, removeDirectoryRecursive)
 import qualified System.Posix.Directory as Posix
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>), makeRelative, splitDirectories, takeDirectory)
+import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory)
 import System.IO (Handle)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
-import System.Posix.Files (fileMode, fileOwner, getFileStatus, setOwnerAndGroup)
+import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setOwnerAndGroup)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CGid, CUid)
 import System.Posix.User (getEffectiveUserID)
@@ -249,8 +249,16 @@ removeWorkspace config path = maybe (removeDirectoryRecursive path) ($ path) (ho
 
 requireRootOwnedParent :: FilePath -> IO ()
 requireRootOwnedParent path = do
-  status <- getFileStatus (takeDirectory path)
-  when (fileOwner status /= 0 || fileMode status .&. 0o022 /= 0) (throwIO WorkspaceOwnershipFailed)
+  when (not (isAbsolute path)) (throwIO WorkspaceOwnershipFailed)
+  forM_ (scanl1 (</>) (splitDirectories (takeDirectory path))) $ \directory -> do
+    status <- getSymbolicLinkStatus directory
+    when
+      ( isSymbolicLink status
+          || not (isDirectory status)
+          || fileOwner status /= 0
+          || fileMode status .&. 0o022 /= 0
+      )
+      (throwIO WorkspaceOwnershipFailed)
 
 workspaceDirectory :: NspawnConfig -> String -> IO FilePath
 workspaceDirectory config containerId =

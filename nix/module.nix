@@ -178,14 +178,29 @@ in
           !cfg.containerHelper.enable
           || (
             let
-              path = toString cfg.containerHelper.workspaceRoot;
-              userPaths = [
+              parts = value:
+                builtins.filter (part: part != "" && part != ".") (lib.splitString "/" (toString value));
+              normalize = value: "/" + lib.concatStringsSep "/" (parts value);
+              isNormal = value: lib.hasPrefix "/" (toString value) && !(builtins.any (part: part == "..") (parts value));
+              path = normalize cfg.containerHelper.workspaceRoot;
+              userPaths = map normalize [
                 cfg.home
                 cfg.workspaceRoot
                 cfg.logRoot
               ];
             in
-            builtins.all (userPath: path != userPath && !lib.hasPrefix "${userPath}/" path) userPaths
+            isNormal cfg.containerHelper.workspaceRoot
+            && builtins.all (userPath: isNormal userPath) [
+              cfg.home
+              cfg.workspaceRoot
+              cfg.logRoot
+            ]
+            && builtins.all
+              (userPath:
+                path != userPath
+                && userPath != "/"
+                && !lib.hasPrefix "${userPath}/" path)
+              userPaths
           );
         message = "services.inner-loop.containerHelper.workspaceRoot must not be equal to or under a user-writable directory.";
       }
