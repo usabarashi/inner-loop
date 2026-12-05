@@ -1317,6 +1317,16 @@ main = hspec $ do
       State.launchUnitName "Task-1" 7 `shouldBe` Nothing
       State.launchUnitName "task-1" 0 `shouldBe` Nothing
 
+    it "reports corrupt state instead of inventing a launch" $
+      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+        createDirectoryIfMissing True (directory </> "state")
+        let path = State.statePath directory "task-1"
+        writeFile path "{not json"
+        result <- State.readLaunchRecord path
+        result `shouldSatisfy` isLeft
+        State.removeLaunchRecord path
+        doesFileExist path `shouldReturn` False
+
     it "reconciles creating launches by generation" $ do
       let record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
           matching = State.UnitSnapshot 7 "abc" True
