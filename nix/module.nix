@@ -200,6 +200,7 @@ in
       description = "inner-loop root container helper";
       wantedBy = [ "multi-user.target" ];
       after = [ "systemd-tmpfiles-setup.service" ];
+      # nspawn sets up mounts and namespaces; validate any systemd sandboxing changes in a Linux VM.
       serviceConfig = {
         ExecStart = pkgs.writeShellScript "inner-loop-container-helper" ''
           set -euo pipefail
