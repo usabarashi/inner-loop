@@ -32,7 +32,7 @@ Web UI (Elm) ──HTTP API─────────┘                       
 
 ## Architecture differences (aarch64 / x86_64)
 
-The client is macOS (aarch64); the server is NixOS and may be x86_64. The flake targets `aarch64-darwin`, `aarch64-linux`, and `x86_64-linux`. The NixOS module must not assume an architecture-specific derivation. Cross-build and VM-test guidance will be added in stage 2.
+The client is macOS (aarch64); the server is NixOS and may be x86_64. The flake targets `aarch64-darwin`, `aarch64-linux`, and `x86_64-linux`. The NixOS module must not assume an architecture-specific derivation. Linux packages carry the VM and nspawn tests; the Darwin flake check does not build them.
 
 ## Development environment
 
@@ -75,7 +75,7 @@ The managed container system closure is built from the flake with the fake Pi us
 nix build .#packages.x86_64-linux.container-system
 ```
 
-This is a NixOS system closure, not yet a directly bootable nspawn rootfs. The helper/rootfs assembly and Linux nspawn execution test remain pending.
+This is a NixOS system closure rather than the task rootfs. `container-rootfs` assembles the minimal task rootfs; the Linux `api-nspawn-test`, `api-nspawn-failure-test`, and `helper-test` packages exercise container creation, execution, failure reporting, and destruction.
 
 The container system closure and module VM test are built by the self-hosted `nixos-test` CI job on `main` pushes and manual `workflow_dispatch` runs:
 
@@ -125,6 +125,8 @@ The adapter listens on `http://127.0.0.1:8090/mcp` by default. Configure it with
 - `INNER_LOOP_MCP_MAX_SESSIONS` (default `100`)
 
 Use `http://127.0.0.1:8090/mcp` as the MCP Inspector Streamable HTTP URL. The adapter holds no task state or secrets. The end-to-end manual procedure is in [`docs/phase-a-smoke.md`](./docs/phase-a-smoke.md). Binding `INNER_LOOP_MCP_HOST` to a non-loopback address exposes unauthenticated task submission; put authentication or network restrictions in front of it.
+
+The flake packages the adapter as `.#packages.<system>.mcp-adapter`. The NixOS module can run it with `services.inner-loop.mcp.enable = true` and `services.inner-loop.mcp.package`; `services.inner-loop.mcp.address` and `.port` select the MCP bind. For the interim LAN check before Cloudflare, including generated systemd units and a remote client test, see [`docs/deploy-lan.md`](./docs/deploy-lan.md). The LAN path exposes an unauthenticated MCP endpoint and must remain on a trusted network.
 
 ## Model checking
 

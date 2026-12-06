@@ -41,11 +41,13 @@
         {
           default = haskellPackage pkgs;
           inner-loop-api = haskellPackage pkgs;
+          mcp-adapter = import ./nix/mcp-adapter.nix { inherit pkgs; };
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           nixos-test = import ./nix/tests/module.nix {
             inherit pkgs;
             package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+            mcpPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.mcp-adapter;
           };
           container-test = import ./nix/tests/container.nix {
             inherit pkgs;
@@ -96,6 +98,7 @@
             git
             jq
             nodejs_22
+            prefetch-npm-deps
             sqlite
             tlaplus
             zlib

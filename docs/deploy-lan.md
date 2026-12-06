@@ -1,0 +1,119 @@
+# LAN deployment for remote MCP
+
+- Status: Temporary validation path, not the final Cloudflare deployment
+- Date: 2026-12-06
+- Scope: Expose the MCP adapter to other machines on the trusted LAN
+
+This procedure reaches the M3 "remote MCP" milestone before Cloudflare Access exists. It deliberately leaves the HTTP API on loopback and exposes only the MCP adapter. The setup is not an authentication boundary: anyone who can reach the MCP port can submit tasks. Do not forward this port from the internet.
+
+## Prerequisites
+
+- A NixOS host on the same LAN, reachable over SSH.
+- The repository source available on that host.
+- A Pi executable for real tasks, or the fake Pi used by the smoke procedure below.
+
+The API and MCP adapter bind as follows:
+
+| Process | Bind | Port |
+| --- | --- | --- |
+| HTTP API | `127.0.0.1` | `18080` |
+| MCP adapter | `0.0.0.0` | `18090` |
+
+Ports `18080` and `18090` are deployment choices; adjust the environment values if they collide.
+
+## 1. Copy and build
+
+From the development machine:
+
+```sh
+tar czf /tmp/inner-loop-lan.tgz backend mcp-adapter nix specs scripts flake.nix flake.lock
+ssh root@SERVER 'rm -rf /tmp/inner-loop-lan && mkdir /tmp/inner-loop-lan'
+scp /tmp/inner-loop-lan.tgz root@SERVER:/tmp/inner-loop-lan/src.tgz
+ssh root@SERVER 'cd /tmp/inner-loop-lan && tar xzf src.tgz'
+```
+
+On the server, build both packages:
+
+```sh
+cd /tmp/inner-loop-lan
+nix build --no-link .#packages.x86_64-linux.default
+nix build --no-link .#packages.x86_64-linux.mcp-adapter
+```
+
+## 2. Install services
+
+The installer creates transient systemd units with `DynamicUser`, so no host user or writable checkout is required. The units disappear on reboot; rerun the installer after a reboot. It uses a fake Pi by default; override `PI_PATH` for a real executable.
+
+On the server:
+
+```sh
+cd /tmp/inner-loop-lan
+PI_PATH=/opt/inner-loop/bin/pi CLIENT_CIDR=<client-ip>/32 bash scripts/install-lan-services.sh
+```
+
+Create the fake Pi first when exercising the transport only:
+
+```sh
+mkdir -p /opt/inner-loop/bin
+cat >/opt/inner-loop/bin/pi <<'PI'
+#!/bin/sh
+if [ "$1" != "--mode" ] || [ "$2" != "json" ]; then exit 1; fi
+printf '%s\n' '{"type":"fake","ok":true}'
+exit 0
+PI
+chmod 755 /opt/inner-loop/bin/pi
+```
+
+The installer owns an `INNER_LOOP_LAN` iptables chain. Reinstalling flushes that chain, so changing `CLIENT_CIDR` removes the previous client instead of accumulating rules. Without `CLIENT_CIDR`, the chain has no accept rule and the port stays closed. The chain is runtime state; a reboot or firewall rebuild removes it, and the installer must be rerun. Add the source and port to the host firewall configuration for persistence.
+
+The MCP port is unauthenticated. Allow only the intended client address. Remove all installer-owned rules and services with:
+
+```sh
+bash scripts/install-lan-services.sh --cleanup
+```
+
+## 3. Verify from another machine
+
+The adapter must answer both its own health check and an MCP initialize/tool call. A remote end-to-end check with the repository's client:
+
+```sh
+cd mcp-adapter
+node test/e2e-client.mjs http://SERVER:18090/mcp
+```
+
+Expected result:
+
+```text
+e2e task <task_id> succeeded
+```
+
+The client calls `start_task`, polls `get_status`, and requires the task to reach `succeeded`. With the fake Pi this validates the MCP transport, API connection, task launch, log persistence, and polling path. It does not validate a real Pi session.
+
+Check the adapter directly:
+
+```sh
+curl -fsS http://SERVER:18090/healthz
+```
+
+## 4. Operations
+
+```sh
+systemctl status inner-loop-api-lan inner-loop-mcp-lan
+journalctl -u inner-loop-api-lan -u inner-loop-mcp-lan
+systemctl restart inner-loop-api-lan inner-loop-mcp-lan
+```
+
+State is under `/var/lib/inner-loop-lan` for the API unit. Re-running the installer rebuilds the units against the current store paths. Stop and remove the services with:
+
+```sh
+bash scripts/install-lan-services.sh --cleanup
+```
+
+## 5. What this does not cover
+
+- Cloudflare Tunnel or Access.
+- Authentication on the MCP endpoint.
+- A real Pi model invocation and repository checkout.
+- NixOS module deployment of the MCP adapter; the module has the service definition, but this host uses transient units for the interim LAN check.
+
+The next step after this check is the Cloudflare Tunnel and Access configuration in `docs/cloudflare-access-prep.md`.
