@@ -48,7 +48,7 @@ On the server:
 
 ```sh
 cd /tmp/inner-loop-lan
-PI_PATH=/opt/inner-loop/bin/pi CLIENT_CIDR=<client-ip>/32 bash scripts/install-lan-services.sh
+PI_PATH=/opt/inner-loop/bin/pi CLIENT_CIDR=<client-ip>/32 MCP_ALLOWED_HOSTS=<server-hostname-or-ip> bash scripts/install-lan-services.sh
 ```
 
 Create the fake Pi first when exercising the transport only:
@@ -64,9 +64,11 @@ PI
 chmod 755 /opt/inner-loop/bin/pi
 ```
 
+`MCP_ALLOWED_HOSTS` is required for the non-loopback bind and enables Host-header validation. It accepts hostnames or IPs, optionally with a port; ports are stripped before matching. Set it to the address clients use in the MCP URL, not the client address.
+
 The installer owns an `INNER_LOOP_LAN` iptables chain. Reinstalling flushes that chain, so changing `CLIENT_CIDR` removes the previous client instead of accumulating rules. Without `CLIENT_CIDR`, the chain has no accept rule and the port stays closed. The chain is runtime state; a reboot or firewall rebuild removes it, and the installer must be rerun. Add the source and port to the host firewall configuration for persistence.
 
-The MCP port is unauthenticated. Allow only the intended client address. Remove all installer-owned rules and services with:
+The MCP port is unauthenticated. Allow only the intended client address. Cleanup refuses to remove the firewall chain if either unit remains active. Remove all installer-owned rules and services with:
 
 ```sh
 bash scripts/install-lan-services.sh --cleanup

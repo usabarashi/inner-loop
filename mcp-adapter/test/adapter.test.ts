@@ -12,6 +12,7 @@ const config: AdapterConfig = {
   clientLabel: "test-client",
   host: "127.0.0.1",
   port: 8090,
+  allowedHosts: [],
   sessionTtlMs: 300000,
   maxSessions: 100,
 };

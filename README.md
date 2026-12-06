@@ -123,6 +123,7 @@ The adapter listens on `http://127.0.0.1:8090/mcp` by default. Configure it with
 - `INNER_LOOP_API_TIMEOUT_MS`
 - `INNER_LOOP_MCP_SESSION_TTL_MS` (default `300000`)
 - `INNER_LOOP_MCP_MAX_SESSIONS` (default `100`)
+- `INNER_LOOP_MCP_ALLOWED_HOSTS` (comma-separated Host header values for non-loopback binds; ports are ignored)
 
 Use `http://127.0.0.1:8090/mcp` as the MCP Inspector Streamable HTTP URL. The adapter holds no task state or secrets. The end-to-end manual procedure is in [`docs/phase-a-smoke.md`](./docs/phase-a-smoke.md). Binding `INNER_LOOP_MCP_HOST` to a non-loopback address exposes unauthenticated task submission; put authentication or network restrictions in front of it.
 

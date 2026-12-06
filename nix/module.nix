@@ -11,6 +11,11 @@ let
     || cfg.address == "localhost"
     || cfg.address == "::1"
     || cfg.address == "[::1]";
+  loopbackMcpHost =
+    cfg.mcp.address == "127.0.0.1"
+    || cfg.mcp.address == "localhost"
+    || cfg.mcp.address == "::1"
+    || cfg.mcp.address == "[::1]";
 in
 {
   options.services.inner-loop = {
@@ -142,9 +147,14 @@ in
         default = 8090;
         description = "TCP port for the MCP adapter.";
       };
+      allowedHosts = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Allowed Host header values for DNS rebinding protection when the MCP adapter listens on a non-loopback address.";
+      };
       apiUrl = lib.mkOption {
         type = lib.types.str;
-        default = "http://127.0.0.1:8080";
+        default = "http://127.0.0.1:${toString cfg.port}";
         description = "HTTP API base URL used by the MCP adapter.";
       };
       clientLabel = lib.mkOption {
@@ -212,6 +222,16 @@ in
       {
         assertion = !cfg.mcp.enable || cfg.mcp.package != null;
         message = "services.inner-loop.mcp.package is required when the MCP adapter is enabled.";
+      }
+      {
+        assertion =
+          !cfg.mcp.enable
+          || loopbackMcpHost
+          || (
+            cfg.mcp.allowedHosts != [ ]
+            && builtins.all (host: lib.trim host != "" && !(lib.hasInfix "," host)) cfg.mcp.allowedHosts
+          );
+        message = "A non-loopback services.inner-loop.mcp.address requires services.inner-loop.mcp.allowedHosts.";
       }
       {
         assertion = !cfg.containerHelper.enable || cfg.containerHelper.rootfs != null;
@@ -352,6 +372,7 @@ in
         INNER_LOOP_API_URL = cfg.mcp.apiUrl;
         INNER_LOOP_CLIENT_LABEL = cfg.mcp.clientLabel;
         INNER_LOOP_MCP_HOST = cfg.mcp.address;
+        INNER_LOOP_MCP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.mcp.allowedHosts;
         INNER_LOOP_MCP_PORT = toString cfg.mcp.port;
         INNER_LOOP_API_TIMEOUT_MS = toString cfg.mcp.apiTimeoutMs;
         INNER_LOOP_MCP_SESSION_TTL_MS = toString cfg.mcp.sessionTtlMs;

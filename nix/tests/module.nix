@@ -23,6 +23,7 @@ pkgs.testers.nixosTest {
         package = mcpPackage;
         address = "127.0.0.1";
         port = 8090;
+        allowedHosts = [ "inner-loop.test" ];
       };
     };
   };
@@ -36,11 +37,14 @@ pkgs.testers.nixosTest {
     machine.wait_for_open_port(8080)
     machine.wait_for_open_port(8090)
     machine.succeed("${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/healthz")
-    machine.succeed("${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8090/healthz")
+    machine.succeed("${pkgs.curl}/bin/curl -fsS -H 'Host: inner-loop.test' http://127.0.0.1:8090/healthz")
+    machine.succeed("systemctl show inner-loop-mcp.service -p Environment | grep -F INNER_LOOP_MCP_ALLOWED_HOSTS=inner-loop.test");
+    machine.succeed("${pkgs.curl}/bin/curl -sS -o /dev/null -w '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:8090/healthz | ${pkgs.gnugrep}/bin/grep -F 403");
     machine.succeed(
         "${pkgs.curl}/bin/curl -fsS -X POST http://127.0.0.1:8090/mcp "
         "-H 'Content-Type: application/json' "
         "-H 'Accept: application/json, text/event-stream' "
+        "-H 'Host: inner-loop.test' "
         "--data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
         "\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},"
         "\"clientInfo\":{\"name\":\"nixos-test\",\"version\":\"0.1\"}}}' "

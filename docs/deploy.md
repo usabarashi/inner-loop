@@ -11,9 +11,9 @@ This procedure assumes the LAN check in [`deploy-lan.md`](./deploy-lan.md) passe
 | Item | Proposal | State |
 | --- | --- | --- |
 | NixOS host | Existing NixOS server | Confirmed by current environment |
-| Cloudflare zone | `usabarashi.net` | Unconfirmed |
-| MCP hostname | `inner-loop-dev.usabarashi.net` | Proposal |
-| Web UI hostname | `inner-loop-dev-web.usabarashi.net` | Proposal; M6 |
+| Cloudflare zone | `example.com` | Unconfirmed |
+| MCP hostname | `inner-loop-dev.example.com` | Proposal |
+| Web UI hostname | `inner-loop-dev-web.example.com` | Proposal; M6 |
 | Identity provider | Okta or Google | Unconfirmed |
 | Tunnel | New `inner-loop-dev` tunnel | Proposal |
 | Tunnel credentials | sops-nix, agenix, or root-only file | Unconfirmed |
@@ -60,6 +60,7 @@ The inner-loop flake exposes `nixosModules.default`. Add the flake as an input t
               address = "127.0.0.1";
               port = 18090;
               apiUrl = "http://127.0.0.1:18080";
+              allowedHosts = [ "inner-loop-dev.example.com" ];
             };
           };
         }
@@ -83,7 +84,7 @@ Example NixOS configuration using a secret-managed credentials file:
     enable = true;
     tunnels."inner-loop-dev" = {
       credentialsFile = "/run/secrets/cloudflared-inner-loop.json";
-      ingress."inner-loop-dev.usabarashi.net" = "http://127.0.0.1:18090";
+      ingress."inner-loop-dev.example.com" = "http://127.0.0.1:18090";
       default = "http_status:404";
     };
   };
@@ -96,7 +97,7 @@ For a quick manual check, `cloudflared tunnel run --token <token>` can be run ou
 
 ## 4. Cloudflare Access
 
-1. Create an Access application for `inner-loop-dev.usabarashi.net`.
+1. Create an Access application for `inner-loop-dev.example.com`.
 2. Allow only the test user or test group.
 3. Connect the chosen identity provider.
 4. Confirm that unauthenticated requests are rejected before reaching the MCP adapter.
@@ -109,7 +110,7 @@ The MCP endpoint is unauthenticated inside the tunnel. Access is the authenticat
 Prepare the MCP URL and client settings:
 
 ```text
-https://inner-loop-dev.usabarashi.net/mcp
+https://inner-loop-dev.example.com/mcp
 ```
 
 Then test:
