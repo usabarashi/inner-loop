@@ -14,19 +14,24 @@ module InnerLoop.Container.State
   , exitPath
   , writeExitRecord
   , readExitRecord
+  , acceptedPath
+  , writeAcceptedRecord
+  , readAcceptedRecord
+  , removeAcceptedRecord
   , UnitSnapshot (..)
   , LaunchDecision (..)
   , reconcileLaunch
   ) where
 
 import Control.Exception (IOException, bracket, try)
+import Control.Monad (when)
 import Data.Aeson (FromJSON, ToJSON, eitherDecodeStrict', encode)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text, unpack)
 import GHC.Generics (Generic)
 import qualified System.Directory as Directory
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, renameFile)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeFile, renameFile)
 import System.FilePath ((</>), takeExtension)
 import System.Posix.Files (setFileMode)
 import System.IO (IOMode (WriteMode), hClose, hFlush, openBinaryFile)
@@ -123,6 +128,20 @@ readExitRecord path = do
       pure $ case values of
         [result, code, status, invocation] -> Just (result, code, status, invocation)
         _ -> Nothing
+
+acceptedPath :: FilePath -> Text -> FilePath
+acceptedPath root taskId = root </> "state" </> unpack taskId <> ".accepted"
+
+writeAcceptedRecord :: FilePath -> IO ()
+writeAcceptedRecord path = writeFile path ""
+
+readAcceptedRecord :: FilePath -> IO Bool
+readAcceptedRecord = doesFileExist
+
+removeAcceptedRecord :: FilePath -> IO ()
+removeAcceptedRecord path = do
+  exists <- doesFileExist path
+  when exists (removeFile path)
 
 statePath :: FilePath -> Text -> FilePath
 statePath root taskId = root </> "state" </> unpack taskId <> ".json"

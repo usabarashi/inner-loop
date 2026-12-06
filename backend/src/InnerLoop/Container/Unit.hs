@@ -1,30 +1,128 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module InnerLoop.Container.Unit
-  ( unitRunnerArgs
+  ( UnitPresence (..)
+  , Probe (..)
+  , presenceFromProbes
+  , runSync
+  , unitPresence
+  , unitPresenceWith
+  , unitPresenceSafeWith
+  , startUnit
   , parseUnitShow
   , readUnitSnapshot
   , stopUnit
   , waitUnitExit
   ) where
 
-import Data.List (find, isSuffixOf, stripPrefix)
+import DBus
+import DBus.Client
+import Data.List (find, stripPrefix)
+import Data.Map.Strict qualified as Map
+import Data.Word (Word32)
 import Data.Maybe (mapMaybe)
 import Text.Read (readMaybe)
 import System.Exit (ExitCode (..))
 import Control.Concurrent (threadDelay)
-import System.Process (readProcessWithExitCode)
+import Control.Exception (SomeAsyncException, SomeException, bracket, catch, fromException, throwIO, try)
+import System.Directory (findExecutable)
 import InnerLoop.Container.State (UnitSnapshot (..))
 
-unitRunnerArgs :: String -> Integer -> [String] -> [String]
-unitRunnerArgs unit generation command =
-  [ "systemd-run"
-  , "--quiet"
-  , "--unit=" <> unit
-  , "--property=Environment=INNER_LOOP_GENERATION=" <> show generation
-  , "--"
-  ]
-  ++ command
+data UnitPresence = UnitPresent | UnitAbsent | UnitUnknown deriving (Eq, Show)
+
+data Probe = ProbeFound | ProbeMissing | ProbeError deriving (Eq, Show)
+
+presenceFromProbes :: [Probe] -> UnitPresence
+presenceFromProbes probes
+  | ProbeFound `elem` probes = UnitPresent
+  | all (== ProbeMissing) probes = UnitAbsent
+  | otherwise = UnitUnknown
+
+runSync :: IO a -> IO (Either String a)
+runSync action = (Right <$> action) `catch` \err ->
+  case fromException err :: Maybe SomeAsyncException of
+    Just _ -> throwIO err
+    Nothing -> pure (Left (show err))
+
+unitPresence :: String -> IO UnitPresence
+unitPresence unit = either (const UnitUnknown) id <$> unitPresenceSafeWith connectSystem disconnect (\client suffix -> probeUnit client unit suffix) unit
+
+unitPresenceSafeWith :: IO r -> (r -> IO ()) -> (r -> String -> IO Probe) -> String -> IO (Either String UnitPresence)
+unitPresenceSafeWith acquire release probe unit = runSync (unitPresenceWith acquire release probe unit)
+
+unitPresenceWith :: IO r -> (r -> IO ()) -> (r -> String -> IO Probe) -> String -> IO UnitPresence
+unitPresenceWith acquire release probe unit = bracket acquire release $ \resource ->
+  presenceFromProbes <$> probes resource ["", ".scope", ".service"]
+  where
+    probes _ [] = pure []
+    probes resource (suffix : rest) = do
+      result <- probe resource suffix
+      if result == ProbeFound then pure [result] else (result :) <$> probes resource rest
+
+probeUnit :: Client -> String -> String -> IO Probe
+probeUnit client unit suffix = do
+  reply <- call client $
+    (methodCall "/org/freedesktop/systemd1" "org.freedesktop.systemd1.Manager" "GetUnit")
+      { methodCallDestination = Just "org.freedesktop.systemd1"
+      , methodCallBody = [toVariant (unit <> suffix)]
+      }
+  pure $ case reply of
+    Right _ -> ProbeFound
+    Left err
+      | methodErrorName err == "org.freedesktop.systemd1.NoSuchUnit" -> ProbeMissing
+      | otherwise -> ProbeError
+
+startUnit :: String -> Integer -> [String] -> Maybe [String] -> IO (Either String ())
+startUnit unit generation command stopPost = do
+  resolved <- resolveCommand command
+  case resolved of
+    Left err -> pure (Left err)
+    Right argv -> do
+      let properties =
+            [ ("Description", toVariant ("inner-loop " <> unit))
+            , ("Type", toVariant ("simple" :: String))
+            , ("CollectMode", toVariant ("inactive" :: String))
+            , ("KillMode", toVariant ("control-group" :: String))
+            , ("Environment", toVariant ["INNER_LOOP_GENERATION=" <> show generation])
+            , ("ExecStart", toVariant [execCommand argv])
+            ]
+      case stopPost of
+        Nothing -> launch properties
+        Just stop -> do
+          resolvedStop <- resolveCommand stop
+          case resolvedStop of
+            Left err -> pure (Left err)
+            Right stopArgv -> launch (properties ++ [("ExecStopPost", toVariant [execCommand stopArgv])])
+  where
+    launch properties = do
+      connected <- try connectSystem :: IO (Either SomeException Client)
+      case connected of
+        Left err -> pure (Left (show err))
+        Right client -> do
+          let fullUnit = if '.' `elem` unit then unit else unit <> ".service"
+          reply <- call client $
+            (methodCall "/org/freedesktop/systemd1" "org.freedesktop.systemd1.Manager" "StartTransientUnit")
+              { methodCallDestination = Just "org.freedesktop.systemd1"
+              , methodCallBody =
+                  [ toVariant (fullUnit :: String)
+                  , toVariant ("replace" :: String)
+                  , toVariant (properties :: [(String, Variant)])
+                  , toVariant ([] :: [(String, [(String, Variant)])])
+                  ]
+              }
+          pure (either (Left . show) (const (Right ())) reply)
+
+resolveCommand :: [String] -> IO (Either String [String])
+resolveCommand [] = pure (Left "empty command")
+resolveCommand (path : args)
+  | '/' `elem` path = pure (Right (path : args))
+  | otherwise = do
+      found <- findExecutable path
+      pure $ maybe (Left ("command not found: " <> path)) (Right . (: args)) found
+
+execCommand :: [String] -> (String, [String], Bool)
+execCommand [] = ("", [], False)
+execCommand (path : args) = (path, path : args, False)
 
 waitUnitExit :: String -> IO ExitCode
 waitUnitExit unit = go (50 :: Int)
@@ -41,44 +139,125 @@ waitUnitExit unit = go (50 :: Int)
         _ -> threadDelay 100000 >> go (remaining - 1)
 
 stopUnit :: String -> IO (Either String ())
-stopUnit unit = do
-  go [".scope", ".service", ""]
+stopUnit unit = withUnitClient $ \client -> stopWith client [".scope", ".service", ""]
   where
-    go [] = pure (Left "unit stop failed")
-    go (suffix : rest) = do
-      (code, _, _) <- readProcessWithExitCode "timeout" ["10", "systemctl", "stop", unit <> suffix] ""
-      case code of
-        ExitSuccess -> do
-          stopped <- waitInactive (unit <> suffix) (20 :: Int)
-          if stopped then pure (Right ()) else go rest
-        ExitFailure _ -> go rest
+    stopWith _ [] = pure (Left "unit stop failed")
+    stopWith client (suffix : rest) = do
+      found <- unitPath client (unit <> suffix)
+      case found of
+        Nothing -> stopWith client rest
+        Just path -> do
+          reply <- call client $
+            (methodCall "/org/freedesktop/systemd1" "org.freedesktop.systemd1.Manager" "StopUnit")
+              { methodCallDestination = Just "org.freedesktop.systemd1"
+              , methodCallBody = [toVariant (unit <> suffix), toVariant ("replace" :: String)]
+              }
+          case reply of
+            Left _ -> stopWith client rest
+            Right _ -> do
+              stopped <- waitInactive path (20 :: Int)
+              if stopped then pure (Right ()) else stopWith client rest
 
 readUnitSnapshot :: String -> IO (Either String UnitSnapshot)
-readUnitSnapshot unit = do
-  go ["", ".scope", ".service"]
+readUnitSnapshot = readUnitSnapshotFromBus
+
+readUnitSnapshotFromBus :: String -> IO (Either String UnitSnapshot)
+readUnitSnapshotFromBus unit = withUnitClient $ \client -> go client ["", ".scope", ".service"]
   where
-    go [] = pure (Left "unit snapshot unavailable")
-    go (suffix : rest) = do
-      (code, output, err) <- readProcessWithExitCode "timeout" ["1", "systemctl", "show", "--no-pager", unit <> suffix] ""
-      case code of
-        ExitSuccess -> do
-          case parseUnitShow output of
-            Right value -> pure (Right value)
-            Left _ -> go rest
-        ExitFailure _ -> go rest
+    go _ [] = pure (Left "unit snapshot unavailable")
+    go client (suffix : rest) = do
+      found <- unitPath client (unit <> suffix)
+      case found of
+        Nothing -> go client rest
+        Just path -> do
+          value <- readUnitProperties client path
+          either (const (go client rest)) (pure . Right) value
 
-waitInactive :: String -> Int -> IO Bool
+withUnitClient :: (Client -> IO (Either String a)) -> IO (Either String a)
+withUnitClient action = do
+  connected <- try connectSystem :: IO (Either SomeException Client)
+  case connected of
+    Left err -> pure (Left (show err))
+    Right client -> action client
+
+unitPath :: Client -> String -> IO (Maybe ObjectPath)
+unitPath client name = do
+  reply <- call client $
+    (methodCall "/org/freedesktop/systemd1" "org.freedesktop.systemd1.Manager" "GetUnit")
+      { methodCallDestination = Just "org.freedesktop.systemd1"
+      , methodCallBody = [toVariant name]
+      }
+  case reply of
+    Right value -> pure $ case methodReturnBody value of
+      (item : _) -> fromVariant item
+      [] -> Nothing
+    Left _ -> pure Nothing
+
+readUnitProperties :: Client -> ObjectPath -> IO (Either String UnitSnapshot)
+readUnitProperties client path = do
+  unitValues <- getAll client path "org.freedesktop.systemd1.Unit"
+  serviceValues <- getAll client path "org.freedesktop.systemd1.Service"
+  pure $ case (unitValues, serviceValues) of
+    (Right u, Right service) -> buildSnapshot u service
+    _ -> Left "unit properties unavailable"
+
+getAll :: Client -> ObjectPath -> InterfaceName -> IO (Either String (Map.Map String Variant))
+getAll client path interface = do
+  reply <- call client $
+    (methodCall path "org.freedesktop.DBus.Properties" "GetAll")
+      { methodCallDestination = Just "org.freedesktop.systemd1"
+      , methodCallBody = [toVariant interface]
+      }
+  case reply of
+    Right value -> pure $ case methodReturnBody value of
+      (item : _) -> maybe (Left "invalid properties") Right (fromVariant item)
+      [] -> Left "empty properties"
+    Left err -> pure (Left (show err))
+
+buildSnapshot :: Map.Map String Variant -> Map.Map String Variant -> Either String UnitSnapshot
+buildSnapshot unitValues serviceValues = do
+  activeState <- textProperty unitValues "ActiveState"
+  invocation <- textProperty unitValues "InvocationID"
+  environment <- stringListProperty serviceValues "Environment"
+  generation <- maybe (Left "missing INNER_LOOP_GENERATION") Right (generationValue environment)
+  pure UnitSnapshot
+    { unitGeneration = generation
+    , unitInvocation = invocation
+    , unitActive = activeState == "active"
+    , unitExitStatus = Map.lookup "ExecMainStatus" serviceValues >>= (fromIntegral <$>) . (fromVariant :: Variant -> Maybe Word32)
+    }
+
+textProperty :: Map.Map String Variant -> String -> Either String String
+textProperty values name = maybe (Left ("missing " <> name)) Right (Map.lookup name values >>= fromVariant)
+
+stringListProperty :: Map.Map String Variant -> String -> Either String [String]
+stringListProperty values name = maybe (Left ("missing " <> name)) Right (Map.lookup name values >>= fromVariant)
+
+generationValue :: [String] -> Maybe Integer
+generationValue entries = do
+  entry <- find ("INNER_LOOP_GENERATION=" `prefixOf`) entries
+  value <- stripPrefix "INNER_LOOP_GENERATION=" entry
+  if not (null value) && all (`elem` ['0' .. '9']) value then readMaybe value else Nothing
+  where
+    prefixOf prefix value = prefix == take (length prefix) value
+
+waitInactive :: ObjectPath -> Int -> IO Bool
 waitInactive _ 0 = pure False
-waitInactive unit remaining = do
-  (code, _, _) <- readProcessWithExitCode "timeout" ["1", "systemctl", "is-active", "--quiet", unit] ""
-  case code of
-    ExitSuccess -> threadDelay 100000 >> waitInactive unit (remaining - 1)
-    ExitFailure _ -> pure True
-
-scopeUnit :: String -> String
-scopeUnit unit
-  | ".scope" `isSuffixOf` unit = unit
-  | otherwise = unit <> ".scope"
+waitInactive path remaining = do
+  connected <- try connectSystem :: IO (Either SomeException Client)
+  case connected of
+    Left _ -> pure False
+    Right client -> poll client
+  where
+    poll client = do
+      values <- getAll client path "org.freedesktop.systemd1.Unit"
+      case values of
+        Right mapValue -> case Map.lookup "ActiveState" mapValue >>= fromVariant of
+          Just ("inactive" :: String) -> pure True
+          Just ("failed" :: String) -> pure True
+          Just _ -> threadDelay 100000 >> poll client
+          Nothing -> pure False
+        Left _ -> pure False
 
 parseUnitShow :: String -> Either String UnitSnapshot
 parseUnitShow output = do

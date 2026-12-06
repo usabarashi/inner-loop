@@ -1351,13 +1351,6 @@ main = hspec $ do
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
   describe "systemd unit launch" $ do
-    it "builds fixed systemd-run arguments" $
-      unitRunnerArgs "inner-loop-task-1-7" 7 ["/bin/nspawn", "--quiet"]
-        `shouldBe` [ "systemd-run", "--quiet"
-                    , "--unit=inner-loop-task-1-7"
-                    , "--property=Environment=INNER_LOOP_GENERATION=7"
-                    , "--", "/bin/nspawn", "--quiet" ]
-
     it "parses unit state" $
       parseUnitShow "InvocationID=abc\nActiveState=active\nEnvironment=INNER_LOOP_GENERATION=7\n"
         `shouldBe` Right (State.UnitSnapshot 7 "abc" True Nothing)
@@ -1496,6 +1489,55 @@ main = hspec $ do
         removeDirectoryRecursive taskDirectory
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
+
+  describe "cancellation during a probe" $ do
+    it "releases the connection and propagates ThreadKilled" $
+      withSystemTempDirectory "inner-loop-probe" $ \_ -> do
+        probeReady <- newEmptyMVar :: IO (MVar ())
+        gate <- newEmptyMVar :: IO (MVar ())
+        released <- newIORef False
+        done <- newEmptyMVar
+        let acquire = pure ()
+            release () = writeIORef released True
+            probe () _ = putMVar probeReady () >> takeMVar gate >> pure ProbeMissing
+        worker <- forkFinally (unitPresenceSafeWith acquire release probe "task-1") (putMVar done)
+        finished <- timeout 2000000 $ do
+          takeMVar probeReady
+          throwTo worker ThreadKilled
+          takeMVar done
+        case finished of
+          Just (Left err) | Just ThreadKilled <- fromException err -> pure ()
+          other -> expectationFailure ("probe did not end with ThreadKilled: " <> show other)
+        readIORef released `shouldReturn` True
+
+    it "turns an injected synchronous acquisition failure into Left" $
+      (unitPresenceSafeWith (ioError (userError "bus")) (const (pure ())) (\() _ -> pure ProbeMissing) "task-1")
+        `shouldReturn` Left "user error (bus)"
+
+  describe "synchronous probe errors" $ do
+    it "propagates asynchronous exceptions" $
+      runSync (throwIO ThreadKilled) `shouldThrow` (== ThreadKilled)
+    it "converts synchronous failures to Left" $
+      (runSync (ioError (userError "probe")) :: IO (Either String ())) `shouldReturn` Left "user error (probe)"
+
+  describe "unit presence probes" $ do
+    it "treats a successful probe after an error as present" $
+      presenceFromProbes [ProbeError, ProbeFound] `shouldBe` UnitPresent
+    it "treats an error followed by missing as unknown" $
+      presenceFromProbes [ProbeError, ProbeMissing] `shouldBe` UnitUnknown
+    it "treats all missing probes as absent" $
+      presenceFromProbes [ProbeMissing, ProbeMissing] `shouldBe` UnitAbsent
+
+  describe "nspawn recovery decision" $ do
+    let record = State.LaunchRecord "task-5" "task-5" 77 State.Creating "inner-loop-task-5-77" Nothing Nothing
+    it "removes an accepted Creating workspace when the unit is absent" $
+      recoveryDecision record (Left "gone") True UnitAbsent `shouldBe` State.RemoveFinishedLaunch
+    it "preserves a confirmed Creating workspace when the unit is present" $
+      recoveryDecision record (Left "unreadable") True UnitPresent `shouldBe` State.PreserveLaunch
+    it "preserves a confirmed Creating workspace when presence is unknown" $
+      recoveryDecision record (Left "unreadable") True UnitUnknown `shouldBe` State.PreserveLaunch
+    it "preserves an unconfirmed Creating workspace when the unit is absent" $
+      recoveryDecision record (Left "gone") False UnitAbsent `shouldBe` State.PreserveLaunch
 
   describe "container helper server" $ do
     it "serves requests over a peer-checked Unix socket" $
