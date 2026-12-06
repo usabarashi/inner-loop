@@ -1428,6 +1428,49 @@ main = hspec $ do
         State.writeLaunchRecord path second
         State.readLaunchRecord path `shouldReturn` Right second
 
+  describe "nspawn spawn cleanup synchronization" $ do
+    it "keeps the reservation until failed-spawn cleanup finishes" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        entered <- newEmptyMVar
+        release <- newEmptyMVar
+        beforeCalls <- newIORef (0 :: Int)
+        removeCalls <- newIORef (0 :: Int)
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+            { hookBeforeSpawn = Just $ do
+                attempt <- atomicModifyIORef' beforeCalls (\value -> (value + 1, value))
+                if attempt == 0 then ioError (userError "before spawn") else pure ()
+            , hookRemoveWorkspace = Just $ \path -> do
+                attempt <- atomicModifyIORef' removeCalls (\value -> (value + 1, value))
+                if attempt == 0
+                  then putMVar entered () >> takeMVar release >> removeDirectoryRecursive path
+                  else removeDirectoryRecursive path
+            }
+          }
+        done <- newEmptyMVar :: IO (MVar (Either SomeException (Either String String)))
+        worker <- forkFinally (helperStart actions runnerTaskId) (putMVar done)
+        timeout 2000000 (takeMVar entered) >>= \value -> value `shouldSatisfy` isJust
+        helperStart actions runnerTaskId `shouldReturn` Left "already_started"
+        putMVar release ()
+        outcome <- timeout 5000000 (takeMVar done)
+        outcome `shouldSatisfy` isJust
+        void (killThread worker)
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        doesDirectoryExist taskDirectory `shouldReturn` False
+
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do

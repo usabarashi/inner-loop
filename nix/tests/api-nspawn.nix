@@ -46,10 +46,9 @@ pkgs.testers.nixosTest {
         time.sleep(0.1)
     expected = "${if exitCode == 0 then "succeeded" else "failed"}"
     assert state == expected, state
-    if ${toString exitCode} != 0:
-        actual = machine.succeed(
-            "${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/v1/tasks/" + task_id
-            + " | ${pkgs.jq}/bin/jq -r .exit.code").strip()
-        assert actual == "${toString exitCode}", actual
+    actual = machine.succeed(
+        "${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/v1/tasks/" + task_id
+        + " | ${pkgs.jq}/bin/jq -r .exit.code").strip()
+    assert actual == "${toString exitCode}", actual
   '';
 }

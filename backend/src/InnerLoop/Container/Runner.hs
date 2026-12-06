@@ -41,6 +41,8 @@ waitFor socket tid = go
       response <- sendContainerRequest socket (WaitContainer tid)
       case response of
         Right (ContainerExited code signal) -> pure (exitFor code signal)
+        Right (ContainerFailed "not_found") -> pure (ExitFailure 125)
+        Right (ContainerFailed "exit_status_unavailable") -> pure (ExitFailure 125)
         _ -> threadDelay 100000 >> go
 
 exitFor :: Int -> Maybe Int -> ExitCode
