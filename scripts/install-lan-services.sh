@@ -102,8 +102,6 @@ if ! printf '%s' "$allowed_hosts" | grep -q '[^,[:space:]]'; then
   exit 1
 fi
 
-# StateDirectory owns this path. A real directory left by an earlier revision
-# prevents DynamicUser setup, so remove only that installer-owned leftover.
 if [ -d "$state" ] && [ ! -L "$state" ]; then
   rm -rf "$state"
 fi
@@ -113,11 +111,8 @@ if ! stop_services; then
   exit 1
 fi
 
-# Remove accepted rules written directly to nixos-fw by earlier revisions.
 clear_direct_rules
 
-# Install the new firewall state before starting either service. A failure
-# here leaves the pre-install services stopped and no replacement listener.
 if ! setup_firewall; then
   echo "failed to install the LAN firewall rules" >&2
   clear_firewall
