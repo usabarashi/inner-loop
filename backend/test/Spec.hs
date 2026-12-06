@@ -13,6 +13,10 @@ import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Bits ((.&.))
 import Data.Either (isLeft, isRight)
+import Data.Int (Int32)
+import Data.Map.Strict qualified as Map
+import Data.Word (Word8)
+import DBus (toVariant)
 import Data.List (intercalate)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -1349,6 +1353,19 @@ main = hspec $ do
         doesDirectoryExist (workspace </> "task-2") `shouldReturn` False
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
+
+  describe "D-Bus unit snapshot" $ do
+    it "decodes byte InvocationID and signed ExecMainStatus" $ do
+      let unitValues = Map.fromList
+            [ ("ActiveState", toVariant ("active" :: String))
+            , ("InvocationID", toVariant ([0x0a, 0xff] :: [Word8]))
+            ]
+          serviceValues = Map.fromList
+            [ ("Environment", toVariant (["INNER_LOOP_GENERATION=7"] :: [String]))
+            , ("ExecMainStatus", toVariant (7 :: Int32))
+            ]
+      buildSnapshot unitValues serviceValues
+        `shouldBe` Right (State.UnitSnapshot 7 "0aff" True (Just 7))
 
   describe "systemd unit launch" $ do
     it "parses unit state" $

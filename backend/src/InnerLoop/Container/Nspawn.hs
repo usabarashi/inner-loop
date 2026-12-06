@@ -281,10 +281,21 @@ startContainer config containers generations tid = mask $ \restore -> do
                 Just unit -> do
                   result <- startUnit unit generation command stopPost
                   case result of
-                    Left err -> cleanupSpawnFailure >> pure (Left err)
+                    Left err -> do
+                      presence <- unitPresence unit
+                      case presence of
+                        UnitAbsent -> cleanupSpawnFailure
+                        _ -> pure ()
+                      pure (Left err)
                     Right () -> do
-                      State.writeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (taskIdText tid <> "-" <> T.pack (show generation)))
-                      pure (Right Nothing)
+                      marker <- try (State.writeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (taskIdText tid <> "-" <> T.pack (show generation)))) :: IO (Either SomeException ())
+                      case marker of
+                        Left err -> do
+                          stopped <- stopUnit unit
+                          case stopped of
+                            Right () -> cleanupSpawnFailure >> pure (Left (show err))
+                            Left _ -> pure (Left "start_failed")
+                        Right () -> pure (Right Nothing)
               else do
                 spawned <- (try (uninterruptibleMask_ (createProcess process)) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)))
                   `onException` cleanupSpawnFailure
