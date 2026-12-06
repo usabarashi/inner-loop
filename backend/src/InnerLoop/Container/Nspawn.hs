@@ -23,7 +23,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import InnerLoop.Container.Helper (HelperActions (..))
 import qualified InnerLoop.Container.State as State
-import InnerLoop.Container.Unit (UnitPresence (..), readUnitSnapshot, startUnit, stopUnit, unitPresence, waitUnitExit)
+import InnerLoop.Container.Unit (UnitPresence (..), readUnitSnapshot, runSync, startUnit, stopUnit, unitPresence, waitUnitExit)
 import InnerLoop.Types (TaskId, taskIdText)
 import System.Directory (canonicalizePath, removeDirectory, removeDirectoryRecursive)
 import System.Environment (lookupEnv)
@@ -289,12 +289,12 @@ startContainer config containers generations tid = mask $ \restore -> do
                         _ -> pure ()
                       pure (Left err)
                     Right () -> do
-                      marker <- try (State.writeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (taskIdText tid <> "-" <> T.pack (show generation)))) :: IO (Either SomeException ())
+                      marker <- runSync (State.writeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (taskIdText tid <> "-" <> T.pack (show generation))))
                       case marker of
                         Left err -> do
                           stopped <- stopUnit unit
                           case stopped of
-                            Right () -> cleanupSpawnFailure >> pure (Left (show err))
+                            Right () -> cleanupSpawnFailure >> pure (Left err)
                             Left _ -> pure (Left "start_failed")
                         Right () -> pure (Right Nothing)
               else do
