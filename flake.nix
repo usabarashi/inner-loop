@@ -56,6 +56,12 @@
             package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
             rootfs = self.packages.${pkgs.stdenv.hostPlatform.system}.container-rootfs;
           };
+          api-nspawn-failure-test = import ./nix/tests/api-nspawn.nix {
+            inherit pkgs;
+            package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+            rootfs = self.packages.${pkgs.stdenv.hostPlatform.system}.container-rootfs;
+            exitCode = 7;
+          };
           helper-test = import ./nix/tests/helper.nix {
             inherit pkgs;
             package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;

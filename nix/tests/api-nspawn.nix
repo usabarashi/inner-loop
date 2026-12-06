@@ -1,4 +1,4 @@
-{ pkgs, package, rootfs }:
+{ pkgs, package, rootfs, exitCode ? 0 }:
 let
   testRootfs = pkgs.runCommand "inner-loop-api-rootfs" { } ''
     cp -r ${rootfs} $out
@@ -6,7 +6,7 @@ let
     cat > $out/bin/pi <<EOP
 #!${pkgs.bash}/bin/bash
 /bin/sleep 1
-exit 0
+exit ${toString exitCode}
 EOP
     chmod +x $out/bin/pi
   '';
@@ -44,6 +44,12 @@ pkgs.testers.nixosTest {
         if state in ("succeeded", "failed", "cancelled"):
             break
         time.sleep(0.1)
-    assert state == "succeeded", state
+    expected = "${if exitCode == 0 then "succeeded" else "failed"}"
+    assert state == expected, state
+    if ${toString exitCode} != 0:
+        actual = machine.succeed(
+            "${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/v1/tasks/" + task_id
+            + " | ${pkgs.jq}/bin/jq -r .exit.code").strip()
+        assert actual == "${toString exitCode}", actual
   '';
 }
