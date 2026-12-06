@@ -1353,7 +1353,7 @@ main = hspec $ do
   describe "systemd unit launch" $ do
     it "builds fixed systemd-run arguments" $
       unitRunnerArgs "inner-loop-task-1-7" 7 ["/bin/nspawn", "--quiet"]
-        `shouldBe` [ "systemd-run", "--quiet", "--collect"
+        `shouldBe` [ "systemd-run", "--quiet"
                     , "--unit=inner-loop-task-1-7"
                     , "--property=Environment=INNER_LOOP_GENERATION=7"
                     , "--", "/bin/nspawn", "--quiet" ]
@@ -1370,7 +1370,7 @@ main = hspec $ do
       withSystemTempDirectory "inner-loop-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
         let path = State.statePath directory "task-1"
-            record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+            record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing Nothing
         State.writeLaunchRecord path record
         State.readLaunchRecord path `shouldReturn` Right record
 
@@ -1388,7 +1388,7 @@ main = hspec $ do
     it "lists only state files" $
       withSystemTempDirectory "inner-loop-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
-        let first = State.LaunchRecord "task-1" "task-1" 1 State.Creating "inner-loop-task-1-1" Nothing
+        let first = State.LaunchRecord "task-1" "task-1" 1 State.Creating "inner-loop-task-1-1" Nothing Nothing
         State.writeLaunchRecord (State.statePath directory "task-1") first
         writeFile (directory </> "state" </> "ignored.txt") "x"
         records <- State.listLaunchRecords directory
@@ -1405,7 +1405,7 @@ main = hspec $ do
         doesFileExist path `shouldReturn` False
 
     it "reconciles creating launches by generation" $ do
-      let record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+      let record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing Nothing
           matching = State.UnitSnapshot 7 "abc" True Nothing
           mismatched = State.UnitSnapshot 8 "abc" True Nothing
       State.reconcileLaunch record (Just matching) `shouldBe` State.RecoverLaunch
@@ -1413,7 +1413,7 @@ main = hspec $ do
       State.reconcileLaunch record Nothing `shouldBe` State.PreserveLaunch
 
     it "requires invocation match for running launches" $ do
-      let record = State.LaunchRecord "task-1" "task-1" 7 State.Running "inner-loop-task-1-7" (Just "abc")
+      let record = State.LaunchRecord "task-1" "task-1" 7 State.Running "inner-loop-task-1-7" (Just "abc") Nothing
       State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" True Nothing)) `shouldBe` State.RecoverLaunch
       State.reconcileLaunch record (Just (State.UnitSnapshot 7 "other" True Nothing)) `shouldBe` State.PreserveLaunch
       State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" False Nothing)) `shouldBe` State.RemoveFinishedLaunch
@@ -1422,11 +1422,54 @@ main = hspec $ do
       withSystemTempDirectory "inner-loop-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
         let path = State.statePath directory "task-1"
-            first = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing
+            first = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing Nothing
             second = first { State.launchPhase = State.Running, State.launchInvocation = Just "abc" }
         State.writeLaunchRecord path first
         State.writeLaunchRecord path second
         State.readLaunchRecord path `shouldReturn` Right second
+
+  describe "nspawn spawn cleanup synchronization" $ do
+    it "keeps the reservation until failed-spawn cleanup finishes" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        entered <- newEmptyMVar
+        release <- newEmptyMVar
+        beforeCalls <- newIORef (0 :: Int)
+        removeCalls <- newIORef (0 :: Int)
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+            { hookBeforeSpawn = Just $ do
+                attempt <- atomicModifyIORef' beforeCalls (\value -> (value + 1, value))
+                if attempt == 0 then ioError (userError "before spawn") else pure ()
+            , hookRemoveWorkspace = Just $ \path -> do
+                attempt <- atomicModifyIORef' removeCalls (\value -> (value + 1, value))
+                if attempt == 0
+                  then putMVar entered () >> takeMVar release >> removeDirectoryRecursive path
+                  else removeDirectoryRecursive path
+            }
+          }
+        done <- newEmptyMVar :: IO (MVar (Either SomeException (Either String String)))
+        worker <- forkFinally (helperStart actions runnerTaskId) (putMVar done)
+        timeout 2000000 (takeMVar entered) >>= \value -> value `shouldSatisfy` isJust
+        helperStart actions runnerTaskId `shouldReturn` Left "already_started"
+        putMVar release ()
+        outcome <- timeout 5000000 (takeMVar done)
+        outcome `shouldSatisfy` isJust
+        void (killThread worker)
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        doesDirectoryExist taskDirectory `shouldReturn` False
 
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $

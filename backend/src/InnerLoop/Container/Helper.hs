@@ -129,7 +129,7 @@ handleContainerRequest containers actions request =
           result <- restore (helperStart actions tid)
           case result of
             Left code
-              | code `elem` ["workspace_exists", "workspace_create_failed", "workspace_ownership_failed", "invalid_workspace", "invalid_task_id"] ->
+              | code `elem` ["workspace_exists", "workspace_create_failed", "workspace_ownership_failed", "invalid_workspace", "invalid_task_id", "not_ready"] ->
                   finishStart tid (ContainerFailed code)
             Left _ -> finishStart tid (ContainerFailed "start_failed")
             Right containerId ->
@@ -150,6 +150,8 @@ handleContainerRequest containers actions request =
       let waitFor containerId = do
             result <- safeAction (helperWait actions containerId)
             pure $ case result of
+              Left (ActionRejected code)
+                | code `elem` ["not_ready", "exit_status_unavailable"] -> ContainerFailed code
               Left _ -> ContainerFailed "wait_failed"
               Right (code, signal) -> case mapM_ validSignal signal of
                 Left _ -> ContainerFailed "wait_failed"

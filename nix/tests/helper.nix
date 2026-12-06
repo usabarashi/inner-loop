@@ -5,7 +5,7 @@ let
     chmod -R u+w $out
     cat > $out/bin/pi <<EOF
 #!${pkgs.bash}/bin/bash
-while :; do sleep 1; done
+while :; do /bin/sleep 1; done
 EOF
     chmod +x $out/bin/pi
   '';
@@ -32,6 +32,17 @@ pkgs.testers.nixosTest {
   testScript = ''
     import json
     import shlex
+    import time
+
+    def activate():
+        for _ in range(50):
+            status, _ = machine.execute("${pkgs.socat}/bin/socat - UNIX-CONNECT:/run/inner-loop/helper.sock < /dev/null")
+            if status == 0:
+                break
+            time.sleep(0.1)
+        else:
+            machine.fail("helper socket did not accept a connection")
+        machine.wait_for_unit("inner-loop-container-helper.service")
 
     def request(op, task):
         payload = json.dumps({"op": op, "task_id": task})
@@ -39,13 +50,19 @@ pkgs.testers.nixosTest {
             "printf '%s\\n' " + shlex.quote(payload)
             + " | ${pkgs.socat}/bin/socat - UNIX-CONNECT:/run/inner-loop/helper.sock"
         )
-        return machine.succeed(
-            "su -s ${pkgs.bash}/bin/bash inner-loop -c " + shlex.quote(command)
-        )
+        for _ in range(5):
+            output = machine.succeed(
+                "su -s ${pkgs.bash}/bin/bash inner-loop -c " + shlex.quote(command)
+            )
+            if output:
+                return output
+            time.sleep(0.5)
+        return output
 
     machine.wait_for_unit("inner-loop-container-helper.socket")
     assert machine.succeed("systemctl show -p ActiveState --value inner-loop-container-helper.service").strip() == "inactive"
     machine.wait_for_file("/run/inner-loop/helper.sock")
+    activate()
     socket_inode = machine.succeed("stat -c %i /run/inner-loop/helper.sock").strip()
 
     machine.succeed("mkdir -p /srv/inner-loop-untrusted")
@@ -78,11 +95,59 @@ pkgs.testers.nixosTest {
 
     machine.succeed("test -f /srv/inner-loop-untrusted/workspace/state/task-1.json")
     machine.succeed("systemctl restart inner-loop-container-helper.service")
+    activate()
     machine.succeed("test -f /srv/inner-loop-untrusted/workspace/state/task-1.json")
 
     response = json.loads(request("destroy", "task-1"))
     assert response["op"] == "destroyed", response
     machine.succeed("test ! -e /srv/inner-loop-untrusted/workspace/task-1")
+
+    machine.succeed("mkdir -p /srv/inner-loop-untrusted/workspace/task-3")
+    machine.succeed("touch /srv/inner-loop-untrusted/workspace/task-3/sentinel")
+    payload = '{"launchTaskId":"task-3","launchContainerId":"task-3","launchGeneration":99,"launchPhase":"Running","launchUnit":"inner-loop-task-3-99","launchInvocation":"deadbeef"}'
+    machine.succeed("printf '%s' " + shlex.quote(payload) + " > /srv/inner-loop-untrusted/workspace/state/task-3.json")
+    machine.succeed("systemctl restart inner-loop-container-helper.service")
+    activate()
+
+    response = json.loads(request("start", "task-3"))
+    assert (response["op"], response.get("message")) == ("failed", "not_ready"), response
+    response = json.loads(request("destroy", "task-3"))
+    assert response["op"] == "failed", response
+    machine.succeed("test -e /srv/inner-loop-untrusted/workspace/task-3/sentinel")
+    machine.succeed("mkdir -p /srv/inner-loop-untrusted/workspace/task-4")
+    machine.succeed("touch /srv/inner-loop-untrusted/workspace/task-4/sentinel")
+    creating = '{"launchTaskId":"task-4","launchContainerId":"task-4","launchGeneration":100,"launchPhase":"Creating","launchUnit":"inner-loop-task-4-100","launchInvocation":null}'
+    machine.succeed("printf '%s' " + shlex.quote(creating) + " > /srv/inner-loop-untrusted/workspace/state/task-4.json")
+    machine.succeed("systemctl restart inner-loop-container-helper.service")
+    activate()
+
+    response = json.loads(request("start", "task-4"))
+    assert (response["op"], response.get("message")) == ("failed", "not_ready"), response
+    response = json.loads(request("destroy", "task-4"))
+    assert response["op"] == "failed", response
+    machine.succeed("test -e /srv/inner-loop-untrusted/workspace/task-4/sentinel")
+
+    machine.succeed("mkdir -p /srv/inner-loop-untrusted/workspace/task-5")
+    machine.succeed("touch /srv/inner-loop-untrusted/workspace/task-5/sentinel")
+    stuck = '{"launchTaskId":"task-5","launchContainerId":"task-5","launchGeneration":77,"launchPhase":"Creating","launchUnit":"inner-loop-task-5-77","launchInvocation":null}'
+    machine.succeed("printf '%s' " + shlex.quote(stuck) + " > /srv/inner-loop-untrusted/workspace/state/task-5.json")
+    machine.succeed("systemd-run --quiet --unit=inner-loop-task-5-77 --property=Environment=INNER_LOOP_GENERATION=77 -- bash -c 'trap \"\" TERM; while :; do /bin/sleep 1; done'")
+    machine.succeed("systemctl restart inner-loop-container-helper.service")
+    activate()
+
+    response = json.loads(request("destroy", "task-5"))
+    assert response["op"] == "failed", response
+    machine.succeed("test -e /srv/inner-loop-untrusted/workspace/task-5/sentinel")
+    machine.succeed("systemctl kill -s KILL inner-loop-task-5-77.service")
+    machine.succeed("systemctl reset-failed inner-loop-task-5-77.service || true")
+    machine.succeed("systemctl stop inner-loop-container-helper.service")
+    machine.succeed("systemctl reset-failed inner-loop-container-helper.service || true")
+    machine.succeed("systemctl reset-failed inner-loop-container-helper.socket || true")
+    machine.succeed("systemctl restart inner-loop-container-helper.socket")
+    machine.wait_for_unit("inner-loop-container-helper.socket")
+    activate()
+    machine.succeed("test ! -e /srv/inner-loop-untrusted/workspace/task-5/sentinel")
+    machine.succeed("test ! -e /srv/inner-loop-untrusted/workspace/state/task-5.json")
 
   '';
 }

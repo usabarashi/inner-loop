@@ -7,8 +7,10 @@ import Control.Monad (unless, when)
 import Foreign.C.Types (CUInt)
 import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
-import System.Environment (getEnv, lookupEnv)
+import System.Environment (getArgs, getEnv, lookupEnv)
 import System.Exit (exitFailure)
+import qualified Data.Text as T
+import InnerLoop.Container.State (exitPath, writeExitRecord)
 import System.Posix.Files (getFdStatus, isSocket)
 import System.Posix.Process (getProcessID)
 import System.Posix.Types (Fd (..))
@@ -16,6 +18,21 @@ import System.IO (hPutStrLn, stderr)
 
 main :: IO ()
 main = do
+  args <- getArgs
+  case args of
+    ["--record-exit", root, task, generation] -> recordExit root task generation
+    _ -> runHelper
+
+recordExit :: FilePath -> String -> String -> IO ()
+recordExit root task generation = do
+  result <- maybe "" id <$> lookupEnv "SERVICE_RESULT"
+  code <- maybe "" id <$> lookupEnv "EXIT_CODE"
+  status <- maybe "" id <$> lookupEnv "EXIT_STATUS"
+  invocation <- maybe "" id <$> lookupEnv "INVOCATION_ID"
+  writeExitRecord (exitPath root (T.pack (task <> "-" <> generation))) result code status invocation
+
+runHelper :: IO ()
+runHelper = do
   socketPath <- readPathEnv "INNER_LOOP_HELPER_SOCKET"
   allowedUid <- readIdEnv "INNER_LOOP_HELPER_UID"
   allowedGid <- readIdEnv "INNER_LOOP_HELPER_GID"
