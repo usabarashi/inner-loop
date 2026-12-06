@@ -131,6 +131,7 @@ pkgs.testers.nixosTest {
     machine.succeed("touch /srv/inner-loop-untrusted/workspace/task-5/sentinel")
     stuck = '{"launchTaskId":"task-5","launchContainerId":"task-5","launchGeneration":77,"launchPhase":"Creating","launchUnit":"inner-loop-task-5-77","launchInvocation":null}'
     machine.succeed("printf '%s' " + shlex.quote(stuck) + " > /srv/inner-loop-untrusted/workspace/state/task-5.json")
+    machine.succeed("touch /srv/inner-loop-untrusted/workspace/state/task-5-77.accepted")
     machine.succeed("systemd-run --quiet --unit=inner-loop-task-5-77 --property=Environment=INNER_LOOP_GENERATION=77 -- bash -c 'trap \"\" TERM; while :; do /bin/sleep 1; done'")
     machine.succeed("systemctl restart inner-loop-container-helper.service")
     activate()

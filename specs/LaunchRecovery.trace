@@ -1,0 +1,6 @@
+True Absent RemoveFinishedLaunch
+False Absent PreserveLaunch
+True Present PreserveLaunch
+False Present PreserveLaunch
+True Unknown PreserveLaunch
+False Unknown PreserveLaunch

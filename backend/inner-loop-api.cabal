@@ -25,6 +25,7 @@ library
     , aeson >=2.2
     , bytestring
     , containers
+    , dbus >=1.4
     , directory
     , filepath
     , http-types
@@ -51,6 +52,7 @@ test-suite spec
     , aeson
     , bytestring
     , containers
+    , dbus >=1.4
     , directory
     , filepath
     , hspec

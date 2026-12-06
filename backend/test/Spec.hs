@@ -13,6 +13,10 @@ import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Bits ((.&.))
 import Data.Either (isLeft, isRight)
+import Data.Int (Int32)
+import Data.Map.Strict qualified as Map
+import Data.Word (Word8)
+import DBus (toVariant)
 import Data.List (intercalate)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -1350,14 +1354,20 @@ main = hspec $ do
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
-  describe "systemd unit launch" $ do
-    it "builds fixed systemd-run arguments" $
-      unitRunnerArgs "inner-loop-task-1-7" 7 ["/bin/nspawn", "--quiet"]
-        `shouldBe` [ "systemd-run", "--quiet"
-                    , "--unit=inner-loop-task-1-7"
-                    , "--property=Environment=INNER_LOOP_GENERATION=7"
-                    , "--", "/bin/nspawn", "--quiet" ]
+  describe "D-Bus unit snapshot" $ do
+    it "decodes byte InvocationID and signed ExecMainStatus" $ do
+      let unitValues = Map.fromList
+            [ ("ActiveState", toVariant ("active" :: String))
+            , ("InvocationID", toVariant ([0x0a, 0xff] :: [Word8]))
+            ]
+          serviceValues = Map.fromList
+            [ ("Environment", toVariant (["INNER_LOOP_GENERATION=7"] :: [String]))
+            , ("ExecMainStatus", toVariant (7 :: Int32))
+            ]
+      buildSnapshot unitValues serviceValues
+        `shouldBe` Right (State.UnitSnapshot 7 "0aff" True (Just 7))
 
+  describe "systemd unit launch" $ do
     it "parses unit state" $
       parseUnitShow "InvocationID=abc\nActiveState=active\nEnvironment=INNER_LOOP_GENERATION=7\n"
         `shouldBe` Right (State.UnitSnapshot 7 "abc" True Nothing)
@@ -1471,6 +1481,33 @@ main = hspec $ do
         helperDestroy actions "task-2" `shouldReturn` Right ()
         doesDirectoryExist taskDirectory `shouldReturn` False
 
+  describe "nspawn start-unit failure" $ do
+    it "preserves the reservation and workspace when acceptance is unknown" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+            { hookSystemd = True
+            , hookStartUnit = Just (\_ -> pure (Left "lost response"))
+            }
+          }
+        helperStart actions runnerTaskId `shouldReturn` Left "lost response"
+        doesDirectoryExist taskDirectory `shouldReturn` True
+        doesFileExist (State.statePath workspace "task-2") `shouldReturn` True
+        helperStart actions runnerTaskId `shouldReturn` Left "already_started"
+        helperDestroy actions "task-2" `shouldReturn` Left "not_ready"
+
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
@@ -1496,6 +1533,89 @@ main = hspec $ do
         removeDirectoryRecursive taskDirectory
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
+
+  describe "cancellation during a probe" $ do
+    it "releases the connection and propagates ThreadKilled" $
+      withSystemTempDirectory "inner-loop-probe" $ \_ -> do
+        probeReady <- newEmptyMVar :: IO (MVar ())
+        gate <- newEmptyMVar :: IO (MVar ())
+        released <- newIORef False
+        done <- newEmptyMVar
+        let acquire = pure ()
+            release () = writeIORef released True
+            probe () _ = putMVar probeReady () >> takeMVar gate >> pure ProbeMissing
+        worker <- forkFinally (unitPresenceSafeWith acquire release probe "task-1") (putMVar done)
+        finished <- timeout 2000000 $ do
+          takeMVar probeReady
+          throwTo worker ThreadKilled
+          takeMVar done
+        case finished of
+          Just (Left err) | Just ThreadKilled <- fromException err -> pure ()
+          other -> expectationFailure ("probe did not end with ThreadKilled: " <> show other)
+        readIORef released `shouldReturn` True
+
+    it "turns an injected synchronous acquisition failure into Left" $
+      (unitPresenceSafeWith (ioError (userError "bus")) (const (pure ())) (\() _ -> pure ProbeMissing) "task-1")
+        `shouldReturn` Left "user error (bus)"
+
+  describe "synchronous probe errors" $ do
+    it "propagates asynchronous exceptions" $
+      runSync (throwIO ThreadKilled) `shouldThrow` (== ThreadKilled)
+    it "converts synchronous failures to Left" $
+      (runSync (ioError (userError "probe")) :: IO (Either String ())) `shouldReturn` Left "user error (probe)"
+
+  describe "launch recovery trace replay" $ do
+    it "covers every accepted/presence pair exactly once" $ do
+      trace <- lines <$> readFile "../specs/LaunchRecovery.trace"
+      let record = State.LaunchRecord "task-5" "task-5" 7 State.Creating "inner-loop-task-5-7" Nothing Nothing
+          parsePresence value = case value of
+            "Absent" -> Just UnitAbsent
+            "Present" -> Just UnitPresent
+            "Unknown" -> Just UnitUnknown
+            _ -> Nothing
+          parseDecision value = case value of
+            "RemoveFinishedLaunch" -> Just State.RemoveFinishedLaunch
+            "PreserveLaunch" -> Just State.PreserveLaunch
+            _ -> Nothing
+          expectedPairs =
+            [ (True, UnitAbsent), (False, UnitAbsent)
+            , (True, UnitPresent), (False, UnitPresent)
+            , (True, UnitUnknown), (False, UnitUnknown)
+            ]
+          step line = case words line of
+            [acceptedText, presenceText, expectedText] -> do
+              confirmed <- case acceptedText of
+                "True" -> Right True
+                "False" -> Right False
+                _ -> Left ("invalid accepted value: " <> acceptedText)
+              presence <- maybe (Left ("invalid presence: " <> presenceText)) Right (parsePresence presenceText)
+              expected <- maybe (Left ("invalid decision: " <> expectedText)) Right (parseDecision expectedText)
+              Right (confirmed, presence, expected)
+            _ -> Left ("invalid trace line: " <> line)
+      case traverse step trace of
+        Left err -> expectationFailure err
+        Right decisions -> do
+          mapM_ (\(confirmed, presence, expected) -> recoveryDecision record (Left "unit unavailable") confirmed presence `shouldBe` expected) decisions
+          map (\(confirmed, presence, _) -> (confirmed, presence)) decisions `shouldMatchList` expectedPairs
+
+  describe "unit presence probes" $ do
+    it "treats a successful probe after an error as present" $
+      presenceFromProbes [ProbeError, ProbeFound] `shouldBe` UnitPresent
+    it "treats an error followed by missing as unknown" $
+      presenceFromProbes [ProbeError, ProbeMissing] `shouldBe` UnitUnknown
+    it "treats all missing probes as absent" $
+      presenceFromProbes [ProbeMissing, ProbeMissing] `shouldBe` UnitAbsent
+
+  describe "nspawn recovery decision" $ do
+    let record = State.LaunchRecord "task-5" "task-5" 77 State.Creating "inner-loop-task-5-77" Nothing Nothing
+    it "removes an accepted Creating workspace when the unit is absent" $
+      recoveryDecision record (Left "gone") True UnitAbsent `shouldBe` State.RemoveFinishedLaunch
+    it "preserves a confirmed Creating workspace when the unit is present" $
+      recoveryDecision record (Left "unreadable") True UnitPresent `shouldBe` State.PreserveLaunch
+    it "preserves a confirmed Creating workspace when presence is unknown" $
+      recoveryDecision record (Left "unreadable") True UnitUnknown `shouldBe` State.PreserveLaunch
+    it "preserves an unconfirmed Creating workspace when the unit is absent" $
+      recoveryDecision record (Left "gone") False UnitAbsent `shouldBe` State.PreserveLaunch
 
   describe "container helper server" $ do
     it "serves requests over a peer-checked Unix socket" $
