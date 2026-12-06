@@ -1481,6 +1481,33 @@ main = hspec $ do
         helperDestroy actions "task-2" `shouldReturn` Right ()
         doesDirectoryExist taskDirectory `shouldReturn` False
 
+  describe "nspawn start-unit failure" $ do
+    it "preserves the reservation and workspace when acceptance is unknown" $
+      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+            { hookSystemd = True
+            , hookStartUnit = Just (\_ -> pure (Left "lost response"))
+            }
+          }
+        helperStart actions runnerTaskId `shouldReturn` Left "lost response"
+        doesDirectoryExist taskDirectory `shouldReturn` True
+        doesFileExist (State.statePath workspace "task-2") `shouldReturn` True
+        helperStart actions runnerTaskId `shouldReturn` Left "already_started"
+        helperDestroy actions "task-2" `shouldReturn` Left "not_ready"
+
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
@@ -1536,6 +1563,40 @@ main = hspec $ do
       runSync (throwIO ThreadKilled) `shouldThrow` (== ThreadKilled)
     it "converts synchronous failures to Left" $
       (runSync (ioError (userError "probe")) :: IO (Either String ())) `shouldReturn` Left "user error (probe)"
+
+  describe "launch recovery trace replay" $ do
+    it "covers every accepted/presence pair exactly once" $ do
+      trace <- lines <$> readFile "../specs/LaunchRecovery.trace"
+      let record = State.LaunchRecord "task-5" "task-5" 7 State.Creating "inner-loop-task-5-7" Nothing Nothing
+          parsePresence value = case value of
+            "Absent" -> Just UnitAbsent
+            "Present" -> Just UnitPresent
+            "Unknown" -> Just UnitUnknown
+            _ -> Nothing
+          parseDecision value = case value of
+            "RemoveFinishedLaunch" -> Just State.RemoveFinishedLaunch
+            "PreserveLaunch" -> Just State.PreserveLaunch
+            _ -> Nothing
+          expectedPairs =
+            [ (True, UnitAbsent), (False, UnitAbsent)
+            , (True, UnitPresent), (False, UnitPresent)
+            , (True, UnitUnknown), (False, UnitUnknown)
+            ]
+          step line = case words line of
+            [acceptedText, presenceText, expectedText] -> do
+              confirmed <- case acceptedText of
+                "True" -> Right True
+                "False" -> Right False
+                _ -> Left ("invalid accepted value: " <> acceptedText)
+              presence <- maybe (Left ("invalid presence: " <> presenceText)) Right (parsePresence presenceText)
+              expected <- maybe (Left ("invalid decision: " <> expectedText)) Right (parseDecision expectedText)
+              Right (confirmed, presence, expected)
+            _ -> Left ("invalid trace line: " <> line)
+      case traverse step trace of
+        Left err -> expectationFailure err
+        Right decisions -> do
+          mapM_ (\(confirmed, presence, expected) -> recoveryDecision record (Left "unit unavailable") confirmed presence `shouldBe` expected) decisions
+          map (\(confirmed, presence, _) -> (confirmed, presence)) decisions `shouldMatchList` expectedPairs
 
   describe "unit presence probes" $ do
     it "treats a successful probe after an error as present" $

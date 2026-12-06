@@ -60,11 +60,12 @@ data NspawnHooks = NspawnHooks
   , hookBeforeSpawn :: Maybe (IO ())
   , hookAfterSpawn :: Maybe (ProcessHandle -> IO ())
   , hookTerminate :: Maybe (ProcessHandle -> IO Bool)
+  , hookStartUnit :: Maybe (String -> IO (Either String ()))
   , hookSystemd :: Bool
   }
 
 defaultNspawnHooks :: NspawnHooks
-defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing False
+defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing Nothing False
 
 foreign import ccall unsafe "mkdirat" c_mkdirat :: CInt -> CString -> CMode -> IO CInt
 
@@ -279,7 +280,7 @@ startContainer config containers generations tid = mask $ \restore -> do
               then case unitNameMaybe of
                 Nothing -> pure (Right Nothing)
                 Just unit -> do
-                  result <- startUnit unit generation command stopPost
+                  result <- maybe (startUnit unit generation command stopPost) ($ unit) (hookStartUnit (nspawnHooks config))
                   case result of
                     Left err -> do
                       presence <- unitPresence unit
