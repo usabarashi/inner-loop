@@ -142,11 +142,17 @@ if ! printf '%s' "$allowed_hosts" | grep -q '[^,[:space:]]'; then
 fi
 first_host=""
 IFS=, read -ra host_values <<< "$allowed_hosts"
-for host in "${host_values[@]}"; do
-  host="${host//[[:space:]]/}"
-  if [ -n "$host" ]; then
+for raw_host in "${host_values[@]}"; do
+  host="$(printf '%s' "$raw_host" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  [ -n "$host" ] || continue
+  case "$host" in
+    *[[:space:]]*)
+      echo "MCP_ALLOWED_HOSTS contains a host with internal whitespace: $host" >&2
+      exit 1
+      ;;
+  esac
+  if [ -z "$first_host" ]; then
     first_host="$host"
-    break
   fi
 done
 
