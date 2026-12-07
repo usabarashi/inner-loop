@@ -26,6 +26,7 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0005](./0005-pi-invocation.md) | Pi invocation contract | Proposed | (a) / M1-0 |
 | [0006](./0006-container-launch-method.md) | Container launch method | Proposed | (b) |
 | [0007](./0007-cloudflare-mcp-oauth.md) | Cloudflare Access MCP OAuth | Proposed | (c) |
+| [0008](./0008-egress-proxy.md) | Egress proxy and credential injection | Proposed | (d) |
 
 Add later ADRs when a phase needs them.
 

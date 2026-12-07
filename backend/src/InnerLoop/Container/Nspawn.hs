@@ -61,11 +61,12 @@ data NspawnHooks = NspawnHooks
   , hookAfterSpawn :: Maybe (ProcessHandle -> IO ())
   , hookTerminate :: Maybe (ProcessHandle -> IO Bool)
   , hookStartUnit :: Maybe (String -> IO (Either String ()))
+  , hookUnitPresence :: Maybe (String -> IO UnitPresence)
   , hookSystemd :: Bool
   }
 
 defaultNspawnHooks :: NspawnHooks
-defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing Nothing False
+defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
 
 foreign import ccall unsafe "mkdirat" c_mkdirat :: CInt -> CString -> CMode -> IO CInt
 
@@ -162,7 +163,7 @@ recoverContainers config containers generations = do
             recovered = RecoveredContainer (State.launchUnit record) (maybe "" id (State.launchInvocation record))
         atomicModifyIORef' generations (\value -> (max value generation, ()))
         confirmed <- State.readAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (State.launchTaskId record <> "-" <> T.pack (show generation)))
-        presence <- unitPresence (State.launchUnit record)
+        presence <- maybe (unitPresence (State.launchUnit record)) ($ State.launchUnit record) (hookUnitPresence (nspawnHooks config))
         case recoveryDecision record snapshot confirmed presence of
           State.RecoverLaunch ->
             modifyMVar_ containers (\current -> pure (Map.insert task (DestroyFailed generation recovered) current))
@@ -283,7 +284,7 @@ startContainer config containers generations tid = mask $ \restore -> do
                   result <- maybe (startUnit unit generation command stopPost) ($ unit) (hookStartUnit (nspawnHooks config))
                   case result of
                     Left err -> do
-                      presence <- unitPresence unit
+                      presence <- maybe (unitPresence unit) ($ unit) (hookUnitPresence (nspawnHooks config))
                       case presence of
                         UnitAbsent -> cleanupSpawnFailure
                         _ -> pure ()

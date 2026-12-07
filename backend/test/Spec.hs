@@ -1500,6 +1500,7 @@ main = hspec $ do
           , nspawnHooks = defaultNspawnHooks
             { hookSystemd = True
             , hookStartUnit = Just (\_ -> pure (Left "lost response"))
+            , hookUnitPresence = Just (\_ -> pure UnitUnknown)
             }
           }
         helperStart actions runnerTaskId `shouldReturn` Left "lost response"
