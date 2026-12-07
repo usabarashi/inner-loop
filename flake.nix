@@ -15,7 +15,7 @@
 
       haskellPackage =
         pkgs:
-        (pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callCabal2nix "inner-loop-api" ./backend { })
+        (pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callPackage ./backend { })
           (drv: {
             doCheck = false;
           })
