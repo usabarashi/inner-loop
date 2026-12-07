@@ -77,13 +77,13 @@ nix build .#packages.x86_64-linux.container-system
 
 This is a NixOS system closure rather than the task rootfs. `container-rootfs` assembles the minimal task rootfs; the Linux `api-nspawn-test`, `api-nspawn-failure-test`, and `helper-test` packages exercise container creation, execution, failure reporting, and destruction.
 
-The container system closure and module VM test are built by the self-hosted `nixos-test` CI job on `main` pushes and manual `workflow_dispatch` runs:
+The container system closure and module VM test are built by the self-hosted `nixos-test` CI job:
 
 ```sh
 nix build .#packages.x86_64-linux.nixos-test
 ```
 
-All CI jobs use the self-hosted Linux runner. The VM test requires KVM. The Haskell, MCP, and VM jobs therefore run serially on that runner. `mcp` and `test` run for `main` pushes, same-repository pull requests, and manual dispatches on `main`; fork pull requests are skipped. A new pull-request update cancels the previous run for that PR. `nixos-test` runs only for `main` pushes or manual dispatches on `main`. The workflow conditions are not access control: the runner group must allow these trusted refs and reject fork workflows.
+All CI jobs use the self-hosted Linux runner. The VM test requires KVM. The Haskell, MCP, and VM jobs therefore run serially on that runner. `mcp` and `test` run for `main` pushes, same-repository pull requests, and manual dispatches on `main`; fork pull requests are skipped. A new pull-request update cancels the previous run for that PR. `nixos-test` runs on pushes to `main`, manual dispatches on `main`, and same-repository pull requests carrying the `linux-test` label. Fork pull requests skip every self-hosted job. The workflow conditions are not access control: a `pull_request` workflow can be changed by the pull request, so the self-hosted runner group must restrict access to trusted workflows and refs. If that restriction cannot be enforced, remove this repository's access to the self-hosted runner before making it public. Run PR validation on GitHub-hosted runners.
 
 ## HTTP API
 
