@@ -194,7 +194,7 @@ in
       };
       startTimeoutMs = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 150000;
+        default = 180000;
         description = "start_task request timeout in milliseconds; checkout may take longer than other API calls.";
       };
       sessionTtlMs = lib.mkOption {
