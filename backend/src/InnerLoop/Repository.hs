@@ -41,6 +41,7 @@ data RepositoryError
   = RepositoryNotAllowed
   | RepositoryProvisioningUnavailable
   | RepositoryCloneFailed
+  | RepositoryBusy
   deriving stock (Eq, Show)
 
 repositoryErrorText :: RepositoryError -> Text
@@ -48,6 +49,7 @@ repositoryErrorText err = case err of
   RepositoryNotAllowed -> "repository is not allowed"
   RepositoryProvisioningUnavailable -> "repository provisioning is unavailable for this runner"
   RepositoryCloneFailed -> "repository checkout failed"
+  RepositoryBusy -> "repository checkout queue is full"
 
 prepareRepository :: RepositoryPolicy -> FilePath -> TaskId -> Maybe Text -> IO (Either RepositoryError FilePath)
 prepareRepository _ root _ Nothing = pure (Right root)

@@ -30,7 +30,7 @@ import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
-import Control.Exception (IOException, bracket_, finally, mask, try)
+import Control.Exception (IOException, finally, mask, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -52,6 +52,7 @@ import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status40
 import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, responseLBS, setRequestBodyChunks)
 import Servant
 import Text.Read (readMaybe)
+import System.Timeout (timeout)
 
 maxRequestBodyBytes :: Int
 maxRequestBodyBytes = 256 * 1024
@@ -64,6 +65,9 @@ maxResponseBytes = 1024 * 1024
 
 maxPromptBytes :: Int
 maxPromptBytes = 128 * 1024
+
+repositoryWaitMicros :: Int
+repositoryWaitMicros = 30 * 1000000
 
 type CancelResponses = '[WithStatus 200 CancelTaskResponse, WithStatus 202 CancelTaskResponse]
 
@@ -279,14 +283,22 @@ apiServer env =
 healthHandler :: Handler Health
 healthHandler = pure (Health "ok")
 
-withCheckout :: AppEnv -> TaskId -> IO a -> IO a
+withCheckout :: AppEnv -> TaskId -> IO a -> IO (Maybe a)
 withCheckout env tid action = mask $ \restore -> do
   done <- newEmptyMVar
   worker <- myThreadId
-  atomically $ modifyTVar' (envCheckouts env) (Map.insert tid (worker, done))
-  restore action `finally` do
-    atomically $ modifyTVar' (envCheckouts env) (Map.delete tid)
-    putMVar done ()
+  accepted <- atomically $ do
+    accepting <- readTVar (envAccepting env)
+    if accepting
+      then do
+        modifyTVar' (envCheckouts env) (Map.insert tid (worker, done))
+        pure True
+      else pure False
+  if not accepted
+    then pure Nothing
+    else Just <$> restore action `finally` do
+      atomically $ modifyTVar' (envCheckouts env) (Map.delete tid)
+      putMVar done ()
 
 startHandler :: AppEnv -> StartTaskRequest -> Maybe Text -> Handler StartTaskResponse
 startHandler env request clientHeader = do
@@ -323,17 +335,21 @@ startHandler env request clientHeader = do
           (envWorkspaceRoot env)
           tid
           Nothing
-      Just _ ->
-        bracket_
-          (waitQSem (envRepositorySlots env))
-          (signalQSem (envRepositorySlots env))
-          ( prepareRepository
+      Just _ -> do
+        acquired <- timeout repositoryWaitMicros (waitQSem (envRepositorySlots env))
+        case acquired of
+          Nothing -> pure (Left RepositoryBusy)
+          Just () ->
+            prepareRepository
               (apiRepositoryPolicy (envApiConfig env))
               (envWorkspaceRoot env)
               tid
               (startRepository request)
-          )
-  cwd <- case prepared of
+              `finally` signalQSem (envRepositorySlots env)
+  checked <- case prepared of
+    Nothing -> throwApiError status503 "unavailable" "server is shutting down"
+    Just value -> pure value
+  cwd <- case checked of
     Right path -> pure path
     Left err -> throwApiError (repositoryErrorStatus err) (repositoryErrorCode err) (repositoryErrorText err)
   let cleanupPrepared = liftIO $
@@ -391,11 +407,13 @@ repositoryErrorStatus :: RepositoryError -> Status
 repositoryErrorStatus RepositoryNotAllowed = status400
 repositoryErrorStatus RepositoryProvisioningUnavailable = status400
 repositoryErrorStatus RepositoryCloneFailed = status500
+repositoryErrorStatus RepositoryBusy = status503
 
 repositoryErrorCode :: RepositoryError -> Text
 repositoryErrorCode RepositoryNotAllowed = "repository_not_allowed"
 repositoryErrorCode RepositoryProvisioningUnavailable = "repository_unavailable"
 repositoryErrorCode RepositoryCloneFailed = "repository_clone_failed"
+repositoryErrorCode RepositoryBusy = "repository_busy"
 
 statusHandler :: AppEnv -> Text -> Handler TaskStatus
 statusHandler env rawTaskId = do
