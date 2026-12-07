@@ -10,12 +10,15 @@ module InnerLoop.Persistence
   , loadPersistedStore
   , persistTask
   , withMetadata
+  , setBeforePublishFailure
   , startupBlockers
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Control.Exception (SomeAsyncException, SomeException, fromException, mask, onException, throwIO, try)
+import Control.Monad (when)
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString.Lazy as BL
 import Data.List.NonEmpty (NonEmpty (..))
@@ -37,6 +40,7 @@ data Persistence = Persistence
   { persistenceConnection :: SQLite.Connection
   , persistenceLock :: MVar ()
   , persistenceBroken :: TVar Bool
+  , persistenceBeforePublish :: IORef Bool
   }
 
 data PersistenceError
@@ -60,7 +64,8 @@ openPersistence path = do
     ensureSchema connection
     lock <- newMVar ()
     broken <- newTVarIO False
-    pure (Persistence connection lock broken)
+    beforePublish <- newIORef False
+    pure (Persistence connection lock broken beforePublish)
   pure $ case result of
     Left exception -> Left (PersistenceOpenError (show (exception :: SomeException)))
     Right value -> Right value
@@ -266,6 +271,10 @@ sortAttempts rows =
         then Right ordered
         else Left (PersistenceDecodeError "duplicate attempt ordinal")
 
+setBeforePublishFailure :: Persistence -> Bool -> IO ()
+setBeforePublishFailure persistence enabled =
+  writeIORef (persistenceBeforePublish persistence) enabled
+
 persistTask :: Persistence -> Task -> IO (Either PersistenceError ())
 persistTask persistence task =
   withMVar (persistenceLock persistence) $ \_ -> do
@@ -380,9 +389,21 @@ withMetadata persistence storeVar transition =
                         Right store -> do
                           atomically $ modifyTVar' storeVar (replaceTaskSnapshot store)
                           atomically $ writeTVar (persistenceBroken persistence) False
-                persisted <- restore (persistTaskUnlocked persistence task) `onException` reconcile
+                persisted <- restore
+                  (do
+                    result <- persistTaskUnlocked persistence task
+                    case result of
+                      Left err -> pure (Left err)
+                      Right () -> do
+                        injected <- readIORef (persistenceBeforePublish persistence)
+                        when injected (throwIO (userError "injected failure before metadata publication"))
+                        pure (Right ())
+                  )
+                  `onException` reconcile
                 case persisted of
-                  Left err -> pure (Left (StorePersistenceError (persistenceErrorText err)))
+                  Left err -> do
+                    reconcile
+                    pure (Left (StorePersistenceError (persistenceErrorText err)))
                   Right () -> do
                     atomically $ modifyTVar' storeVar (replaceTaskSnapshot next)
                     pure (Right ())

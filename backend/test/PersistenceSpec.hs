@@ -3,15 +3,17 @@
 module PersistenceSpec (spec) where
 
 import Control.Concurrent.STM (newTVarIO, readTVarIO)
-import Control.Exception (bracket)
+import Control.Exception (IOException, bracket, try)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
+import qualified Data.Text as T
 import InnerLoop.Persistence
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
 import System.FilePath ((</>))
+import System.IO.Error (ioeGetErrorString)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 
@@ -50,6 +52,29 @@ spec = describe "metadata persistence" $ do
         startupBlockers store
           `shouldBe` [(taskId queuedTask, attemptId (currentAttempt queuedTask), Queued)]
 
+  it "reconciles a committed write when publication is interrupted" $ withDatabase $ \persistence -> do
+    store <- newTVarIO emptyStore
+    setBeforePublishFailure persistence True
+    first <-
+      try
+        ( withMetadata persistence store $ \current ->
+            (, taskId queuedTask) <$> insertTask queuedTask current
+        ) :: IO (Either IOException (Either StoreError ()))
+    case first of
+      Left err -> ioeGetErrorString err `shouldBe` "injected failure before metadata publication"
+      Right other -> expectationFailure ("expected the injected publication failure, got " <> show other)
+    stored <- readTVarIO store
+    getTask (taskId queuedTask) stored `shouldBe` Right queuedTask
+    setBeforePublishFailure persistence False
+    second <-
+      withMetadata persistence store $ \current ->
+        (, taskId queuedTask) <$> applyTaskEvent t0 (taskId queuedTask) Dispatch current
+    second `shouldBe` Right ()
+    storedAfterUpdate <- readTVarIO store
+    case getTask (taskId queuedTask) storedAfterUpdate of
+      Left err -> expectationFailure (show err)
+      Right task -> attemptState (currentAttempt task) `shouldBe` Starting
+
   it "preserves the log cache when publishing a task snapshot" $ do
     let inserted = either (error . show) id (insertTask queuedTask emptyStore)
         (_, withLog) = either (error . show) id (appendLogMessage (taskId queuedTask) t0 AgentStream InfoLevel "line" inserted)
@@ -73,6 +98,10 @@ spec = describe "metadata persistence" $ do
         Left (StorePersistenceError _) -> pure ()
         other -> expectationFailure ("expected persistence failure, got " <> show other)
       getTasks <$> readTVarIO store `shouldReturn` []
+      later <- withMetadata persistence store $ \current -> (, taskId queuedTask) <$> insertTask queuedTask current
+      case later of
+        Left (StorePersistenceError message) -> message `shouldSatisfy` T.isInfixOf "unavailable"
+        other -> expectationFailure ("expected the persistence boundary to stay closed, got " <> show other)
 
 withDatabase :: (Persistence -> IO a) -> IO a
 withDatabase action =
