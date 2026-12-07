@@ -73,6 +73,8 @@ The inner-loop flake exposes `nixosModules.default`. Add the flake as an input t
 
 The module requires `services.inner-loop.package` and `services.inner-loop.mcp.package`. The nspawn runner additionally requires an absolute `piPath` and a prepared `containerHelper.rootfs`; see the module assertions.
 
+The ingress must preserve the public hostname from `allowedHosts` as the upstream `Host` header, with or without a port. Do not replace it with the adapter loopback address; the adapter rejects any other Host value with 403.
+
 ## 3. Public personal-agent example
 
 A personal AI agent can call the MCP endpoint after the infrastructure ingress has authenticated it.
@@ -101,6 +103,8 @@ The API service user needs:
 - non-interactive Pi authentication for that user
 - a workspace repository that the task may modify
 
+Use this runner only with trusted repositories. It uses the ADR-0004 phase (a) host-auth exception, which must be removed before public exposure in phase (c).
+
 ### Nspawn runner
 
 The container rootfs needs the same Pi executable and its runtime dependencies. Do not pass Pi credentials or upstream API keys into the container. A real model task is out of scope until the infrastructure egress path can authenticate the model request without placing a credential in the container; until then, use a fake Pi for transport and lifecycle tests.
@@ -113,7 +117,8 @@ For an initial local run, use a documented temporary network path if needed and 
 - `systemctl status inner-loop inner-loop-mcp`.
 - A request to the public hostname without ingress authentication is rejected.
 - An authenticated MCP `initialize` succeeds.
-- `start_task` / `get_status` reaches a terminal result.
+- Direct connections from an external host to the API port and MCP service port both fail.
+- A controlled fake-Pi task reaches `succeeded`; `failed` is not a passing result.
 - No ingress secret or model credential appears in the Nix store, application environment, or container environment.
 
 ## Open questions

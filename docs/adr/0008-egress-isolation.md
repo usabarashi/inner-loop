@@ -9,7 +9,7 @@
 
 ## Context
 
-Task containers are disposable and must not receive model API keys, GitHub tokens, or other upstream credentials. The application runs Pi and its tools inside a container with restricted networking; the deployment must ensure that only approved destinations are reachable and that credentials are injected outside the container.
+Task containers are disposable and must not receive model API keys, GitHub tokens, or other upstream credentials. With the nspawn runner, the application runs Pi and its tools inside a container with restricted networking; the deployment must ensure that only approved destinations are reachable and that credentials are injected outside the container. The local runner runs Pi on the host with host authentication and is limited to trusted local repositories; it does not provide this boundary.
 
 The application itself does not choose the proxy product, install a certificate authority, or configure host networking. Those are infrastructure responsibilities. The application owns the behavior that makes the boundary testable: no secret is passed to the task, and a connection that bypasses the egress control must fail.
 

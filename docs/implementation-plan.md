@@ -228,17 +228,19 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 **Work**
 
 1. Deploy the flake to the NixOS server. Record the application deployment contract in `docs/deploy.md`.
-2. Configure the infrastructure-owned ingress and its authentication for the MCP hostname. The application does not select the ingress implementation or identity provider.
-3. Prepare the web UI entry behind the same ingress authentication. The UI itself is M6.
-4. Test a public personal AI agent's MCP authentication. Record the result in `docs/adr/0007-remote-mcp-authentication.md` (Proposed).
-5. From the agent, invoke `start_task` once, then poll `get_status` until it returns the result.
+2. Use the nspawn runner with a controlled fake Pi for the public M3 check. Do not place the local host-auth runner behind public ingress; real model execution requires the M4 egress control.
+3. Configure the infrastructure-owned ingress and its authentication for the MCP hostname. The application does not select the ingress implementation or identity provider.
+4. Prepare the Web UI entry only on a private/LAN client path. The UI itself is M6; do not expose the raw HTTP API through public ingress.
+5. Test a public personal AI agent's MCP authentication. Record the result in `docs/adr/0007-remote-mcp-authentication.md` (Proposed).
+6. From the agent, invoke `start_task` once, then poll `get_status` until it reaches `succeeded` and returns the expected fake-Pi result. A terminal failure is not a pass.
 
 **Completion conditions (brief section 9 (c))**
 
 - The flake can deploy to the server.
 - The service is exposed through an infrastructure-owned authenticated ingress.
+- A direct public connection to either service port fails.
 - A public personal AI agent can authenticate and connect over MCP.
-- A task can be submitted during a call and a result returned.
+- A controlled fake-Pi task succeeds through the public MCP path. This validates transport, ingress, and task lifecycle, not real-model execution.
 
 **Failure handling**: If OAuth fails, report the cause and the next options, including a Bearer token. Do not make a fallback the production configuration unilaterally. If necessary, cut M6 / M7 to protect M3.
 
@@ -262,6 +264,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 - No upstream credential exists in the container.
 - Only permitted destinations (initially the LLM API and GitHub) are reachable.
 - The egress control supplies authentication and cannot be bypassed.
+- A real-model task succeeds through the infrastructure egress path without credentials in the container.
 
 ---
 
@@ -289,7 +292,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 
 ### M6 Phase (f) — first web UI
 
-**Goal**: Put an Elm client of the same HTTP API behind the authenticated ingress.
+**Goal**: Put an Elm client of the same HTTP API on a private/LAN path, or behind a separately defined restricted API route.
 
 **Work**
 
@@ -299,11 +302,11 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
    - The additional-instruction API is undefined in ADR-0002. If the API is unconfirmed, M6 may show the control disabled or hidden with an explicit note; it must not claim the instruction was sent. A working submission requires the API to be defined first.
    - Log updates use SSE as a proposal. If another mechanism is chosen, record the reason in an ADR.
 4. Screen 3: session history and resume.
-5. Serve behind the authenticated ingress. Authentication matches MCP.
+5. Serve on a private/LAN path, or define a restricted API route before placing the UI behind public ingress. Do not expose the raw HTTP API through ingress.
 
 **Completion conditions (brief section 9 (f))**
 
-- A task can be created behind the authenticated ingress with repository, prompt, model, and resources.
+- A task can be created on the private/LAN path, or through an explicitly defined restricted API route, with repository, prompt, model, and resources.
 - The detail screen shows state, step, logs, and changed files, and can cancel.
 - Additional instructions: either a working submission (requires a confirmed API) or an explicitly disabled/unavailable control with the reason. Do not claim it works without the API.
 - Session history can be opened and resumed.
