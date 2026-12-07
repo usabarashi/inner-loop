@@ -1,32 +1,33 @@
-# Deployment and Cloudflare Tunnel
+# Deployment contract
 
-- Status: Draft procedure; host values and Cloudflare account details are unconfirmed
-- Date: 2026-12-06
-- Scope: M3 deployment to the NixOS server, Cloudflare Tunnel/Access, and Grok Bot OAuth
+- Status: Draft contract; host and ingress values are environment-specific
+- Date: 2026-12-07
+- Scope: Application deployment, MCP ingress requirements, and a public-agent example
 
-This procedure assumes the LAN check in [`deploy-lan.md`](./deploy-lan.md) passes. It does not replace that check: the LAN run validates MCP transport, the HTTP API, task launch, and polling without Cloudflare.
+This document defines what the inner-loop application expects from a deployment. The public ingress implementation is infrastructure-owned; it is not part of this repository. The LAN check in [`deploy-lan.md`](./deploy-lan.md) remains the first transport validation.
 
-## 1. Values to decide
+## 1. Application contract
 
-| Item | Proposal | State |
-| --- | --- | --- |
-| NixOS host | Existing NixOS server | Confirmed by current environment |
-| Cloudflare zone | `example.com` | Unconfirmed |
-| MCP hostname | `inner-loop-dev.example.com` | Proposal |
-| Web UI hostname | `inner-loop-dev-web.example.com` | Proposal; M6 |
-| Identity provider | Okta or Google | Unconfirmed |
-| Tunnel | New `inner-loop-dev` tunnel | Proposal |
-| Tunnel credentials | sops-nix, agenix, or root-only file | Unconfirmed |
-| API bind | `127.0.0.1:18080` | Proposal |
-| MCP bind | `127.0.0.1:18090` | Proposal |
-| Runner | `nspawn` with the container helper | Proposal for real tasks |
-| Pi | Real Pi with service-user authentication | Required for M3 acceptance |
+| Item | Value |
+| --- | --- |
+| HTTP API | Loopback `127.0.0.1:18080` |
+| MCP endpoint | Loopback or LAN adapter address; path `/mcp` |
+| Authentication | Terminated by infrastructure ingress, not the application |
+| MCP transport | Streamable HTTP |
+| Task lifecycle | `start_task`, then poll `get_status` |
+| Secrets | Never passed into task containers or application logs |
 
-Do not expose the API or MCP ports directly to the internet. Cloudflare Tunnel is the only ingress.
+The application does not provide public ingress, DNS, identity-provider, or certificate configuration. An ingress in front of MCP must:
+
+- terminate TLS before forwarding to the adapter;
+- authenticate external clients before they reach the adapter;
+- prevent unauthenticated direct reachability;
+- expose only the authenticated MCP endpoint through ingress, keep the backing HTTP API private, and block direct public access to both service ports;
+- forward the MCP endpoint without rewriting the session semantics.
 
 ## 2. NixOS module integration
 
-The inner-loop flake exposes `nixosModules.default`. Add the flake as an input to the host configuration and import the module. The following is the target shape; replace placeholder paths and hostnames before switching.
+The inner-loop flake exposes `nixosModules.default`. Add the flake as an input to the host configuration and import the module. The example uses placeholder hostnames; replace them with the environment's values.
 
 ```nix
 {
@@ -60,7 +61,7 @@ The inner-loop flake exposes `nixosModules.default`. Add the flake as an input t
               address = "127.0.0.1";
               port = 18090;
               apiUrl = "http://127.0.0.1:18080";
-              allowedHosts = [ "inner-loop-dev.example.com" ];
+              allowedHosts = [ "mcp.example.com" ];
             };
           };
         }
@@ -72,82 +73,57 @@ The inner-loop flake exposes `nixosModules.default`. Add the flake as an input t
 
 The module requires `services.inner-loop.package` and `services.inner-loop.mcp.package`. The nspawn runner additionally requires an absolute `piPath` and a prepared `containerHelper.rootfs`; see the module assertions.
 
-## 3. Cloudflare Tunnel
+The ingress must preserve the public hostname from `allowedHosts` as the upstream `Host` header, with or without a port. Do not replace it with the adapter loopback address; the adapter rejects any other Host value with 403.
 
-Create a development tunnel separate from existing services. The credentials JSON is a secret and must not be placed in the repository or the Nix store.
+## 3. Public personal-agent example
 
-Example NixOS configuration using a secret-managed credentials file:
-
-```nix
-{
-  services.cloudflared = {
-    enable = true;
-    tunnels."inner-loop-dev" = {
-      credentialsFile = "/run/secrets/cloudflared-inner-loop.json";
-      ingress."inner-loop-dev.example.com" = "http://127.0.0.1:18090";
-      default = "http_status:404";
-    };
-  };
-}
-```
-
-The exact secret path depends on the selected manager. The tunnel credentials file must exist before `cloudflared-tunnel-inner-loop-dev.service` starts. Do not use `nix` store paths for the credentials.
-
-For a quick manual check, `cloudflared tunnel run --token <token>` can be run outside NixOS, but that is not the deployed configuration and must not be committed.
-
-## 4. Cloudflare Access
-
-1. Create an Access application for `inner-loop-dev.example.com`.
-2. Allow only the test user or test group.
-3. Connect the chosen identity provider.
-4. Confirm that unauthenticated requests are rejected before reaching the MCP adapter.
-5. Confirm that an authenticated MCP `initialize` request reaches the adapter.
-
-The MCP endpoint is unauthenticated inside the tunnel. Access is the authentication boundary. Do not add a second ad-hoc token unless it is recorded as a deliberate fallback in ADR-0007.
-
-## 5. Grok Bot OAuth
-
-Prepare the MCP URL and client settings:
+A personal AI agent can call the MCP endpoint after the infrastructure ingress has authenticated it.
 
 ```text
-https://inner-loop-dev.example.com/mcp
+https://mcp.example.com/mcp
 ```
 
-Then test:
+The client calls:
 
-1. Register or connect the Grok Bot MCP client.
-2. Complete the OAuth flow through Cloudflare Access.
-3. Call `start_task` with a small prompt.
-4. Poll `get_status` until the task reaches a terminal state.
+1. `start_task` with a prompt and optional model/resources.
+2. `get_status` until the task reaches a terminal state.
 
-Record the observed result, including failures, in [`adr/0007-cloudflare-mcp-oauth.md`](./adr/0007-cloudflare-mcp-oauth.md). Do not promote a Bearer-token fallback to the production configuration without a decision.
+The application does not inspect the agent's identity. Authentication and authorization belong to the ingress. An application-level bearer token is a fallback that requires an explicit decision in ADR-0007 and a documented rotation procedure.
 
-## 6. Real Pi prerequisites
+## 4. Real Pi prerequisites
 
-The LAN check uses a fake Pi. For the M3 acceptance run, the API service user needs:
+The LAN check uses a fake Pi. Authentication is runner-specific.
+
+### Local runner
+
+The API service user needs:
 
 - an absolute `piPath`
 - a writable `HOME`
-- non-interactive Pi authentication
-- the container rootfs containing the same Pi executable, when `runner = "nspawn"`
+- non-interactive Pi authentication for that user
 - a workspace repository that the task may modify
 
-Do not pass secrets into the nspawn container. If the container has restricted egress, the task cannot reach the model API until the egress proxy in M4 exists. For the M3 acceptance run, either use a temporary documented network path or run the API with the local runner and real Pi on a trusted host. Record which path was used.
+Use this runner only with trusted repositories. It uses the ADR-0004 phase (a) host-auth exception, which must be removed before public exposure in phase (c).
 
-## 7. Verification
+### Nspawn runner
+
+The container rootfs needs the same Pi executable and its runtime dependencies. Do not pass Pi credentials or upstream API keys into the container. A real model task is out of scope until the infrastructure egress path can authenticate the model request without placing a credential in the container; until then, use a fake Pi for transport and lifecycle tests.
+
+For an initial local run, use a documented temporary network path if needed and record which path was used. Do not treat network reachability alone as authentication.
+
+## 5. Verification
 
 - `nix flake check` on the host configuration.
-- `systemctl status inner-loop inner-loop-mcp cloudflared-tunnel-inner-loop-dev`.
-- `curl` to the public hostname without Access credentials: rejected.
-- Authenticated MCP `initialize`: succeeds.
-- `start_task` / `get_status`: terminal result.
-- No tunnel token or model credential in the Nix store or container environment.
+- `systemctl status inner-loop inner-loop-mcp`.
+- A request to the public hostname without ingress authentication is rejected.
+- An authenticated MCP `initialize` succeeds.
+- Direct connections from an external host to the API port and MCP service port both fail.
+- A controlled fake-Pi task reaches `succeeded`; `failed` is not a passing result.
+- No ingress secret or model credential appears in the Nix store, application environment, or container environment.
 
 ## Open questions
 
-- Which Cloudflare zone and development hostname?
-- New tunnel or an existing one?
-- Okta or Google for Access?
-- Which secret manager?
-- Is the existing host flake the deployment source, or a separate server configuration?
-- Real Pi first, or OAuth with fake Pi first?
+- Which host owns the application deployment?
+- Which ingress implementation and identity provider does the infrastructure use?
+- Which MCP hostname and authentication flow does the client support?
+- Real Pi first, or an authenticated MCP smoke test with a fake Pi first?

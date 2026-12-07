@@ -1,6 +1,6 @@
 # inner-loop
 
-A self-hosted inner loop for coding agents. Grok Bot's outer loop sends work over MCP; the inner loop runs Pi Coding Agent in a disposable, isolated environment per task on NixOS. The web UI is another client of the same HTTP API.
+A self-hosted inner loop for coding agents. Personal AI agents send work over MCP; the inner loop runs Pi Coding Agent in a disposable, isolated environment per task on NixOS. The web UI is another client of the same HTTP API.
 
 - `inner-loop` is a provisional repository name.
 - Implementation brief: [`inner-loop-implementation-prompt.md`](./inner-loop-implementation-prompt.md)
@@ -10,13 +10,10 @@ A self-hosted inner loop for coding agents. Grok Bot's outer loop sends work ove
 ## Architecture (planned)
 
 ```
-Grok Bot ──MCP/Streamable HTTP──┐
-                                ├─ Cloudflare Tunnel + Access ─┬─ MCP adapter (TypeScript) ─┐
-Web UI (Elm) ──HTTP API─────────┘                               └─ HTTP API (Haskell/Servant) ─┤
-                                                                                              │
-                                                          per-task environment (nspawn) ←─────┘
-                                                          └─ Pi Coding Agent
-                                                               └─ egress proxy (auth injection, allowlist)
+Personal AI Agent ──MCP over authenticated ingress──> MCP adapter ──> HTTP API
+Web UI (Elm) ──private/LAN HTTP──────────────────────────────────────────────^
+HTTP API ──> per-task environment (nspawn) ──> Pi Coding Agent
+                                             └─ infrastructure-owned egress control
 ```
 
 - There is one canonical HTTP API. MCP and the web UI are clients; task operations are not implemented twice.
@@ -28,7 +25,7 @@ Web UI (Elm) ──HTTP API─────────┘                       
 
 1. **Mac only (phase a)** — run the Haskell HTTP API and the TypeScript MCP adapter as ordinary processes. The isolation layer is replaceable; initially Pi runs directly in a local directory.
 2. **NixOS on the Mac (phase b)** — use `linux-builder` or an aarch64 NixOS VM. Verify the NixOS module and nspawn container create/destroy cycle with `nixosTest`.
-3. **Deploy to the server (phase c)** — expose a development hostname behind Cloudflare Tunnel + Access and connect Grok Bot over OAuth.
+3. **Deploy to a server (phase c)** — put an authenticated ingress in front of MCP through infrastructure, and connect a public personal AI agent.
 
 ## Architecture differences (aarch64 / x86_64)
 
@@ -127,7 +124,7 @@ The adapter listens on `http://127.0.0.1:8090/mcp` by default. Configure it with
 
 Use `http://127.0.0.1:8090/mcp` as the MCP Inspector Streamable HTTP URL. The adapter holds no task state or secrets. The end-to-end manual procedure is in [`docs/phase-a-smoke.md`](./docs/phase-a-smoke.md). Binding `INNER_LOOP_MCP_HOST` to a non-loopback address exposes unauthenticated task submission; put authentication or network restrictions in front of it.
 
-The flake packages the adapter as `.#packages.<system>.mcp-adapter`. The NixOS module can run it with `services.inner-loop.mcp.enable = true` and `services.inner-loop.mcp.package`; `services.inner-loop.mcp.address` and `.port` select the MCP bind. For the interim LAN check before Cloudflare, including generated systemd units and a remote client test, see [`docs/deploy-lan.md`](./docs/deploy-lan.md). The LAN path exposes an unauthenticated MCP endpoint and must remain on a trusted network.
+The flake packages the adapter as `.#packages.<system>.mcp-adapter`. The NixOS module can run it with `services.inner-loop.mcp.enable = true` and `services.inner-loop.mcp.package`; `services.inner-loop.mcp.address` and `.port` select the MCP bind. For the interim LAN check before public ingress, including generated systemd units and a remote client test, see [`docs/deploy-lan.md`](./docs/deploy-lan.md). The LAN path exposes an unauthenticated MCP endpoint and must remain on a trusted network.
 
 ## Model checking
 

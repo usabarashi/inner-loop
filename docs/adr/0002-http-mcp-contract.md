@@ -37,12 +37,12 @@ Everything below is a proposal, not a decision.
 - Encoding: JSON (UTF-8). Field names use `snake_case`.
 - Time: RFC 3339 (UTC), for example `2026-12-10T09:00:00Z`.
 - IDs: Opaque strings. The `task_id` generation scheme (UUIDv7, ULID, and so on) is undecided. Clients do not parse them.
-- Authentication: the phase (a) API binds to loopback and has no application authentication. Public exposure is behind Cloudflare Access. Do not add another auth mechanism to the API unilaterally. Loopback limits network reach, not credential access; it is not a credential boundary. See ADR-0004 for the phase (a) host-auth exception.
+- Authentication: the phase (a) API binds to loopback and has no application authentication. Public exposure is behind an infrastructure-owned authenticated ingress. Do not add another auth mechanism to the API unilaterally. Loopback limits network reach, not credential access; it is not a credential boundary. See ADR-0004 for the phase (a) host-auth exception.
 - Versioning: breaking changes go to `/v2`. Not confirmed.
 
 ### 2. Requesting-client attribution
 
-- Proposal: an HTTP header `X-Inner-Loop-Client` carrying a self-declared label, such as `grok-bot`, `mcp-inspector`, `web`, or `curl`.
+- Proposal: an HTTP header `X-Inner-Loop-Client` carrying a self-declared label, such as `personal-agent`, `mcp-inspector`, `web`, or `curl`.
 - Optional companion header: `X-Inner-Loop-Client-Version`.
 - The API records the label in task metadata and JSONL logs. It is a label for audit and debugging, not an authenticated identity.
 - Proposal: the MCP adapter derives the label from its own configuration (for example, an environment variable) and sets the header. It is not a tool argument. If one adapter serves multiple clients, the label cannot distinguish them; in that case a `client` tool argument is an alternative. Not confirmed.
@@ -138,7 +138,7 @@ Response (draft): `200 OK`
   "exit": null,
   "reason": null,
   "client": {
-    "label": "grok-bot",
+    "label": "personal-agent",
     "version": "1.0"
   }
 }
@@ -255,7 +255,7 @@ Response (draft):
       "state": "succeeded",
       "prompt_excerpt": "Fix the failing tests",
       "repository": "git@github.com:example/repo.git",
-      "client": { "label": "grok-bot" }
+      "client": { "label": "personal-agent" }
     }
   ],
   "next_cursor": "..."
@@ -276,7 +276,7 @@ Response (draft):
     "state": "succeeded",
     "prompt": "Fix the failing tests",
     "repository": "git@github.com:example/repo.git",
-    "client": { "label": "grok-bot" }
+    "client": { "label": "personal-agent" }
   },
   "attempts": [
     {
@@ -309,7 +309,7 @@ Response (draft):
 - Tool inputs have the same meaning as the HTTP JSON. Do not add MCP-only required fields.
 - Proposal: return JSON in MCP `structuredContent` and also include a text rendering. SDK support must be checked. Not confirmed.
 - Return errors as MCP tool errors (`isError: true`). Do not leak HTTP internals, stack traces, or secrets.
-- Transport is Streamable HTTP over HTTPS. Authentication is handled behind Cloudflare Access. Do not add another auth mechanism to the adapter unilaterally.
+- Transport is Streamable HTTP over HTTPS. Authentication is handled behind infrastructure-owned ingress. Do not add another auth mechanism to the adapter unilaterally.
 - The adapter is a thin layer and holds no state or logs. It can restart and re-read everything from the API.
 
 ### 10. Additional instructions (undefined)
@@ -369,7 +369,7 @@ Proposal (do not implement, or mark clearly if the UI is built first):
 
 ## Alternatives
 
-- A single RPC endpoint instead of per-tool endpoints. Easier Servant-to-MCP mapping, but complicates HTTP caching, observability, and Cloudflare configuration.
+- A single RPC endpoint instead of per-tool endpoints. Easier Servant-to-MCP mapping, but complicates HTTP caching, observability, and ingress configuration.
 - Embed full logs in `get_status`. Simpler, but every poll returns a large response, contradicting the source memo's separation of `get_logs`.
 - Use a session ID distinct from `task_id`. Easier to model resume lineages, but makes the relationship between `get_session` and `get_status` less obvious.
 
@@ -377,7 +377,7 @@ Proposal (do not implement, or mark clearly if the UI is built first):
 
 - Translating this contract into Servant types determines the MCP adapter and Elm type generation. Field-name changes ripple to clients, so confirm them while `Proposed`.
 - Without a clear split between `recent_logs` and `get_logs`, `get_status` becomes heavy.
-- A self-declared client label cannot prevent impersonation. Authentication is delegated to Cloudflare Access; the label is audit-only.
+- A self-declared client label cannot prevent impersonation. Authentication is delegated to the ingress; the label is audit-only.
 - Even without additional-instruction support and SSE, the detail screen can meet its requirements by polling. Decide in M6.
 
 ## Open questions

@@ -11,7 +11,7 @@
 
 ### 1.1 Settled by the brief
 
-- Grok Bot's Voice Chat and outer loop stay as they are. This repository does not implement them.
+- The outer agent and voice interface stay as they are. This repository does not implement them.
 - Build one canonical HTTP API. MCP and the web UI are its clients.
 - `start_task` returns immediately; `get_status` polling reports completion.
 - Start an isolated environment per task. The default is a NixOS Container (nspawn). Do not include microvm.nix in the initial implementation.
@@ -25,7 +25,7 @@
 ### 1.2 Assumptions
 
 - The Nix flake devShell provides GHC, cabal, Node.js 22, and TLA+.
-- Phase (a) runs on the local Mac. Real Pi, NixOS, and Cloudflare validation happens in the user's environment.
+- Phase (a) runs on the local Mac. Real Pi, NixOS, and public-ingress validation happens in the user's environment.
 - Automated tests replace unavailable external services with fakes.
 - The implementation agent cannot commit; the user commits and opens pull requests.
 
@@ -35,7 +35,7 @@
 2. One PR, one concern. Do not mix phases in a PR.
 3. When an undecided item blocks implementation, write a proposal in an ADR and implement while it is `Proposed`. Accept breaking changes after confirmation.
 4. Distinguish "temporary to make it run" from "settled specification" in code, docs, and commits.
-5. Build tests so external dependencies (Pi, nspawn, Cloudflare) can be replaced with fakes.
+5. Build tests so external dependencies (Pi, nspawn, public ingress) can be replaced with fakes.
 6. Each PR report states which checks ran, which checks were environment-blocked, and what is deferred.
 
 ---
@@ -48,7 +48,7 @@ M0 Pre-holiday (design drafts)
   ├─ ADR-0002 HTTP / MCP contract (proposal)
   ├─ ADR-0003 build toolchain (proposal)
   ├─ ADR-0004 GitHub token / resource defaults (proposal)
-  ├─ Cloudflare Access preparation
+  ├─ public ingress contract
   └─ README / flake / ADR process
         │
         ▼
@@ -63,7 +63,7 @@ M1 Phase (a): shortest path on the Mac
 M2 Phase (b): NixOS module + nspawn + nixosTest
         │
         ▼
-M3 Phase (c): server deployment + Cloudflare + Grok Bot OAuth (end of the first half)
+M3 Phase (c): server deployment + public ingress + personal AI agent (end of the first half)
         │
         ├─→ M4 Phase (d) egress proxy
         ├─→ M5 Phase (e) state transitions, persistence, off-host logs
@@ -89,14 +89,14 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 | `docs/adr/0002-http-mcp-contract.md` | HTTP endpoints, MCP tools, inputs and outputs, errors, client attribution |
 | `docs/adr/0003-build-toolchain.md` | `haskell.nix` versus nixpkgs `haskellPackages`, flake outputs, caching |
 | `docs/adr/0004-github-token-and-resource-defaults.md` | Fine-grained token scope, placeholders and calculation for `max_concurrency` / `cpu` / `memory` / `timeout` |
-| `docs/cloudflare-access-prep.md` | Development hostname, Access application, identity provider, OAuth client preparation and open questions |
+| `docs/deploy.md` | Application deployment contract and a public personal-agent example |
 | `README.md` / `flake.nix` / `docs/adr/README.md` | Repository entry point and ADR process |
 
 **Acceptance criteria mapping (brief section 9, pre-holiday)**
 
 - The state-machine draft is proposed in an ADR and explicitly marked unconfirmed.
 - The MCP / HTTP tool schema draft is documented and usable as the starting point for Servant types. It is explicitly marked unconfirmed.
-- Cloudflare Access / Okta / Google preparation steps, or their status, are recorded. Execution is the user's responsibility.
+- The application/ingress boundary and a public personal-agent example are recorded. Ingress implementation is the user's infrastructure responsibility.
 - The GitHub fine-grained token scope and initial resource values are proposed, not treated as decisions.
 
 **Completion condition**: The user reviews the direction of ADR-0001 and ADR-0002 (especially state names and API shape) and decides whether M1 may proceed. Even without approval, M1's validation scope may proceed with `Proposed` contracts (principle 3 in 1.3).
@@ -170,7 +170,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 - Configure the HTTP API URL, client label, and timeouts. Never put secrets in tool arguments.
 - Return MCP tool errors without leaking HTTP internals.
 - Tests: unit tests against a fake HTTP API, plus, where possible, an end-to-end test with the built Haskell API and a fake Pi.
-- Manual procedure: call `start_task` then `get_status` from MCP Inspector. Grok Bot comes in phase (c).
+- Manual procedure: call `start_task` then `get_status` from MCP Inspector. A public personal AI agent comes in phase (c).
 
 **Completion conditions (brief section 9 (a))**
 
@@ -221,51 +221,50 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 
 ---
 
-### M3 Phase (c) — server and Grok Bot (end of the first half)
+### M3 Phase (c) — server and public personal AI agent (end of the first half)
 
-**Goal**: Expose a development hostname behind Cloudflare Tunnel + Access, connect Grok Bot over OAuth, and submit a task during a call with a result returned.
+**Goal**: Deploy the application to a server, expose MCP through an infrastructure-owned authenticated ingress, connect a public personal AI agent, and submit a task with a result returned.
 
 **Work**
 
-1. Deploy the flake to the NixOS server. Record deployment steps in `docs/deploy.md`.
-2. Configure Cloudflare Tunnel and Access for the development hostname. Use whichever identity provider (Okta or Google) matches the user's environment.
-3. Prepare the web UI entry behind the same Access instance. The UI itself is M6.
-4. Test Grok Bot's MCP OAuth connection. Record the result in `docs/adr/0007-cloudflare-mcp-oauth.md` (Proposed).
-5. During a Grok Bot call, invoke `start_task` once, then poll `get_status` until it returns the result.
+1. Deploy the flake to the NixOS server. Record the application deployment contract in `docs/deploy.md`.
+2. Use the nspawn runner with a controlled fake Pi for the public M3 check. Do not place the local host-auth runner behind public ingress; real model execution requires the M4 egress control.
+3. Configure the infrastructure-owned ingress and its authentication for the MCP hostname. The application does not select the ingress implementation or identity provider.
+4. Prepare the Web UI entry only on a private/LAN client path. The UI itself is M6; do not expose the raw HTTP API through public ingress.
+5. Test a public personal AI agent's MCP authentication. Record the result in `docs/adr/0007-remote-mcp-authentication.md` (Proposed).
+6. From the agent, invoke `start_task` once, then poll `get_status` until it reaches `succeeded` and returns the expected fake-Pi result. A terminal failure is not a pass.
 
 **Completion conditions (brief section 9 (c))**
 
 - The flake can deploy to the server.
-- The service is exposed on a development hostname separate from existing services, behind Cloudflare Tunnel + Access.
-- Grok Bot can connect over OAuth on the development hostname.
-- A task can be submitted during a call and a result returned.
+- The service is exposed through an infrastructure-owned authenticated ingress.
+- A direct public connection to either service port fails.
+- A public personal AI agent can authenticate and connect over MCP.
+- A controlled fake-Pi task succeeds through the public MCP path. This validates transport, ingress, and task lifecycle, not real-model execution.
 
 **Failure handling**: If OAuth fails, report the cause and the next options, including a Bearer token. Do not make a fallback the production configuration unilaterally. If necessary, cut M6 / M7 to protect M3.
 
-**Environment constraint**: Real server, Cloudflare, and Grok Bot operations happen with the user. The agent provides configuration, procedures, and verification items.
+**Environment constraint**: Real server, ingress, and public-agent operations happen with the user. The agent provides configuration, procedures, and verification items.
 
 ---
 
 ### M4 Phase (d) — egress proxy
 
-**Goal**: Keep secrets out of containers, allow only permitted destinations, and inject credentials at the proxy.
+**Goal**: Keep upstream credentials out of containers, require network-level egress control, and prove that a bypass fails.
 
 **Work**
 
-1. **Spike / ADR-0008 (Proposed)**: compare Envoy and mitmproxy.
-   - Injecting auth headers over HTTPS requires terminating TLS. Decide between MITM (trust a proxy CA in the container) and limiting traffic to a proxy-specific HTTP endpoint where the client addresses the proxy and the proxy originates the upstream HTTPS request.
-   - Check whether Node.js and Pi honor `HTTP_PROXY`, or whether transparent redirection (nftables) is required. A client honoring `HTTP_PROXY` proves only that it can use the proxy, not that it must.
-   - Enforcement must be network-level: a direct connection from the container that bypasses the proxy must fail even when proxy environment variables are set.
-   - Do not settle the selection.
-2. Allowlist: initially the LLM API and GitHub. The concrete hosts and protocols are undefined; implement a configurable list and propose initial values in an ADR.
-3. Credential injection: add the LLM API key and GitHub token from the proxy's secret store. Never place them in container environment variables or files.
-4. Tests: permitted host succeeds through the proxy, a direct bypass request fails, an unpermitted host is rejected, no secrets exist in the container, and the proxy adds the auth header. Verify with `nixosTest`.
+1. **ADR-0008 (Proposed)**: record the application's egress requirements. The proxy product, TLS interception, network namespace, and credential store are infrastructure-owned; do not select them in this repository.
+2. Define the configurable allowlist contract. The initial destinations are the LLM API and GitHub; concrete hosts, ports, and paths are infrastructure values.
+3. Ensure the application never places the LLM API key or GitHub token in container environment variables or files. The infrastructure egress control supplies authentication.
+4. Tests: an allowed destination succeeds through the egress path, a connection that actually bypasses it fails, an unpermitted host is rejected, no upstream credential exists in the container, and credential scope is enforced per host/path. Verify the network behavior with `nixosTest`.
 
 **Completion conditions (brief section 9 (d))**
 
-- No secrets exist in the container.
+- No upstream credential exists in the container.
 - Only permitted destinations (initially the LLM API and GitHub) are reachable.
-- The proxy supplies authentication.
+- The egress control supplies authentication and cannot be bypassed.
+- A real-model task succeeds through the infrastructure egress path without credentials in the container.
 
 ---
 
@@ -293,7 +292,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 
 ### M6 Phase (f) — first web UI
 
-**Goal**: Put an Elm client of the same HTTP API behind Access.
+**Goal**: Put an Elm client of the same HTTP API on a private/LAN path, or behind a separately defined restricted API route.
 
 **Work**
 
@@ -303,11 +302,11 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
    - The additional-instruction API is undefined in ADR-0002. If the API is unconfirmed, M6 may show the control disabled or hidden with an explicit note; it must not claim the instruction was sent. A working submission requires the API to be defined first.
    - Log updates use SSE as a proposal. If another mechanism is chosen, record the reason in an ADR.
 4. Screen 3: session history and resume.
-5. Serve behind Access. Authentication matches MCP.
+5. Serve on a private/LAN path, or define a restricted API route before placing the UI behind public ingress. Do not expose the raw HTTP API through ingress.
 
 **Completion conditions (brief section 9 (f))**
 
-- A task can be created behind Access with repository, prompt, model, and resources.
+- A task can be created on the private/LAN path, or through an explicitly defined restricted API route, with repository, prompt, model, and resources.
 - The detail screen shows state, step, logs, and changed files, and can cancel.
 - Additional instructions: either a working submission (requires a confirmed API) or an explicitly disabled/unavailable control with the reason. Do not claim it works without the API.
 - Session history can be opened and resumed.
@@ -322,7 +321,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 **Work**
 
 1. Point `OPTCHAT_HOME` at persistent storage in the test environment and verify sessions survive container destruction.
-2. Check the feasibility of a `Store` replacement (for example, a Cloudflare Durable Object).
+2. Check the feasibility of a `Store` replacement using an edge-managed storage service.
 3. Verify that the summary model can be changed to `opencode-go/deepseek-v4.1-flash`.
 4. Compare profile-versus-parallel-task options with ADR-0001.
 5. Record results in `docs/adr/0010-pi-optchat-evaluation.md`. Keep adoption or rejection as a proposal.
@@ -344,7 +343,6 @@ inner-loop/
 ├── inner-loop-implementation-prompt.md
 ├── docs/
 │   ├── implementation-plan.md    # this file
-│   ├── cloudflare-access-prep.md
 │   ├── deploy.md                 # M3
 │   └── adr/
 │       ├── README.md
@@ -399,16 +397,16 @@ inner-loop/
 | Manual smoke | MCP Inspector → real Pi | Written procedure | User's Mac | M1 |
 | VM test | Container create/destroy/task run | `nixosTest` | Mac (linux-builder / VM) | M2 |
 | Both architectures | Module evaluation and build | `nix flake check` / real server | Mac + server | M2 / M3 |
-| Real connection | Cloudflare Access / Grok Bot OAuth | Manual + logs | Server | M3 |
-| Proxy | Allow, deny, credential injection, no secrets | `nixosTest` | Mac | M4 |
+| Real connection | Infrastructure ingress / public-agent OAuth | Manual + logs | Server | M3 |
+| Egress isolation | Allow, deny, credential injection, no secrets | `nixosTest` + infrastructure | Mac + server | M4 |
 | Persistence | Post-destroy reads, off-host logs, restart | `nixosTest` + manual | Mac + server | M5 |
-| Web UI | Three screens, Access, resume | Elm tests + manual | Mac + server | M6 |
+| Web UI | Three screens, ingress auth, resume | Elm tests + manual | Mac + server | M6 |
 | optchat | Persistence, resume, summary model, profiles | Manual + notes | Test environment | M7 |
 
 **Common policy**
 
 - Put external dependencies behind interfaces and test with fakes.
-- Do not substitute automated tests for real Pi, real nspawn, or real Cloudflare. Record manual procedures and results.
+- Do not substitute automated tests for real Pi, real nspawn, or real ingress. Record manual procedures and results.
 - If a test cannot run due to environment constraints, state why and where it can run in the PR.
 
 ---
@@ -421,8 +419,8 @@ inner-loop/
 | --- | --- | --- | --- | --- |
 | G0 | Before M1 | Are ADR-0001's state names and ADR-0002's API shape the right direction? | User | Implement with `Proposed` contracts and accept changes after confirmation |
 | G1 | Before M2 | Container launch method (`nixos-container create --flake` versus template + `systemd-nspawn`) | User | Record the spike in ADR-0006 and implement temporarily |
-| G2 | Before M3 | Cloudflare Access MCP OAuth compatibility and whether a Bearer fallback is acceptable | Integration result + user | Do not productionize the fallback |
-| G3 | Before M4 | HTTPS credential injection (allow MITM or use a proxy-specific path) | User | Document options in ADR-0008. Do not implement |
+| G2 | Before M3 | Public-ingress OAuth compatibility and whether a Bearer fallback is acceptable | Integration result + user | Do not productionize the fallback |
+| G3 | Before M4 | Egress-control implementation and HTTPS credential injection | Infrastructure owner | Record requirements in ADR-0008; do not implement the product here |
 | G4 | Before M5 | Metadata store (SQLite / Firestore), log store (Cloud Logging / GCS), retention | User | Implement behind a replaceable interface |
 | G5 | Before M6 | Whether an additional-instruction API / MCP tool exists | User | If the UI goes first, state it clearly |
 | G6 | Before M7 | pi-optchat adoption | User | Keep evaluation results as a proposal |
@@ -434,13 +432,13 @@ inner-loop/
 | Task state machine | Undecided | ADR-0001 (Proposed). M1 uses provisional states |
 | Completion notification | Under consideration | Polling is settled. Notification remains a later topic |
 | pi-optchat adoption and storage | Under consideration | M7 evaluation. ADR-0010 |
-| Cloudflare Access MCP OAuth compatibility | Unconfirmed | M3. ADR-0007 |
-| Egress proxy selection | Under consideration | M4. ADR-0008 |
+| Public-ingress MCP OAuth compatibility | Unconfirmed | M3. ADR-0007 |
+| Egress-control implementation | Infrastructure-owned | M4. ADR-0008 requirements |
 | GitHub fine-grained token scope | Undecided | ADR-0004 (Proposed) |
 | Concrete outbound allowlist | Undefined | M4. Make it configurable and propose initial values |
 | `max_concurrency` / `cpu` / `memory` / `timeout` values | Unset | ADR-0004 (placeholders) |
 | Container launch method | Undecided | M2 spike. ADR-0006 |
-| `privateNetwork` and proxy path | Proposal | M2 / M4. ADR-0006 / 0008 |
+| `privateNetwork` and egress path | Proposal | M2 / M4. ADR-0006 / 0008 |
 | HTTP / MCP schemas, errors, client attribution | Draft proposed | ADR-0002 (Proposed). Field names and error model are not confirmed |
 | Web UI additional-instruction API | Undefined | Proposal in ADR-0002. G5 |
 | SSE for log streaming | Proposal | M6. Alternatives allowed with an ADR reason |
@@ -463,11 +461,11 @@ inner-loop/
 | Pi's JSON / RPC exit and cancellation semantics differ from assumptions | The runner reports the wrong state | M1-0 cannot observe a terminal event | Choose another mode. Detect success from exit code plus final message |
 | The first Haskell build is slow | Slower phase (a) development | `nix develop` takes a long time | Set up a cache such as Cachix (recommended). Keep dependencies small |
 | nspawn networking and proxy configuration are difficult | Phases (b) and (d) slip | VM tests cannot control outbound traffic | Automate with `nixosTest` first. Only add the proxy insertion point in M2 |
-| Cloudflare Access MCP OAuth does not work | Phase (c) acceptance fails | Grok Bot cannot complete authentication | Record the cause and report options including Bearer. Do not productionize unilaterally |
+| Public-ingress MCP OAuth does not work | Phase (c) acceptance fails | The agent cannot complete authentication | Record the cause and report options including Bearer. Do not productionize unilaterally |
 | Restart behavior remains undecided | Phase (e) completion is ambiguous | G0 remains unconfirmed | Document temporary behavior in an ADR and do not call it a decision |
 | HTTPS credential injection requires TLS termination | Phase (d) design grows | The proxy cannot modify encrypted requests | Compare MITM and a dedicated path in M4. G3 |
 | x86_64 server versus aarch64 Mac | More build/test split work | VM tests pass on the Mac but fail on the server | Evaluate the flake on both architectures. Put real-hardware checks in M3 |
-| Real Pi / real Cloudflare cannot be verified here | Some acceptance criteria remain unverified | PR validation is empty | Cover with fake-based automated tests and user procedures. State what was not run |
+| Real Pi / real ingress cannot be verified here | Some acceptance criteria remain unverified | PR validation is empty | Cover with fake-based automated tests and user procedures. State what was not run |
 | Agents cannot commit | PR-sized history cannot be created | Changes accumulate in the working tree | Ask the user to commit and open PRs. Keep changes small |
 
 ---
@@ -476,14 +474,14 @@ inner-loop/
 
 | PR | Content | Phase | Main validation |
 | --- | --- | --- | --- |
-| PR 0 | README, flake, implementation plan, ADR-0001 to 0004, Cloudflare preparation | Pre-holiday | Document review, `nix flake show` |
+| PR 0 | README, flake, implementation plan, ADR-0001 to 0004, ingress contract | Pre-holiday | Document review, `nix flake show` |
 | PR 1 | TLA+ state-machine model, trace replay, mutation checks, types, state machine, store, unit tests | (a) | `cabal test`, `scripts/check-tla.sh`, `scripts/check-tla-traces.sh`, `scripts/check-tla-mutations.sh`, `nix flake check` |
 | PR 2 | Local Pi runner and fake-Pi tests | (a) | `cabal test` (including failures) |
 | PR 3 | Servant API, handlers, HTTP integration tests | (a) | `cabal test` |
 | PR 4 | TypeScript MCP adapter, tests, smoke procedure | (a) | `node --test`, MCP Inspector procedure |
 | PR 5 | NixOS module and `nixosTest` (container create/destroy) | (b) | `nixosTest` |
 | PR 6 | nspawn runner and module wiring | (b) | `nixosTest`, both architectures |
-| PR 7 | Deployment guide, Cloudflare configuration, OAuth notes | (c) | Real connection (user) |
+| PR 7 | Deployment contract, ingress integration notes, OAuth notes | (c) | Real connection (user) |
 | PR 8 | Egress proxy, allowlist, credential injection | (d) | `nixosTest` |
 | PR 9 | Persistence, `list_sessions` / `get_session`, resume | (e) | `nixosTest` + manual |
 | PR 10 | Elm web UI, three screens | (f) | Elm tests + manual |
@@ -499,14 +497,14 @@ inner-loop/
 
 1. Create `docs/adr/README.md` with the ADR status rules and the "do not mix proposals and decisions" rule.
 2. Write ADR-0001 through 0004 as `Proposed`.
-3. Write the Cloudflare Access preparation procedure.
+3. Write the application deployment contract and public-agent example.
 4. Add the README and flake.
 5. Ask the user to confirm:
    - ADR-0001's state names and transition direction (G0)
    - ADR-0002's API shape (G0)
    - Server specifications for calculating `max_concurrency` / `cpu` / `memory` / `timeout`
    - GitHub token issuance unit and permissions
-   - Cloudflare domain, identity provider, and development hostname
+   - Ingress implementation, identity provider, and MCP hostname
 6. After confirmation, proceed to M1-0 (Pi invocation spike) and M1-1 (types and state machine).
 
-**Not in this PR**: Haskell or TypeScript implementation, the NixOS module, and real Cloudflare configuration. Those start in M1.
+**Not in this PR**: Haskell or TypeScript implementation, the NixOS module, and real ingress configuration. Those start in M1.

@@ -1,10 +1,10 @@
 # LAN deployment for remote MCP
 
-- Status: Temporary validation path, not the final Cloudflare deployment
+- Status: Temporary validation path, not the final public deployment
 - Date: 2026-12-06
 - Scope: Expose the MCP adapter to other machines on the trusted LAN
 
-This procedure reaches the M3 "remote MCP" milestone before Cloudflare Access exists. It deliberately leaves the HTTP API on loopback and exposes only the MCP adapter. The setup is not an authentication boundary: anyone who can reach the MCP port can submit tasks. Do not forward this port from the internet.
+This procedure reaches the M3 "remote MCP" milestone before infrastructure ingress exists. It deliberately leaves the HTTP API on loopback and exposes only the MCP adapter. The setup is not an authentication boundary: anyone who can reach the MCP port can submit tasks. Do not forward this port from the internet.
 
 ## Prerequisites
 
@@ -115,9 +115,9 @@ bash scripts/install-lan-services.sh --cleanup
 
 ## 5. What this does not cover
 
-- Cloudflare Tunnel or Access.
+- Public TLS/authentication ingress; that is infrastructure-owned.
 - Authentication on the MCP endpoint.
 - A real Pi model invocation and repository checkout.
 - NixOS module deployment of the MCP adapter; the module has the service definition, but this host uses transient units for the interim LAN check.
 
-The next step after this check is the Cloudflare Tunnel and Access configuration in `docs/cloudflare-access-prep.md`.
+The next step after this check is the application deployment contract in `docs/deploy.md`; public ingress implementation belongs to infrastructure.
