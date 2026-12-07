@@ -434,7 +434,7 @@ withApiWithHook beforeLaunch action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
     action env { envBeforeLaunch = beforeLaunch }
 
 withRepositoryApi :: (AppEnv -> IO a) -> IO a
@@ -456,7 +456,7 @@ withRepositoryApiHook beforeLaunch action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
-    let policy = RepositoryPolicy True True 120000000 "git" (Map.singleton "demo" (T.pack ("file://" <> source)))
+    let policy = RepositoryPolicy True True 120000000 "git" [] (Map.singleton "demo" (T.pack ("file://" <> source)))
     env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
     action env { envBeforeLaunch = beforeLaunch }
 
@@ -478,7 +478,7 @@ withRepositoryApiBrokenLog action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
-    let policy = RepositoryPolicy True True 120000000 "git" (Map.singleton "demo" (T.pack ("file://" <> source)))
+    let policy = RepositoryPolicy True True 120000000 "git" [] (Map.singleton "demo" (T.pack ("file://" <> source)))
     env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
     action env
 
@@ -491,14 +491,14 @@ withSlowRepositoryApi timeoutMicros action =
         readyPath = directory </> "git-ready"
     createDirectoryIfMissing True workspace
     createDirectoryIfMissing True fakeBin
-    writeFile fakeGit ("#!/bin/sh\ntrap '' TERM\necho $$ >> " <> shellQuote readyPath <> "\n/bin/sleep 30\n")
+    writeFile fakeGit ("#!/bin/sh\ntrap '' TERM\necho $$ >> " <> shellQuote readyPath <> "\nsleep 30\n")
     setFileMode fakeGit 0o755
     store <- newTVarIO emptyStore
     let piPath = directory </> "pi"
     writeFile piPath "#!/bin/sh\nexit 0\n"
     setFileMode piPath 0o755
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
-    let policy = RepositoryPolicy True True timeoutMicros fakeGit (Map.singleton "slow" "https://example.com/repo")
+    let policy = RepositoryPolicy True True timeoutMicros "/bin/sh" [fakeGit] (Map.singleton "slow" "https://example.com/repo")
     env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
     action env readyPath
 
@@ -514,7 +514,7 @@ withApiAtLogRoot action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
     action env
 
 startTask :: AppEnv -> Value -> IO SResponse

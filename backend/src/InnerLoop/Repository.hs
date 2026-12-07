@@ -33,6 +33,7 @@ data RepositoryPolicy = RepositoryPolicy
   , repositoryAllowFileUrls :: Bool
   , repositoryCloneTimeoutMicros :: Int
   , repositoryGitExecutable :: FilePath
+  , repositoryGitPrefix :: [String]
   , repositoryWriteMap :: Map Text Text
   }
   deriving stock (Eq, Show)
@@ -73,7 +74,7 @@ cloneInto policy root tid url = mask $ \restore -> do
       spawned <-
         try
           ( createProcess
-              (proc (repositoryGitExecutable policy) ["-c", "credential.helper=", "-c", "http.followRedirects=false", "clone", "--depth=1", "--no-recurse-submodules", "--", T.unpack url, target])
+              (proc (repositoryGitExecutable policy) (repositoryGitPrefix policy ++ ["-c", "credential.helper=", "-c", "http.followRedirects=false", "clone", "--depth=1", "--no-recurse-submodules", "--", T.unpack url, target]))
                 { env = Just environment
                 , std_in = NoStream
                 , std_out = NoStream

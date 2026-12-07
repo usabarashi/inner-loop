@@ -51,7 +51,7 @@ main = do
           , runnerLogRoot = logRoot
           }
   runner <- newRunner runnerConfig store
-  env <- newAppEnv store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" repositories))
+  env <- newAppEnv store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories))
   installShutdown env
   runSettings (setHost (fromString host) (setPort port defaultSettings)) (apiApp env)
 
