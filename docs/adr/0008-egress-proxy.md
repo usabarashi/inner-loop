@@ -76,7 +76,7 @@ The explicit-proxy and transparent designs are not mutually exclusive. A proxy-s
 
 - An allowed HTTPS destination succeeds through the proxy.
 - The proxy adds the expected authentication header; the upstream test server records it.
-- A direct connection from the container to the allowed destination fails.
+- A connection that actually bypasses the proxy fails. Omitting proxy settings is not proof of bypass when transparent interception is in use.
 - An unlisted destination is rejected even when addressed by IP.
 - A redirect to an unlisted host is rejected.
 - No credential, token, or proxy secret exists in the container filesystem or environment.
@@ -103,7 +103,7 @@ No selection. Envoy is the leading candidate for a static, low-overhead forward 
 
 - A MITM proxy adds a CA and certificate-trust configuration to every task image.
 - A proxy-specific path limits which tools can use the proxy and must not be presented as general egress control.
-- Transparent interception makes the network model and tests more complex but is the only way to enforce proxy use for clients that ignore environment settings.
+- Transparent interception makes the network model and tests more complex and is required only when clients that ignore proxy settings must still traverse the proxy. Blocking direct connections while allowing only the proxy can satisfy the bypass requirement without interception.
 - The allowlist, credential store, and CA rotation become operational dependencies before M4 completion.
 
 ## References
