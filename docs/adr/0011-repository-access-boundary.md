@@ -91,7 +91,7 @@ The two fields are mutually exclusive. The MCP tools expose the same distinction
 - A malicious public repository can still prompt-inject the model or execute malicious tests inside the sandbox. Read-only means no repository writes or push, not safe code execution.
 - The write allowlist selects a checkout; it is not a filesystem sandbox. Local-runner tasks share the service user and workspace root, so they can reach sibling checkouts. Isolation requires the nspawn path.
 - The API/MCP contract grows by one field and requires client changes. Field names remain proposals until confirmed.
-- Checkout currently runs synchronously inside `POST /v1/tasks` before the task is registered. The MCP adapter therefore uses a longer `start_task` timeout than other calls; a slow checkout still delays the task ID and the task cannot be cancelled until registration. Concurrent requests can clone before runner concurrency is applied. Async provisioning is an open alternative.
+- Checkout currently runs synchronously inside `POST /v1/tasks` before the task is registered. The MCP adapter therefore uses a longer `start_task` timeout than other calls; a slow checkout still delays the task ID and the task cannot be cancelled until registration. A dedicated checkout slot limits host-side clones to one at a time, independently of runner concurrency. Async provisioning is an open alternative.
 - A checkout can be retained when store insertion or launch fails after a successful clone. This belongs to the workspace retention and cleanup question, not to a claimed guarantee.
 
 ## Open questions

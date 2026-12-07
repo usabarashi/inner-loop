@@ -20,7 +20,6 @@ import DBus (toVariant)
 import Data.List (intercalate)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust, isNothing)
-import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
@@ -89,6 +88,13 @@ main = hspec $ do
       parseWriteRepositories (Just "{\"demo\":\"file:///tmp/repo\"}") `shouldSatisfy` isLeft
       parseWriteRepositories (Just "{\"bad id\":\"https://github.com/example/repo\"}") `shouldSatisfy` isLeft
       parseWriteRepositories (Just "{\"demo\":\"https://user@github.com/example/repo\"}") `shouldSatisfy` isLeft
+      parseWriteRepositories (Just "{\"demo\":\"https://:443/repo\"}") `shouldSatisfy` isLeft
+      parseWriteRepositories (Just "{\"demo\":\"https://github.com:bad/repo\"}") `shouldSatisfy` isLeft
+      parseWriteRepositories (Just "{\"demo\":\"https://github.com:443/repo\"}") `shouldSatisfy` isRight
+      parseWriteRepositories (Just "{\"demo\":\"https://github.com:0/repo\"}") `shouldSatisfy` isLeft
+      parseWriteRepositories (Just "{\"demo\":\"https://github.com:65535/repo\"}") `shouldSatisfy` isRight
+      parseWriteRepositories (Just "{\"demo\":\"https://github.com:65536/repo\"}") `shouldSatisfy` isLeft
+      parseWriteRepositories (Just "{\"demo\":\"https://github.com:999999999999999999999999/repo\"}") `shouldSatisfy` isLeft
 
     it "accepts missing or non-empty models and rejects empty ones" $ do
       parseModel "default" Nothing `shouldBe` Right "default"

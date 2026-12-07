@@ -24,6 +24,22 @@ test("loads defaults and validates the client label", () => {
   assert.equal(loadConfig({ INNER_LOOP_MCP_PORT: "65535" }).port, 65535);
 });
 
+test("uses the longer start_task timeout independently of the API timeout", async () => {
+  const config = loadConfig({ INNER_LOOP_API_TIMEOUT_MS: "10", INNER_LOOP_START_TIMEOUT_MS: "200" });
+  const timeoutFetch = ((_url: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+    })) as typeof fetch;
+  const api = createApiClient(config, timeoutFetch);
+  const started = Date.now();
+  await assert.rejects(api.startTask({ prompt: "hello" }), (error: unknown) => {
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.code, "api_timeout");
+    return true;
+  });
+  assert.ok(Date.now() - started >= 150, "start_task used the shorter API timeout");
+});
+
 test("reports an unknown start result on timeout", async () => {
   const config = loadConfig({ INNER_LOOP_API_TIMEOUT_MS: "10", INNER_LOOP_START_TIMEOUT_MS: "10" });
   const timeoutFetch = ((_url: string | URL | Request, init?: RequestInit) =>

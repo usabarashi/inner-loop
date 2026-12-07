@@ -21,13 +21,15 @@ module InnerLoop.API
   ) where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
-import Control.Monad (when)
+import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject, (.:), (.:?), (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
+import Control.Exception (IOException, bracket_, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Maybe (isJust)
 import Data.SOP.BasicFunctors (I (..))
@@ -42,6 +44,7 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
+import System.Directory (removeDirectoryRecursive)
 import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status404, status409, status413, status500, status503, statusCode, statusMessage)
 import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, responseLBS, setRequestBodyChunks)
 import Servant
@@ -179,13 +182,15 @@ data AppEnv = AppEnv
   , envApiConfig :: ApiConfig
   , envAccepting :: TVar Bool
   , envIdCounter :: IORef Int
+  , envRepositorySlots :: QSem
   }
 
 newAppEnv :: TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
 newAppEnv store runner workspaceRoot config = do
   counter <- newIORef 0
   accepting <- newTVarIO True
-  pure (AppEnv store runner workspaceRoot config accepting counter)
+  repositorySlots <- newQSem 1
+  pure (AppEnv store runner workspaceRoot config accepting counter repositorySlots)
 
 apiApp :: AppEnv -> Application
 apiApp env = hostGuard env (bodyLimitGuard (serve (Proxy @API) (apiServer env)))
@@ -297,14 +302,29 @@ startHandler env request clientHeader = do
   now <- liftIO getCurrentTime
   (tid, aid) <- liftIO (newIds env)
   prepared <- liftIO $
-    prepareRepository
-      (apiRepositoryPolicy (envApiConfig env))
-      (envWorkspaceRoot env)
-      tid
-      (startRepository request)
+    case startRepository request of
+      Nothing ->
+        prepareRepository
+          (apiRepositoryPolicy (envApiConfig env))
+          (envWorkspaceRoot env)
+          tid
+          Nothing
+      Just _ ->
+        bracket_
+          (waitQSem (envRepositorySlots env))
+          (signalQSem (envRepositorySlots env))
+          ( prepareRepository
+              (apiRepositoryPolicy (envApiConfig env))
+              (envWorkspaceRoot env)
+              tid
+              (startRepository request)
+          )
   cwd <- case prepared of
     Right path -> pure path
     Left err -> throwApiError (repositoryErrorStatus err) (repositoryErrorCode err) (repositoryErrorText err)
+  let cleanupPrepared = liftIO $
+        when (isJust (startRepository request)) $
+          void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
   let spec =
         TaskSpec
           { taskPrompt = startPrompt request
@@ -325,8 +345,8 @@ startHandler env request clientHeader = do
               Left err -> pure (Just (Left err))
               Right newStore -> writeTVar (envStore env) newStore >> pure (Just (Right ()))
   case inserted of
-    Nothing -> throwApiError status503 "unavailable" "server is shutting down"
-    Just (Left _) -> throwApiError status500 "internal_error" "internal server error"
+    Nothing -> cleanupPrepared >> throwApiError status503 "unavailable" "server is shutting down"
+    Just (Left _) -> cleanupPrepared >> throwApiError status500 "internal_error" "internal server error"
     Just (Right ()) -> pure ()
 
   logged <- liftIO $ appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client)
@@ -338,6 +358,7 @@ startHandler env request clientHeader = do
         atomically $
           modifyTVar' (envStore env) $ \store ->
             either (const store) id (applyTaskEvent failedAt tid (Fail StartupError) store)
+      cleanupPrepared
       throwApiError status500 "internal_error" "internal server error"
 
   launched <- liftIO $ launchTask (envRunner env) tid aid cwd spec
@@ -349,6 +370,7 @@ startHandler env request clientHeader = do
         atomically $
           modifyTVar' (envStore env) $ \store ->
             either (const store) id (applyTaskEvent failedAt tid (Fail StartupError) store)
+      cleanupPrepared
       throwApiError status500 "internal_error" "internal server error"
 
 repositoryErrorStatus :: RepositoryError -> Status

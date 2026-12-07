@@ -9,7 +9,7 @@ module InnerLoop.Config
   ) where
 
 import Data.Aeson (eitherDecodeStrict')
-import Data.Char (isSpace)
+import Data.Char (isDigit, isSpace)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -51,9 +51,13 @@ parseWriteRepositories (Just raw) =
     validUrl value =
       "https://" `T.isPrefixOf` value
         && let authority = T.takeWhile (\c -> c /= '/' && c /= '?' && c /= '#') (T.drop 8 value)
-            in not (T.null authority)
-              && authority /= "."
-              && authority /= ".."
+               (host, rest) = T.breakOn ":" authority
+               portPart = T.drop 1 rest
+               validPort = T.null rest || (not (T.null portPart) && T.all isDigit portPart && maybe False (\n -> n > 0 && n <= 65535) (readMaybe (T.unpack portPart) :: Maybe Integer))
+            in not (T.null host)
+              && host /= "."
+              && host /= ".."
+              && validPort
               && not (T.any invalidChar value)
     invalidChar c = isSpace c || c == '@' || c < ' ' || c == '\DEL'
     isAsciiAlphaNum c =

@@ -19,13 +19,17 @@ let
   validRepositoryId = id: id != "." && id != ".." && builtins.match "[A-Za-z0-9._-]+" id != null;
   validRepositoryUrl = url:
     let
-      matched = builtins.match "https://([^/?#[:space:]]+)[^[:space:]]*" url;
+      matched = builtins.match "https://([^:/?#[:space:]]+)(:[0-9]+)?([/?#][^[:space:]]*)?" url;
       authority = if matched == null then null else builtins.head matched;
+      portGroup = if matched == null then null else builtins.elemAt matched 1;
+      port = if portGroup == null then 443 else builtins.fromJSON (builtins.substring 1 (builtins.stringLength portGroup - 1) portGroup);
     in
     lib.hasPrefix "https://" url
     && authority != null
     && authority != "."
     && authority != ".."
+    && port > 0
+    && port <= 65535
     && !(lib.hasInfix "@" url)
     && !(lib.hasInfix " " url)
     && !(lib.hasInfix "\t" url)

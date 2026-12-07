@@ -2,10 +2,10 @@
 
 module Main (main) where
 
-import Control.Concurrent (forkIO, killThread, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar)
 import Control.Monad (void)
-import Control.Exception (IOException, finally, try)
+import Control.Exception (IOException, bracket, finally, try)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
 import Data.Aeson.Key (fromText)
@@ -109,23 +109,38 @@ spec = describe "HTTP API" $ do
     entries <- listDirectory (envWorkspaceRoot env)
     entries `shouldBe` []
 
-  it "stops a checkout when the request is cancelled" $ withSlowRepositoryApi 30000000 $ \env readyPath -> do
-    done <- newEmptyMVar
-    worker <- forkIO $
-      (void (startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("slow" :: Text)])))
-        `finally` putMVar done ()
-    pid <- waitForPid readyPath
-    deadline <- (+ 20) <$> getMonotonicTime
-    cancelled <- timeout 20000000 (killThread worker >> takeMVar done)
-    case cancelled of
-      Nothing -> expectationFailure "cancellation did not complete within 20s"
-      Just () -> do
-        now <- getMonotonicTime
-        let remainingMicros = max 0 (round ((deadline - now) * 1000000))
-        cleaned <- timeout remainingMicros (waitForCancelled (envWorkspaceRoot env) (fromIntegral pid) deadline)
-        case cleaned of
-          Nothing -> expectationFailure "cancellation cleanup did not complete before the deadline"
-          Just () -> pure ()
+  it "stops a checkout when the request is cancelled" $ withSlowRepositoryApi 30000000 $ \env readyPath ->
+    withWorker (void (startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("slow" :: Text)]))) $ \worker done -> do
+      pid <- waitForPid readyPath
+      deadline <- (+ 20) <$> getMonotonicTime
+      cancelWorker worker done
+      now <- getMonotonicTime
+      let remainingMicros = max 0 (round ((deadline - now) * 1000000))
+      cleaned <- timeout remainingMicros (waitForCancelled (envWorkspaceRoot env) (fromIntegral pid) deadline)
+      case cleaned of
+        Nothing -> expectationFailure "cancellation cleanup did not complete before the deadline"
+        Just () -> pure ()
+
+  it "observes checkout serialization and slot release with a timing probe" $ withSlowRepositoryApi 30000000 $ \env readyPath ->
+    withWorker (void (startTask env (object ["prompt" .= ("first" :: Text), "repository" .= ("slow" :: Text)]))) $ \first firstDone ->
+      withWorker (void (startTask env (object ["prompt" .= ("second" :: Text), "repository" .= ("slow" :: Text)]))) $ \second secondDone -> do
+        _ <- waitForPid readyPath
+        threadDelay 500000
+        during <- lines <$> readFile readyPath
+        length during `shouldBe` 1
+        cancelWorker first firstDone
+        waitForLines readyPath 2
+        cancelWorker second secondDone
+
+  it "removes the checkout when task log setup fails" $ withRepositoryApiBrokenLog $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("demo" :: Text)])
+    simpleStatus response `shouldBe` status500
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "internal_error"
+    entries <- listDirectory (envWorkspaceRoot env)
+    entries `shouldBe` []
+    tasks <- getTasks <$> readTVarIO (envStore env)
+    length tasks `shouldBe` 1
 
   it "rejects a non-positive timeout" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (-1 :: Int)]])
@@ -418,6 +433,28 @@ withRepositoryApi action =
     env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
     action env
 
+withRepositoryApiBrokenLog :: (AppEnv -> IO a) -> IO a
+withRepositoryApiBrokenLog action =
+  withSystemTempDirectory "inner-loop-api-broken-repository-log" $ \directory -> do
+    let workspace = directory </> "workspace"
+        source = directory </> "source"
+        blocker = directory </> "blocker"
+        piPath = directory </> "pi"
+    createDirectoryIfMissing True workspace
+    createDirectoryIfMissing True source
+    writeFile (source </> "README") "demo repository\n"
+    callProcess "git" ["-C", source, "init", "--quiet"]
+    callProcess "git" ["-C", source, "add", "README"]
+    callProcess "git" ["-C", source, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial"]
+    writeFile blocker "not a directory"
+    writeFile piPath "#!/bin/sh\nexit 0\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
+    let policy = RepositoryPolicy True True 120000000 "git" (Map.singleton "demo" (T.pack ("file://" <> source)))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
+    action env
+
 withSlowRepositoryApi :: Int -> (AppEnv -> FilePath -> IO a) -> IO a
 withSlowRepositoryApi timeoutMicros action =
   withSystemTempDirectory "inner-loop-api-slow-repository" $ \directory -> do
@@ -427,7 +464,7 @@ withSlowRepositoryApi timeoutMicros action =
         readyPath = directory </> "git-ready"
     createDirectoryIfMissing True workspace
     createDirectoryIfMissing True fakeBin
-    writeFile fakeGit ("#!/bin/sh\ntrap '' TERM\necho $$ > " <> shellQuote readyPath <> "\n/bin/sleep 30\n")
+    writeFile fakeGit ("#!/bin/sh\ntrap '' TERM\necho $$ >> " <> shellQuote readyPath <> "\n/bin/sleep 30\n")
     setFileMode fakeGit 0o755
     store <- newTVarIO emptyStore
     let piPath = directory </> "pi"
@@ -596,6 +633,31 @@ groupGone pid = do
 
 shellQuote :: String -> String
 shellQuote value = "'" <> concatMap (\c -> if c == '\'' then "'\\''" else [c]) value <> "'"
+
+withWorker :: IO () -> (ThreadId -> MVar () -> IO a) -> IO a
+withWorker action use = bracket acquire release (\(worker, done) -> use worker done)
+  where
+    acquire = do
+      done <- newEmptyMVar
+      worker <- forkIO (action `finally` putMVar done ())
+      pure (worker, done)
+    release (worker, _) = void (timeout 5000000 (killThread worker))
+
+cancelWorker :: ThreadId -> MVar () -> IO ()
+cancelWorker worker done = do
+  result <- timeout 20000000 (killThread worker >> readMVar done)
+  case result of
+    Nothing -> expectationFailure "worker cancellation did not complete within 20s"
+    Just () -> pure ()
+
+waitForLines :: FilePath -> Int -> IO ()
+waitForLines path expected = go (100 :: Int)
+  where
+    go 0 = expectationFailure ("expected " <> show expected <> " checkout starts")
+    go attempts = do
+      exists <- doesFileExist path
+      count <- if exists then length . lines <$> readFile path else pure 0
+      if count >= expected then pure () else threadDelay 100000 >> go (attempts - 1)
 
 waitForPid :: FilePath -> IO Int
 waitForPid path = go (100 :: Int)
