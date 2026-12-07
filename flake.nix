@@ -93,6 +93,7 @@
           packages = with pkgs; [
             actionlint
             cabal-install
+            cabal2nix
             curl
             ghc
             git

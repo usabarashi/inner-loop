@@ -28,7 +28,7 @@ The initial destinations are the LLM API and GitHub. Their concrete hosts, ports
 
 ### 1. Envoy with TLS termination
 
-Envoy accepts CONNECT, terminates TLS for an allowlisted SNI, validates the upstream certificate, and injects an authorization header before opening the upstream connection. The container trusts a proxy CA for those connections.
+Envoy must terminate TLS inside the CONNECT tunnel, present a host certificate signed by the proxy CA, validate the upstream certificate, and inject an authorization header on the decrypted HTTP request. Merely allowing CONNECT is not sufficient: it forwards an opaque TLS stream and cannot inspect or modify headers. Whether the available Envoy build and configuration support CONNECT termination plus request-header mutation in one deployment is unverified; if they do not, this option is limited to TCP tunneling and cannot inject credentials.
 
 - Strengths: static configuration, mature allowlist and TLS controls, straightforward NixOS service wiring, low per-request overhead.
 - Costs: a proxy CA must be installed in every client trust store; clients that pin certificates cannot be supported; header injection policies are per-host and per-path; configuration changes require a reload.

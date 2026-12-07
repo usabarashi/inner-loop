@@ -1,0 +1,15 @@
+# inner-loop-api
+
+`default.nix` is generated from `inner-loop-api.cabal` by `cabal2nix`. Regenerate it after changing dependencies:
+
+```sh
+tmp="$(mktemp)"
+if nix develop --command bash -c 'cd backend && cabal2nix .' > "$tmp"; then
+  mv "$tmp" backend/default.nix
+else
+  rm -f "$tmp"
+  exit 1
+fi
+```
+
+The temporary file keeps the existing `default.nix` intact if generation fails.
