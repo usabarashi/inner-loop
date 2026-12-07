@@ -68,6 +68,12 @@ in
       description = "Root for per-task JSONL logs.";
     };
 
+    writeRepositories = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Allowlisted write repositories keyed by the task-facing repository ID. Values must be HTTPS clone URLs. Checkout is implemented only for the local runner; the nspawn runner rejects repository requests.";
+    };
+
     piPath = lib.mkOption {
       type = lib.types.str;
       default = "pi";
@@ -236,6 +242,10 @@ in
       {
         assertion = !cfg.containerHelper.enable || cfg.containerHelper.rootfs != null;
         message = "services.inner-loop.containerHelper.rootfs is required when the helper is enabled.";
+      }
+      {
+        assertion = builtins.all (url: lib.hasPrefix "https://" url) (lib.attrValues cfg.writeRepositories);
+        message = "services.inner-loop.writeRepositories values must be HTTPS URLs.";
       }
       {
         assertion = !cfg.containerHelper.enable || lib.hasPrefix "/" cfg.piPath;
@@ -418,6 +428,8 @@ in
         INNER_LOOP_MAX_CONCURRENCY = toString cfg.max_concurrency;
         INNER_LOOP_TIMEOUT_SECONDS = toString cfg.timeout;
         INNER_LOOP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
+        INNER_LOOP_WRITE_REPOSITORIES = builtins.toJSON cfg.writeRepositories;
+        INNER_LOOP_REPOSITORY_CLONE = if cfg.runner == "local" then "1" else "0";
       }
       // lib.optionalAttrs (cfg.runner == "nspawn" && cfg.containerHelper.enable) {
         INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;

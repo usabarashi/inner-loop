@@ -83,6 +83,13 @@ main = hspec $ do
       isLoopbackHost "0.0.0.0" `shouldBe` False
       isLoopbackHost "example.com" `shouldBe` False
 
+    it "parses the write repository allowlist" $ do
+      parseWriteRepositories (Just "{\"demo\":\"https://github.com/example/repo\"}")
+        `shouldBe` Right (Map.singleton "demo" "https://github.com/example/repo")
+      parseWriteRepositories (Just "{\"demo\":\"file:///tmp/repo\"}") `shouldSatisfy` isLeft
+      parseWriteRepositories (Just "{\"bad id\":\"https://github.com/example/repo\"}") `shouldSatisfy` isLeft
+      parseWriteRepositories (Just "{\"demo\":\"https://user@github.com/example/repo\"}") `shouldSatisfy` isLeft
+
     it "accepts missing or non-empty models and rejects empty ones" $ do
       parseModel "default" Nothing `shouldBe` Right "default"
       parseModel "default" (Just "test/model") `shouldBe` Right "test/model"

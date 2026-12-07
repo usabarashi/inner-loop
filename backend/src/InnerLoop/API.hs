@@ -29,6 +29,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Data.Maybe (isJust)
 import Data.SOP.BasicFunctors (I (..))
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -36,6 +37,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import InnerLoop.Repository
 import InnerLoop.Runner
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
@@ -69,6 +71,7 @@ type API =
 data StartTaskRequest = StartTaskRequest
   { startPrompt :: Text
   , startRepository :: Maybe Text
+  , startResearchRepository :: Maybe Text
   , startModel :: Maybe Text
   , startResources :: Maybe Resources
   }
@@ -79,6 +82,7 @@ instance FromJSON StartTaskRequest where
     StartTaskRequest
       <$> objectValue .: "prompt"
       <*> objectValue .:? "repository"
+      <*> objectValue .:? "research_repository"
       <*> objectValue .:? "model"
       <*> objectValue .:? "resources"
 
@@ -164,6 +168,7 @@ instance FromJSON ErrorResponse where
 data ApiConfig = ApiConfig
   { apiPort :: Int
   , apiAllowedHosts :: [BS.ByteString]
+  , apiRepositoryPolicy :: RepositoryPolicy
   }
   deriving stock (Eq, Show)
 
@@ -284,9 +289,22 @@ startHandler env request clientHeader = do
     Just resources
       | invalidResources resources -> throwApiError status400 "invalid_request" "invalid resources"
       | otherwise -> pure ()
+  when (isJust (startRepository request) && isJust (startResearchRepository request)) $
+    throwApiError status400 "invalid_request" "repository and research_repository are mutually exclusive"
+  when (isJust (startResearchRepository request)) $
+    throwApiError status400 "research_repository_unavailable" "read-only research requires the nspawn runner"
 
   now <- liftIO getCurrentTime
   (tid, aid) <- liftIO (newIds env)
+  prepared <- liftIO $
+    prepareRepository
+      (apiRepositoryPolicy (envApiConfig env))
+      (envWorkspaceRoot env)
+      tid
+      (startRepository request)
+  cwd <- case prepared of
+    Right path -> pure path
+    Left err -> throwApiError (repositoryErrorStatus err) (repositoryErrorCode err) (repositoryErrorText err)
   let spec =
         TaskSpec
           { taskPrompt = startPrompt request
@@ -322,7 +340,7 @@ startHandler env request clientHeader = do
             either (const store) id (applyTaskEvent failedAt tid (Fail StartupError) store)
       throwApiError status500 "internal_error" "internal server error"
 
-  launched <- liftIO $ launchTask (envRunner env) tid aid (envWorkspaceRoot env) spec
+  launched <- liftIO $ launchTask (envRunner env) tid aid cwd spec
   case launched of
     Right () -> pure (StartTaskResponse tid)
     Left _ -> do
@@ -332,6 +350,16 @@ startHandler env request clientHeader = do
           modifyTVar' (envStore env) $ \store ->
             either (const store) id (applyTaskEvent failedAt tid (Fail StartupError) store)
       throwApiError status500 "internal_error" "internal server error"
+
+repositoryErrorStatus :: RepositoryError -> Status
+repositoryErrorStatus RepositoryNotAllowed = status400
+repositoryErrorStatus RepositoryProvisioningUnavailable = status400
+repositoryErrorStatus RepositoryCloneFailed = status500
+
+repositoryErrorCode :: RepositoryError -> Text
+repositoryErrorCode RepositoryNotAllowed = "repository_not_allowed"
+repositoryErrorCode RepositoryProvisioningUnavailable = "repository_unavailable"
+repositoryErrorCode RepositoryCloneFailed = "repository_clone_failed"
 
 statusHandler :: AppEnv -> Text -> Handler TaskStatus
 statusHandler env rawTaskId = do

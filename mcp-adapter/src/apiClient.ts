@@ -3,6 +3,7 @@ import type { AdapterConfig } from "./config.js";
 export interface StartTaskInput {
   prompt: string;
   repository?: string;
+  research_repository?: string;
   model?: string;
   resources?: {
     cpu?: number;

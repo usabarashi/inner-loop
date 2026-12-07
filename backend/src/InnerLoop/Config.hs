@@ -1,10 +1,20 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 module InnerLoop.Config
   ( isLoopbackHost
   , parseModel
   , parsePort
   , parsePositiveIntBounded
+  , parseWriteRepositories
   ) where
 
+import Data.Aeson (eitherDecodeStrict')
+import Data.Char (isSpace)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Text.Read (readMaybe)
 
 isLoopbackHost :: String -> Bool
@@ -25,3 +35,24 @@ parseModel :: String -> Maybe String -> Either String String
 parseModel fallback Nothing = Right fallback
 parseModel _ (Just "") = Left "INNER_LOOP_MODEL must not be empty"
 parseModel _ (Just model) = Right model
+
+parseWriteRepositories :: Maybe String -> Either String (Map Text Text)
+parseWriteRepositories Nothing = Right Map.empty
+parseWriteRepositories (Just raw) =
+  case eitherDecodeStrict' (TE.encodeUtf8 (T.pack raw)) :: Either String (Map Text Text) of
+    Left err -> Left ("invalid INNER_LOOP_WRITE_REPOSITORIES JSON: " <> err)
+    Right repositories -> Map.traverseWithKey validate repositories
+  where
+    validate key url
+      | not (validId key) = Left ("invalid repository id: " <> T.unpack key)
+      | not (validUrl url) = Left ("invalid repository URL for " <> T.unpack key)
+      | otherwise = Right url
+    validId value = value /= "." && value /= ".." && not (T.null value) && T.all (\c -> isAsciiAlphaNum c || c `elem` ("-_." :: String)) value
+    validUrl value =
+      "https://" `T.isPrefixOf` value
+        && T.length value > 8
+        && not (T.any (\c -> isSpace c || c == '@') value)
+    isAsciiAlphaNum c =
+      (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')

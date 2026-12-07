@@ -4,11 +4,13 @@ module Main (main) where
 import Control.Concurrent.STM (newTVarIO)
 import Control.Monad (void)
 import qualified Data.ByteString as BS
+import Data.Maybe (isNothing)
 import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnv, shutdownApp)
-import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded)
+import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
+import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawn, localStop, newRunner, piArguments)
 import InnerLoop.Container.Runner (nspawnSpawn, nspawnStop)
 import InnerLoop.Store (emptyStore)
@@ -34,6 +36,8 @@ main = do
   maxConcurrency <- readPositiveIntBounded "INNER_LOOP_MAX_CONCURRENCY" 2 64
   timeoutSeconds <- readPositiveIntBounded "INNER_LOOP_TIMEOUT_SECONDS" 1800 86400
   helperSocket <- lookupEnv "INNER_LOOP_HELPER_SOCKET"
+  repositories <- either (ioError . userError) pure . parseWriteRepositories =<< lookupEnv "INNER_LOOP_WRITE_REPOSITORIES"
+  repositoryClone <- readRepositoryClone
   store <- newTVarIO emptyStore
   let (spawn, stop) = case helperSocket of
         Just socket -> (nspawnSpawn socket, nspawnStop socket)
@@ -47,7 +51,7 @@ main = do
           , runnerLogRoot = logRoot
           }
   runner <- newRunner runnerConfig store
-  env <- newAppEnv store runner workspace (ApiConfig port extraHosts)
+  env <- newAppEnv store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) repositories))
   installShutdown env
   runSettings (setHost (fromString host) (setPort port defaultSettings)) (apiApp env)
 
@@ -91,3 +95,12 @@ parseAllowedHosts :: Maybe String -> [BS.ByteString]
 parseAllowedHosts Nothing = []
 parseAllowedHosts (Just value) =
   filter (not . BS.null) (map (TE.encodeUtf8 . T.strip) (T.splitOn "," (T.pack value)))
+
+readRepositoryClone :: IO Bool
+readRepositoryClone = do
+  value <- lookupEnv "INNER_LOOP_REPOSITORY_CLONE"
+  case value of
+    Nothing -> pure False
+    Just "1" -> pure True
+    Just "0" -> pure False
+    Just _ -> ioError (userError "INNER_LOOP_REPOSITORY_CLONE must be 0 or 1")

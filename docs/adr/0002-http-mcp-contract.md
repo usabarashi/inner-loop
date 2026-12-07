@@ -93,6 +93,7 @@ Request (draft):
 | `resources.memory_mib` | number | No | Memory in MiB | Not specified |
 | `resources.timeout_seconds` | number | No | Timeout in seconds | Not specified |
 
+- ADR-0011 proposes replacing the free-form repository URL with an allowlisted `repository` ID and adding a separate `research_repository` field for read-only public repositories. The URL examples above remain draft until that boundary is accepted.
 - The working directory when `repository` is omitted is undefined. A configured default workspace is one option, not a decision.
 - The `resources` field names (`memory_mib` versus `memory`, whether to include units) are unconfirmed.
 - Rejecting unknown fields with 400 is one option. Ignoring them for forward compatibility is another. Not confirmed.

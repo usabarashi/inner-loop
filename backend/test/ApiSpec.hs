@@ -7,6 +7,7 @@ import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, rea
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
 import Data.Aeson.Key (fromText)
 import Data.Aeson.Types (Result (..), fromJSON)
+import qualified Data.Map.Strict as Map
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
@@ -14,6 +15,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API
+import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner
 import InnerLoop.Store (appendLogMessage, emptyStore, getTasks, logsFor)
 import InnerLoop.Types
@@ -24,6 +26,7 @@ import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (setFileMode)
+import System.Process (callProcess)
 import Data.Time.Clock (getCurrentTime)
 import Test.Hspec
 
@@ -52,6 +55,42 @@ spec = describe "HTTP API" $ do
     simpleStatus response `shouldBe` badRequest400
     errorBody <- decodeBody response
     errorCode errorBody `shouldBe` "invalid_request"
+
+  it "rejects both repository modes" $ withApi $ \env -> do
+    response <-
+      startTask env
+        (object ["prompt" .= ("hello" :: Text), "repository" .= ("demo" :: Text), "research_repository" .= ("https://github.com/example/repo" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "invalid_request"
+
+  it "rejects read-only research on the local runner" $ withApi $ \env -> do
+    response <-
+      startTask env
+        (object ["prompt" .= ("hello" :: Text), "research_repository" .= ("https://github.com/example/repo" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "research_repository_unavailable"
+
+  it "rejects repository checkout when disabled" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("demo" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "repository_unavailable"
+
+  it "rejects a repository outside the allowlist" $ withRepositoryApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("missing" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "repository_not_allowed"
+
+  it "checks out an allowed repository" $ withRepositoryApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("demo" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    state <- waitForTerminal env tid
+    state `shouldBe` "succeeded"
+    exists <- doesFileExist (envWorkspaceRoot env </> T.unpack (taskIdText tid) </> "README")
+    exists `shouldBe` True
 
   it "rejects a non-positive timeout" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (-1 :: Int)]])
@@ -321,7 +360,27 @@ withApi action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [])
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False Map.empty))
+    action env
+
+withRepositoryApi :: (AppEnv -> IO a) -> IO a
+withRepositoryApi action =
+  withSystemTempDirectory "inner-loop-api-repository" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+        source = directory </> "source"
+    createDirectoryIfMissing True workspace
+    createDirectoryIfMissing True source
+    writeFile (source </> "README") "demo repository\n"
+    callProcess "git" ["-C", source, "init", "--quiet"]
+    callProcess "git" ["-C", source, "add", "README"]
+    callProcess "git" ["-C", source, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial"]
+    writeFile piPath "#!/bin/sh\nexit 0\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
+    let policy = RepositoryPolicy True (Map.singleton "demo" (T.pack ("file://" <> source)))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
     action env
 
 withApiAtLogRoot :: (AppEnv -> IO a) -> IO a
@@ -336,7 +395,7 @@ withApiAtLogRoot action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [])
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False Map.empty))
     action env
 
 startTask :: AppEnv -> Value -> IO SResponse
