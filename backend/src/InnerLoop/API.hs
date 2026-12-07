@@ -21,9 +21,8 @@ module InnerLoop.API
   ) where
 
 import Control.Concurrent (ThreadId, killThread, myThreadId, threadDelay)
-import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, registerDelay, retry, writeTVar)
 import Control.Monad (unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject, (.:), (.:?), (.=))
@@ -52,7 +51,6 @@ import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status40
 import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, responseLBS, setRequestBodyChunks)
 import Servant
 import Text.Read (readMaybe)
-import System.Timeout (timeout)
 
 maxRequestBodyBytes :: Int
 maxRequestBodyBytes = 256 * 1024
@@ -189,7 +187,7 @@ data AppEnv = AppEnv
   , envApiConfig :: ApiConfig
   , envAccepting :: TVar Bool
   , envIdCounter :: IORef Int
-  , envRepositorySlots :: QSem
+  , envRepositorySlots :: TVar Bool
   , envCheckouts :: TVar (Map TaskId (ThreadId, MVar ()))
   , envBeforeLaunch :: TaskId -> IO ()
   }
@@ -198,7 +196,7 @@ newAppEnv :: TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
 newAppEnv store runner workspaceRoot config = do
   counter <- newIORef 0
   accepting <- newTVarIO True
-  repositorySlots <- newQSem 1
+  repositorySlots <- newTVarIO True
   checkouts <- newTVarIO Map.empty
   pure (AppEnv store runner workspaceRoot config accepting counter repositorySlots checkouts (\_ -> pure ()))
 
@@ -286,12 +284,20 @@ healthHandler = pure (Health "ok")
 
 withRepositorySlot :: AppEnv -> IO (Either RepositoryError FilePath) -> IO (Either RepositoryError FilePath)
 withRepositorySlot env action = mask $ \restore -> do
-  acquired <- restore (timeout repositoryWaitMicros (waitQSem (envRepositorySlots env)))
-  case acquired of
-    Nothing -> pure (Left RepositoryBusy)
-    Just () -> do
-      result <- restore action `onException` signalQSem (envRepositorySlots env)
-      signalQSem (envRepositorySlots env)
+  expired <- registerDelay repositoryWaitMicros
+  acquired <- atomically $ do
+    free <- readTVar (envRepositorySlots env)
+    if free
+      then writeTVar (envRepositorySlots env) False >> pure True
+      else do
+        timedOut <- readTVar expired
+        if timedOut then pure False else retry
+  if not acquired
+    then pure (Left RepositoryBusy)
+    else do
+      let release = atomically $ writeTVar (envRepositorySlots env) True
+      result <- restore action `onException` release
+      release
       pure result
 
 withCheckout :: AppEnv -> TaskId -> IO a -> IO (Maybe a)
