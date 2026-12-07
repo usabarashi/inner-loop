@@ -4,9 +4,9 @@
 
 ```sh
 (
-  tmp="$(mktemp)"
-  if nix develop --command bash -c 'cd backend && cabal2nix .' > "$tmp"; then
-    mv "$tmp" backend/default.nix
+  tmp="$(mktemp backend/default.nix.XXXXXX)"
+  if nix develop --command bash -c 'cd backend && cabal2nix .' > "$tmp" && chmod 0644 "$tmp"; then
+    mv "$tmp" backend/default.nix || { rm -f "$tmp"; exit 1; }
   else
     rm -f "$tmp"
     exit 1

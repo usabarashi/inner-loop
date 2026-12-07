@@ -17,7 +17,7 @@ The initial destinations are the LLM API and GitHub. Their concrete hosts, ports
 
 ## Confirmed constraints
 
-- No secret may exist in the container, its environment, its filesystem, or its logs.
+- No proxy-held or upstream credential may exist in the container, its environment, its filesystem, or task-visible logs.
 - Only permitted destinations are reachable.
 - The proxy supplies upstream authentication.
 - Enforcement is network-level: a direct connection that bypasses the proxy must fail.
@@ -28,7 +28,7 @@ The initial destinations are the LLM API and GitHub. Their concrete hosts, ports
 
 ### 1. Envoy with TLS termination
 
-Envoy must terminate TLS inside the CONNECT tunnel, present a host certificate signed by the proxy CA, validate the upstream certificate, and inject an authorization header on the decrypted HTTP request. Merely allowing CONNECT is not sufficient: it forwards an opaque TLS stream and cannot inspect or modify headers. Whether the available Envoy build and configuration support CONNECT termination plus request-header mutation in one deployment is unverified; if they do not, this option is limited to TCP tunneling and cannot inject credentials.
+Envoy must terminate TLS inside the CONNECT tunnel, present a host certificate signed by the proxy CA, validate the upstream certificate, and inject an authorization header on the decrypted HTTP request. Merely allowing CONNECT is not sufficient: it forwards an opaque TLS stream and cannot inspect or modify headers. Whether the available Envoy build and configuration support CONNECT termination plus request-header mutation in one deployment is unverified; if they do not, this configuration would not meet the injection requirement.
 
 - Strengths: static configuration, mature allowlist and TLS controls, straightforward NixOS service wiring, low per-request overhead.
 - Costs: a proxy CA must be installed in every client trust store; clients that pin certificates cannot be supported; header injection policies are per-host and per-path; configuration changes require a reload.
@@ -46,7 +46,7 @@ mitmproxy terminates TLS with its CA and uses a Python addon for hostname filter
 
 The client addresses the proxy directly over HTTPS (or a dedicated local API), and the proxy originates the upstream HTTPS request. No client-side CA is needed for that path.
 
-- Strengths: avoids MITM and client CA installation.
+- Strengths: avoids installing a CA that can impersonate upstream hosts. The client still has to trust the certificate of the proxy endpoint it connects to.
 - Costs: requires clients and tools to understand the proxy-specific endpoint; Pi, npm, git, and arbitrary task tools generally expect ordinary HTTPS or `HTTP_PROXY`; not a general transparent solution.
 - Risks: it can cover only explicitly supported integrations, so enforcement must still block all other egress.
 
@@ -79,10 +79,11 @@ The explicit-proxy and transparent designs are not mutually exclusive. A proxy-s
 - A connection that actually bypasses the proxy fails. Omitting proxy settings is not proof of bypass when transparent interception is in use.
 - An unlisted destination is rejected even when addressed by IP.
 - A redirect to an unlisted host is rejected.
-- No credential, token, or proxy secret exists in the container filesystem or environment.
+- No proxy-held or upstream credential exists in the container filesystem, environment, or task-visible logs.
 - Removing the proxy makes the allowed destination unreachable.
 - The proxy does not forward its own credentials to an unlisted host.
-- A container cannot configure its own proxy bypass or mount over the proxy CA.
+- An approved API path on a host receives the synthetic credential, while an out-of-scope path on the same host does not.
+- A task cannot establish a direct upstream connection by ignoring or overriding proxy settings; a task also cannot mount over the proxy CA.
 
 ## Provisional direction
 
