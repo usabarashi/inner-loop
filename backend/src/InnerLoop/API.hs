@@ -24,14 +24,14 @@ import Control.Concurrent (ThreadId, killThread, myThreadId, threadDelay)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
-import Control.Monad (void, when)
+import Control.Monad (unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject, (.:), (.:?), (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
-import Control.Exception (IOException, finally, mask, try)
-import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Control.Exception (IOException, finally, mask, onException, try)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
@@ -40,7 +40,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
-import Data.Time.Clock (getCurrentTime)
+import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import InnerLoop.Repository
 import InnerLoop.Runner
@@ -191,6 +191,7 @@ data AppEnv = AppEnv
   , envIdCounter :: IORef Int
   , envRepositorySlots :: QSem
   , envCheckouts :: TVar (Map TaskId (ThreadId, MVar ()))
+  , envBeforeLaunch :: TaskId -> IO ()
   }
 
 newAppEnv :: TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
@@ -199,7 +200,7 @@ newAppEnv store runner workspaceRoot config = do
   accepting <- newTVarIO True
   repositorySlots <- newQSem 1
   checkouts <- newTVarIO Map.empty
-  pure (AppEnv store runner workspaceRoot config accepting counter repositorySlots checkouts)
+  pure (AppEnv store runner workspaceRoot config accepting counter repositorySlots checkouts (\_ -> pure ()))
 
 apiApp :: AppEnv -> Application
 apiApp env = hostGuard env (bodyLimitGuard (serve (Proxy @API) (apiServer env)))
@@ -283,6 +284,16 @@ apiServer env =
 healthHandler :: Handler Health
 healthHandler = pure (Health "ok")
 
+withRepositorySlot :: AppEnv -> IO (Either RepositoryError FilePath) -> IO (Either RepositoryError FilePath)
+withRepositorySlot env action = mask $ \restore -> do
+  acquired <- restore (timeout repositoryWaitMicros (waitQSem (envRepositorySlots env)))
+  case acquired of
+    Nothing -> pure (Left RepositoryBusy)
+    Just () -> do
+      result <- restore action `onException` signalQSem (envRepositorySlots env)
+      signalQSem (envRepositorySlots env)
+      pure result
+
 withCheckout :: AppEnv -> TaskId -> IO a -> IO (Maybe a)
 withCheckout env tid action = mask $ \restore -> do
   done <- newEmptyMVar
@@ -299,6 +310,88 @@ withCheckout env tid action = mask $ \restore -> do
     else Just <$> restore action `finally` do
       atomically $ modifyTVar' (envCheckouts env) (Map.delete tid)
       putMVar done ()
+
+
+startPrepared :: AppEnv -> StartTaskRequest -> ClientLabel -> UTCTime -> TaskId -> AttemptId -> IO (Either (Status, Text, Text) StartTaskResponse)
+startPrepared env request client now tid aid = mask $ \restore -> do
+  prepared <- restore $
+    case startRepository request of
+      Nothing ->
+        prepareRepository
+          (apiRepositoryPolicy (envApiConfig env))
+          (envWorkspaceRoot env)
+          tid
+          Nothing
+      Just _ ->
+        withRepositorySlot env $
+          prepareRepository
+            (apiRepositoryPolicy (envApiConfig env))
+            (envWorkspaceRoot env)
+            tid
+            (startRepository request)
+  case prepared of
+    Left err -> pure (Left (repositoryErrorStatus err, repositoryErrorCode err, repositoryErrorText err))
+    Right cwd -> do
+      owned <- newIORef False
+      inserted <- newIORef False
+      let cleanup =
+            when (isJust (startRepository request)) $
+              void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
+          failTask = do
+            failedAt <- getCurrentTime
+            atomically $
+              modifyTVar' (envStore env) $ \store ->
+                either (const store) id (applyTaskEvent failedAt tid (Fail StartupError) store)
+          spec =
+            TaskSpec
+              { taskPrompt = startPrompt request
+              , taskRepository = startRepository request
+              , taskModel = startModel request
+              , taskResources = startResources request
+              }
+          task = newTask tid aid client now spec
+          run = do
+            insertResult <-
+              atomically $ do
+                accepting <- readTVar (envAccepting env)
+                if not accepting
+                  then pure Nothing
+                  else do
+                    store <- readTVar (envStore env)
+                    case insertTask task store of
+                      Left _ -> pure (Just False)
+                      Right newStore -> writeTVar (envStore env) newStore >> pure (Just True)
+            case insertResult of
+              Nothing -> do
+                cleanup
+                pure (Left (status503, "unavailable", "server is shutting down"))
+              Just False -> do
+                cleanup
+                pure (Left (status500, "internal_error", "internal server error"))
+              Just True -> do
+                writeIORef inserted True
+                logged <- appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client)
+                case logged of
+                  Left _ -> do
+                    failTask
+                    cleanup
+                    pure (Left (status500, "internal_error", "internal server error"))
+                  Right () -> do
+                    envBeforeLaunch env tid
+                    launched <- launchTask (envRunner env) tid aid cwd spec
+                    case launched of
+                      Right () -> do
+                        writeIORef owned True
+                        pure (Right (StartTaskResponse tid))
+                      Left _ -> do
+                        failTask
+                        cleanup
+                        pure (Left (status500, "internal_error", "internal server error"))
+      (run `onException` do
+        isOwned <- readIORef owned
+        wasInserted <- readIORef inserted
+        when (wasInserted && not isOwned) failTask
+        unless isOwned cleanup)
 
 startHandler :: AppEnv -> StartTaskRequest -> Maybe Text -> Handler StartTaskResponse
 startHandler env request clientHeader = do
@@ -327,81 +420,11 @@ startHandler env request clientHeader = do
 
   now <- liftIO getCurrentTime
   (tid, aid) <- liftIO (newIds env)
-  prepared <- liftIO $ withCheckout env tid $
-    case startRepository request of
-      Nothing ->
-        prepareRepository
-          (apiRepositoryPolicy (envApiConfig env))
-          (envWorkspaceRoot env)
-          tid
-          Nothing
-      Just _ -> do
-        acquired <- timeout repositoryWaitMicros (waitQSem (envRepositorySlots env))
-        case acquired of
-          Nothing -> pure (Left RepositoryBusy)
-          Just () ->
-            prepareRepository
-              (apiRepositoryPolicy (envApiConfig env))
-              (envWorkspaceRoot env)
-              tid
-              (startRepository request)
-              `finally` signalQSem (envRepositorySlots env)
-  checked <- case prepared of
+  result <- liftIO $ withCheckout env tid (startPrepared env request client now tid aid)
+  case result of
     Nothing -> throwApiError status503 "unavailable" "server is shutting down"
-    Just value -> pure value
-  cwd <- case checked of
-    Right path -> pure path
-    Left err -> throwApiError (repositoryErrorStatus err) (repositoryErrorCode err) (repositoryErrorText err)
-  let cleanupPrepared = liftIO $
-        when (isJust (startRepository request)) $
-          void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
-  let spec =
-        TaskSpec
-          { taskPrompt = startPrompt request
-          , taskRepository = startRepository request
-          , taskModel = startModel request
-          , taskResources = startResources request
-          }
-      task = newTask tid aid client now spec
-  inserted <-
-    liftIO $
-      atomically $ do
-        accepting <- readTVar (envAccepting env)
-        if not accepting
-          then pure Nothing
-          else do
-            store <- readTVar (envStore env)
-            case insertTask task store of
-              Left err -> pure (Just (Left err))
-              Right newStore -> writeTVar (envStore env) newStore >> pure (Just (Right ()))
-  case inserted of
-    Nothing -> cleanupPrepared >> throwApiError status503 "unavailable" "server is shutting down"
-    Just (Left _) -> cleanupPrepared >> throwApiError status500 "internal_error" "internal server error"
-    Just (Right ()) -> pure ()
-
-  logged <- liftIO $ appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client)
-  case logged of
-    Right () -> pure ()
-    Left _ -> do
-      failedAt <- liftIO getCurrentTime
-      liftIO $
-        atomically $
-          modifyTVar' (envStore env) $ \store ->
-            either (const store) id (applyTaskEvent failedAt tid (Fail StartupError) store)
-      cleanupPrepared
-      throwApiError status500 "internal_error" "internal server error"
-
-  launched <- liftIO $ launchTask (envRunner env) tid aid cwd spec
-  case launched of
-    Right () -> pure (StartTaskResponse tid)
-    Left _ -> do
-      failedAt <- liftIO getCurrentTime
-      liftIO $
-        atomically $
-          modifyTVar' (envStore env) $ \store ->
-            either (const store) id (applyTaskEvent failedAt tid (Fail StartupError) store)
-      cleanupPrepared
-      throwApiError status500 "internal_error" "internal server error"
+    Just (Left (status, code, message)) -> throwApiError status code message
+    Just (Right response) -> pure response
 
 repositoryErrorStatus :: RepositoryError -> Status
 repositoryErrorStatus RepositoryNotAllowed = status400

@@ -3,7 +3,7 @@
 module Main (main) where
 
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Monad (void)
 import Control.Exception (IOException, bracket, finally, try)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
@@ -143,6 +143,25 @@ spec = describe "HTTP API" $ do
     entries `shouldBe` []
     tasks <- getTasks <$> readTVarIO (envStore env)
     length tasks `shouldBe` 1
+
+  it "rolls back an inserted task when shutdown arrives before launch" $ do
+    ready <- newEmptyMVar
+    release <- newEmptyMVar
+    withRepositoryApiHook (\tid -> putMVar ready tid >> takeMVar release) $ \env ->
+      withWorker (void (startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("demo" :: Text)]))) $ \_ _ -> do
+        maybeTid <- timeout 5000000 (takeMVar ready)
+        tid <- case maybeTid of
+          Nothing -> expectationFailure "startup hook was not reached" >> fail "unreachable"
+          Just value -> pure value
+        stopped <- timeout 20000000 (shutdownApp env)
+        case stopped of
+          Nothing -> expectationFailure "shutdown did not complete within 20s"
+          Just () -> pure ()
+        status <- getTaskStatus env tid
+        let taskState = case status of { Object objectValue -> textField "state" objectValue; _ -> Nothing }
+        taskState `shouldBe` Just "failed"
+        entries <- listDirectory (envWorkspaceRoot env)
+        entries `shouldBe` []
 
   it "rejects a non-positive timeout" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (-1 :: Int)]])
@@ -403,7 +422,10 @@ spec = describe "HTTP API" $ do
     state `shouldBe` "cancelled"
 
 withApi :: (AppEnv -> IO a) -> IO a
-withApi action =
+withApi = withApiWithHook (\_ -> pure ())
+
+withApiWithHook :: (TaskId -> IO ()) -> (AppEnv -> IO a) -> IO a
+withApiWithHook beforeLaunch action =
   withSystemTempDirectory "inner-loop-api" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
@@ -413,10 +435,13 @@ withApi action =
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
     env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" Map.empty))
-    action env
+    action env { envBeforeLaunch = beforeLaunch }
 
 withRepositoryApi :: (AppEnv -> IO a) -> IO a
-withRepositoryApi action =
+withRepositoryApi = withRepositoryApiHook (\_ -> pure ())
+
+withRepositoryApiHook :: (TaskId -> IO ()) -> (AppEnv -> IO a) -> IO a
+withRepositoryApiHook beforeLaunch action =
   withSystemTempDirectory "inner-loop-api-repository" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
@@ -433,7 +458,7 @@ withRepositoryApi action =
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
     let policy = RepositoryPolicy True True 120000000 "git" (Map.singleton "demo" (T.pack ("file://" <> source)))
     env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
-    action env
+    action env { envBeforeLaunch = beforeLaunch }
 
 withRepositoryApiBrokenLog :: (AppEnv -> IO a) -> IO a
 withRepositoryApiBrokenLog action =
