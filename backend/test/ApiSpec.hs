@@ -2,7 +2,10 @@
 
 module Main (main) where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (forkIO, killThread, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Monad (void)
+import Control.Exception (IOException, finally, try)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
 import Data.Aeson.Key (fromText)
@@ -12,6 +15,10 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
+import GHC.Clock (getMonotonicTime)
+import System.IO.Error (isDoesNotExistError)
+import System.Posix.Signals (nullSignal, signalProcess)
+import System.Posix.Types (CPid)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API
@@ -22,12 +29,14 @@ import InnerLoop.Types
 import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, status500, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (setFileMode)
 import System.Process (callProcess)
 import Data.Time.Clock (getCurrentTime)
+import System.Timeout (timeout)
+import Text.Read (readMaybe)
 import Test.Hspec
 
 main :: IO ()
@@ -91,6 +100,32 @@ spec = describe "HTTP API" $ do
     state `shouldBe` "succeeded"
     exists <- doesFileExist (envWorkspaceRoot env </> T.unpack (taskIdText tid) </> "README")
     exists `shouldBe` True
+
+  it "fails closed and removes the checkout when clone times out" $ withSlowRepositoryApi 100000 $ \env _ -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("slow" :: Text)])
+    simpleStatus response `shouldBe` status500
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "repository_clone_failed"
+    entries <- listDirectory (envWorkspaceRoot env)
+    entries `shouldBe` []
+
+  it "stops a checkout when the request is cancelled" $ withSlowRepositoryApi 30000000 $ \env readyPath -> do
+    done <- newEmptyMVar
+    worker <- forkIO $
+      (void (startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("slow" :: Text)])))
+        `finally` putMVar done ()
+    pid <- waitForPid readyPath
+    deadline <- (+ 20) <$> getMonotonicTime
+    cancelled <- timeout 20000000 (killThread worker >> takeMVar done)
+    case cancelled of
+      Nothing -> expectationFailure "cancellation did not complete within 20s"
+      Just () -> do
+        now <- getMonotonicTime
+        let remainingMicros = max 0 (round ((deadline - now) * 1000000))
+        cleaned <- timeout remainingMicros (waitForCancelled (envWorkspaceRoot env) (fromIntegral pid) deadline)
+        case cleaned of
+          Nothing -> expectationFailure "cancellation cleanup did not complete before the deadline"
+          Just () -> pure ()
 
   it "rejects a non-positive timeout" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (-1 :: Int)]])
@@ -360,7 +395,7 @@ withApi action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" Map.empty))
     action env
 
 withRepositoryApi :: (AppEnv -> IO a) -> IO a
@@ -379,9 +414,29 @@ withRepositoryApi action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
-    let policy = RepositoryPolicy True (Map.singleton "demo" (T.pack ("file://" <> source)))
+    let policy = RepositoryPolicy True True 120000000 "git" (Map.singleton "demo" (T.pack ("file://" <> source)))
     env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
     action env
+
+withSlowRepositoryApi :: Int -> (AppEnv -> FilePath -> IO a) -> IO a
+withSlowRepositoryApi timeoutMicros action =
+  withSystemTempDirectory "inner-loop-api-slow-repository" $ \directory -> do
+    let workspace = directory </> "workspace"
+        fakeBin = directory </> "bin"
+        fakeGit = fakeBin </> "git"
+        readyPath = directory </> "git-ready"
+    createDirectoryIfMissing True workspace
+    createDirectoryIfMissing True fakeBin
+    writeFile fakeGit ("#!/bin/sh\ntrap '' TERM\necho $$ > " <> shellQuote readyPath <> "\n/bin/sleep 30\n")
+    setFileMode fakeGit 0o755
+    store <- newTVarIO emptyStore
+    let piPath = directory </> "pi"
+    writeFile piPath "#!/bin/sh\nexit 0\n"
+    setFileMode piPath 0o755
+    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
+    let policy = RepositoryPolicy True True timeoutMicros fakeGit (Map.singleton "slow" "https://example.com/repo")
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
+    action env readyPath
 
 withApiAtLogRoot :: (AppEnv -> IO a) -> IO a
 withApiAtLogRoot action =
@@ -395,7 +450,7 @@ withApiAtLogRoot action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" Map.empty))
     action env
 
 startTask :: AppEnv -> Value -> IO SResponse
@@ -519,6 +574,39 @@ collectLogPages env tid since limit accumulated = go (100 :: Int) since accumula
         [] -> pure entries
         [entry] -> go (attempts - 1) (logsNextCursor page) (entries <> [entry])
         _ -> expectationFailure "expected one log entry per page" >> pure entries
+
+waitForCancelled :: FilePath -> CPid -> Double -> IO ()
+waitForCancelled workspace pid deadline = do
+  entries <- listDirectory workspace
+  gone <- groupGone pid
+  now <- getMonotonicTime
+  if now >= deadline
+    then expectationFailure ("cancel deadline elapsed: entries=" <> show entries <> " groupGone=" <> show gone)
+    else
+      if null entries && gone
+        then pure ()
+        else threadDelay 100000 >> waitForCancelled workspace pid deadline
+
+groupGone :: CPid -> IO Bool
+groupGone pid = do
+  state <- try (signalProcess nullSignal (negate pid)) :: IO (Either IOException ())
+  pure $ case state of
+    Left err -> isDoesNotExistError err
+    Right () -> False
+
+shellQuote :: String -> String
+shellQuote value = "'" <> concatMap (\c -> if c == '\'' then "'\\''" else [c]) value <> "'"
+
+waitForPid :: FilePath -> IO Int
+waitForPid path = go (100 :: Int)
+  where
+    go 0 = expectationFailure ("ready PID was not readable: " <> path) >> pure 0
+    go attempts = do
+      exists <- doesFileExist path
+      value <- if exists then readMaybe <$> readFile path else pure Nothing
+      case value of
+        Just pid -> pure pid
+        Nothing -> threadDelay 50000 >> go (attempts - 1)
 
 waitForFile :: FilePath -> IO ()
 waitForFile path = go (100 :: Int)

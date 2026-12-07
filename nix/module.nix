@@ -16,6 +16,15 @@ let
     || cfg.mcp.address == "localhost"
     || cfg.mcp.address == "::1"
     || cfg.mcp.address == "[::1]";
+  validRepositoryId = id: id != "." && id != ".." && builtins.match "[A-Za-z0-9._-]+" id != null;
+  validRepositoryUrl = url:
+    lib.hasPrefix "https://" url
+    && builtins.match "https://[^/?#[:space:]]+[^[:space:]]*" url != null
+    && !(lib.hasInfix "@" url)
+    && !(lib.hasInfix " " url)
+    && !(lib.hasInfix "\t" url)
+    && !(lib.hasInfix "\n" url)
+    && !(lib.hasInfix "\r" url);
 in
 {
   options.services.inner-loop = {
@@ -244,8 +253,11 @@ in
         message = "services.inner-loop.containerHelper.rootfs is required when the helper is enabled.";
       }
       {
-        assertion = builtins.all (url: lib.hasPrefix "https://" url) (lib.attrValues cfg.writeRepositories);
-        message = "services.inner-loop.writeRepositories values must be HTTPS URLs.";
+        assertion =
+          builtins.all
+            (id: validRepositoryId id && validRepositoryUrl cfg.writeRepositories.${id})
+            (lib.attrNames cfg.writeRepositories);
+        message = "services.inner-loop.writeRepositories keys must match [A-Za-z0-9._-]+ (not . or ..) and values must be HTTPS URLs without userinfo.";
       }
       {
         assertion = !cfg.containerHelper.enable || lib.hasPrefix "/" cfg.piPath;

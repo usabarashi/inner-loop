@@ -8,7 +8,9 @@ module InnerLoop.Repository
   , repositoryErrorText
   ) where
 
-import Control.Exception (IOException, try)
+import Control.Concurrent (threadDelay)
+import Control.Exception (IOException, mask, onException, try)
+import Control.Monad (void)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -18,13 +20,19 @@ import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (Handle)
-import System.Process (CreateProcess (..), ProcessHandle, StdStream (NoStream), createProcess, getPid, proc, waitForProcess)
-import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
+import System.IO.Error (isDoesNotExistError)
+import GHC.Clock (getMonotonicTime)
+import System.Posix.Types (CPid)
+import System.Process (CreateProcess (..), ProcessHandle, StdStream (NoStream), createProcess, getPid, proc, terminateProcess, waitForProcess)
+import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
 import System.Timeout (timeout)
 import InnerLoop.Types (TaskId, taskIdText)
 
 data RepositoryPolicy = RepositoryPolicy
   { repositoryCloneEnabled :: Bool
+  , repositoryAllowFileUrls :: Bool
+  , repositoryCloneTimeoutMicros :: Int
+  , repositoryGitExecutable :: FilePath
   , repositoryWriteMap :: Map Text Text
   }
   deriving stock (Eq, Show)
@@ -48,20 +56,22 @@ prepareRepository policy root tid (Just repositoryId)
   | otherwise =
       case Map.lookup repositoryId (repositoryWriteMap policy) of
         Nothing -> pure (Left RepositoryNotAllowed)
-        Just url -> cloneInto root tid url
+        Just url
+          | not (validCloneUrl policy url) -> pure (Left RepositoryNotAllowed)
+          | otherwise -> cloneInto policy root tid url
 
-cloneInto :: FilePath -> TaskId -> Text -> IO (Either RepositoryError FilePath)
-cloneInto root tid url = do
+cloneInto :: RepositoryPolicy -> FilePath -> TaskId -> Text -> IO (Either RepositoryError FilePath)
+cloneInto policy root tid url = mask $ \restore -> do
   let target = root </> T.unpack (taskIdText tid)
   created <- try (createDirectory target) :: IO (Either IOException ())
   case created of
     Left _ -> pure (Left RepositoryCloneFailed)
     Right () -> do
-      environment <- cloneEnvironment
+      environment <- cloneEnvironment policy target `onException` void (try (removeDirectoryRecursive target) :: IO (Either IOException ()))
       spawned <-
         try
           ( createProcess
-              (proc "git" ["clone", "--depth=1", "--no-recurse-submodules", T.unpack url, target])
+              (proc (repositoryGitExecutable policy) ["-c", "credential.helper=", "-c", "http.followRedirects=false", "clone", "--depth=1", "--no-recurse-submodules", "--", T.unpack url, target])
                 { env = Just environment
                 , std_in = NoStream
                 , std_out = NoStream
@@ -72,40 +82,91 @@ cloneInto root tid url = do
       case spawned of
         Left _ -> cleanup target
         Right (_, _, _, processHandle) -> do
-          result <- timeout cloneTimeoutMicros (waitForProcess processHandle)
-          case result of
-            Just ExitSuccess -> pure (Right target)
-            Just (ExitFailure _) -> cleanup target
-            Nothing -> do
-              pid <- getPid processHandle
-              case pid of
-                Nothing -> cleanup target
-                Just groupId -> do
-                  _ <- try (signalProcess sigTERM (negate groupId)) :: IO (Either IOException ())
-                  stopped <- timeout 5000000 (waitForProcess processHandle)
-                  case stopped of
-                    Just _ -> cleanup target
-                    Nothing -> do
-                      _ <- try (signalProcess sigKILL (negate groupId)) :: IO (Either IOException ())
-                      killed <- timeout 5000000 (waitForProcess processHandle)
-                      case killed of
-                        Just _ -> cleanup target
-                        Nothing -> pure (Left RepositoryCloneFailed)
+          groupIdResult <- try (getPid processHandle) :: IO (Either IOException (Maybe CPid))
+          case groupIdResult of
+            Left _ -> do
+              _ <- try (terminateProcess processHandle) :: IO (Either IOException ())
+              _ <- timeout 5000000 (waitForProcess processHandle)
+              pure (Left RepositoryCloneFailed)
+            Right groupId -> do
+              let stop = stopClone groupId processHandle
+                  stopAndCleanup = do
+                    gone <- stop
+                    if gone then void (cleanup target) else pure ()
+                  action = do
+                    result <- restore (timeout (repositoryCloneTimeoutMicros policy) (waitForProcess processHandle))
+                    case result of
+                      Just ExitSuccess -> do
+                        gone <- groupGoneOrStop groupId processHandle
+                        if gone then pure (Right target) else pure (Left RepositoryCloneFailed)
+                      _ -> do
+                        gone <- stop
+                        if gone then cleanup target else pure (Left RepositoryCloneFailed)
+              action `onException` stopAndCleanup
+
+groupGoneOrStop :: Maybe CPid -> ProcessHandle -> IO Bool
+groupGoneOrStop Nothing _ = pure False
+groupGoneOrStop (Just groupId) processHandle = do
+  gone <- waitGroupGone groupId 1
+  if gone then pure True else stopClone (Just groupId) processHandle
+
+stopClone :: Maybe CPid -> ProcessHandle -> IO Bool
+stopClone Nothing processHandle = do
+  _ <- try (terminateProcess processHandle) :: IO (Either IOException ())
+  _ <- timeout 5000000 (waitForProcess processHandle)
+  pure False
+stopClone (Just groupId) processHandle = do
+  _ <- try (signalProcess sigTERM (negate groupId)) :: IO (Either IOException ())
+  _ <- timeout 5000000 (waitForProcess processHandle)
+  gone <- waitGroupGone groupId 5
+  if gone
+    then pure True
+    else do
+      _ <- try (signalProcess sigKILL (negate groupId)) :: IO (Either IOException ())
+      _ <- timeout 5000000 (waitForProcess processHandle)
+      waitGroupGone groupId 5
+
+waitGroupGone :: CPid -> Int -> IO Bool
+waitGroupGone groupId seconds = do
+  deadline <- (+ fromIntegral seconds) <$> getMonotonicTime
+  let loop = do
+        state <- try (signalProcess nullSignal (negate groupId)) :: IO (Either IOException ())
+        case state of
+          Left err | isDoesNotExistError err -> pure True
+          _ -> do
+            now <- getMonotonicTime
+            if now >= deadline
+              then pure False
+              else threadDelay 50000 >> loop
+  loop
+
+validCloneUrl :: RepositoryPolicy -> Text -> Bool
+validCloneUrl policy value
+  | "https://" `T.isPrefixOf` value =
+      let authority = T.takeWhile (\c -> c /= '/' && c /= '?' && c /= '#') (T.drop 8 value)
+       in not (T.null authority)
+            && authority /= "."
+            && authority /= ".."
+            && not (T.any invalidChar value)
+  | repositoryAllowFileUrls policy && "file://" `T.isPrefixOf` value = T.length value > 7
+  | otherwise = False
   where
-    cloneTimeoutMicros = 120 * 1000000
+    invalidChar c = c == '@' || c < ' ' || c == '\DEL' || c == ' '
 
 cleanup :: FilePath -> IO (Either RepositoryError FilePath)
 cleanup target = do
   _ <- try (removeDirectoryRecursive target) :: IO (Either IOException ())
   pure (Left RepositoryCloneFailed)
 
-cloneEnvironment :: IO [(String, String)]
-cloneEnvironment = do
+cloneEnvironment :: RepositoryPolicy -> FilePath -> IO [(String, String)]
+cloneEnvironment policy home = do
   current <- getEnvironment
   let inherited = filter (\(key, _) -> key `elem` allowedInherited) current
   pure $
     inherited
-      ++ [ ("GIT_CONFIG_NOSYSTEM", "1")
+      ++ [ ("HOME", home)
+         , ("GIT_ALLOW_PROTOCOL", if repositoryAllowFileUrls policy then "https:file" else "https")
+         , ("GIT_CONFIG_NOSYSTEM", "1")
          , ("GIT_CONFIG_GLOBAL", "/dev/null")
          , ("GIT_TERMINAL_PROMPT", "0")
          , ("GIT_ASKPASS", "/bin/false")

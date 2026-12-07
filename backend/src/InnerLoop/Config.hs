@@ -50,8 +50,12 @@ parseWriteRepositories (Just raw) =
     validId value = value /= "." && value /= ".." && not (T.null value) && T.all (\c -> isAsciiAlphaNum c || c `elem` ("-_." :: String)) value
     validUrl value =
       "https://" `T.isPrefixOf` value
-        && T.length value > 8
-        && not (T.any (\c -> isSpace c || c == '@') value)
+        && let authority = T.takeWhile (\c -> c /= '/' && c /= '?' && c /= '#') (T.drop 8 value)
+            in not (T.null authority)
+              && authority /= "."
+              && authority /= ".."
+              && not (T.any invalidChar value)
+    invalidChar c = isSpace c || c == '@' || c < ' ' || c == '\DEL'
     isAsciiAlphaNum c =
       (c >= 'a' && c <= 'z')
         || (c >= 'A' && c <= 'Z')

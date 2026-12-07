@@ -292,7 +292,7 @@ startHandler env request clientHeader = do
   when (isJust (startRepository request) && isJust (startResearchRepository request)) $
     throwApiError status400 "invalid_request" "repository and research_repository are mutually exclusive"
   when (isJust (startResearchRepository request)) $
-    throwApiError status400 "research_repository_unavailable" "read-only research requires the nspawn runner"
+    throwApiError status400 "research_repository_unavailable" "read-only research repositories are not supported yet"
 
   now <- liftIO getCurrentTime
   (tid, aid) <- liftIO (newIds env)

@@ -89,6 +89,7 @@ The two fields are mutually exclusive. The MCP tools expose the same distinction
 - Read-only research cannot run on the current local runner because that runner has host authentication. It waits for the nspawn and egress work.
 - Write tasks need a token source and push policy before they can produce remote artifacts.
 - A malicious public repository can still prompt-inject the model or execute malicious tests inside the sandbox. Read-only means no repository writes or push, not safe code execution.
+- The write allowlist selects a checkout; it is not a filesystem sandbox. Local-runner tasks share the service user and workspace root, so they can reach sibling checkouts. Isolation requires the nspawn path.
 - The API/MCP contract grows by one field and requires client changes. Field names remain proposals until confirmed.
 
 ## Open questions
