@@ -24,6 +24,7 @@ module InnerLoop.Store
   , readLogEntries
   , loadTaskLogs
   , loadTaskLogsInto
+  , replaceTaskSnapshot
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
@@ -66,6 +67,7 @@ data StoreError
   | StoreLogOrderError TaskId
   | StoreLogWriteError FilePath String
   | StoreLogParseError FilePath Int String
+  | StorePersistenceError Text
   deriving stock (Eq, Show)
 
 storeErrorText :: StoreError -> Text
@@ -80,6 +82,7 @@ storeErrorText err = case err of
   StoreLogWriteError path message -> "cannot write " <> T.pack path <> ": " <> T.pack message
   StoreLogParseError path lineNo message ->
     "cannot parse " <> T.pack path <> ":" <> T.pack (show lineNo) <> ": " <> T.pack message
+  StorePersistenceError message -> "metadata persistence failed: " <> message
 
 insertTask :: Task -> Store -> Either StoreError Store
 insertTask task store
@@ -94,6 +97,9 @@ getTask tid store =
 
 getTasks :: Store -> [Task]
 getTasks = Map.elems . storeTasks
+
+replaceTaskSnapshot :: Store -> Store -> Store
+replaceTaskSnapshot source target = target {storeTasks = storeTasks source}
 
 appendLogMessage :: TaskId -> UTCTime -> LogStream -> LogLevel -> Text -> Store -> Either StoreError (LogEntry, Store)
 appendLogMessage tid timestamp stream level message store = do

@@ -14,6 +14,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
+import Data.Either (isRight)
 import Data.Text (Text)
 import GHC.Clock (getMonotonicTime)
 import System.IO.Error (isDoesNotExistError)
@@ -22,9 +23,10 @@ import System.Posix.Types (CPid)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API
+import InnerLoop.Persistence (loadPersistedStore, openPersistence)
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner
-import InnerLoop.Store (appendLogMessage, emptyStore, getTasks, logsFor)
+import InnerLoop.Store (appendLogMessage, emptyStore, getTask, getTasks, logsFor)
 import InnerLoop.Types
 import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, status500, status503, statusMessage)
 import Network.Wai (Request (..))
@@ -173,6 +175,19 @@ spec = describe "HTTP API" $ do
     StartTaskResponse tid <- decodeBody response
     state <- waitForTerminal env tid
     state `shouldBe` "succeeded"
+
+  it "persists completed task metadata for a later restart" $ withPersistedApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    state <- waitForTerminal env tid
+    state `shouldBe` "succeeded"
+    case envPersistence env of
+      Nothing -> expectationFailure "persistence is not configured"
+      Just persistence -> do
+        loaded <- loadPersistedStore persistence
+        case loaded of
+          Left err -> expectationFailure (show err)
+          Right store -> getTask tid store `shouldSatisfy` isRight
 
   it "returns 409 when cancelling a terminal task" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])
@@ -436,6 +451,23 @@ withApiWithHook beforeLaunch action =
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
     env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
     action env { envBeforeLaunch = beforeLaunch }
+
+withPersistedApi :: (AppEnv -> IO a) -> IO a
+withPersistedApi action =
+  withSystemTempDirectory "inner-loop-api-persisted" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+    createDirectoryIfMissing True workspace
+    writeFile piPath "#!/bin/sh\ncat >/dev/null\nexit 0\n"
+    setFileMode piPath 0o755
+    opened <- openPersistence (directory </> "state.db")
+    persistence <- case opened of
+      Left err -> expectationFailure (show err) >> fail "unreachable"
+      Right value -> pure value
+    store <- newTVarIO emptyStore
+    runner <- newRunnerWithPersistence (Just persistence) ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
+    env <- newAppEnvWithPersistence (Just persistence) store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    action env
 
 withRepositoryApi :: (AppEnv -> IO a) -> IO a
 withRepositoryApi = withRepositoryApiHook (\_ -> pure ())

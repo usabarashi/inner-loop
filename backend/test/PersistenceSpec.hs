@@ -1,0 +1,130 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module PersistenceSpec (spec) where
+
+import Control.Concurrent.STM (newTVarIO, readTVarIO)
+import Control.Exception (bracket)
+import Data.List.NonEmpty (NonEmpty (..))
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (UTCTime (..))
+import InnerLoop.Persistence
+import InnerLoop.StateMachine (TaskEvent (..))
+import InnerLoop.Store
+import InnerLoop.Types
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
+import Test.Hspec
+
+spec :: Spec
+spec = describe "metadata persistence" $ do
+  it "round-trips a terminal task and its attempts" $ withDatabase $ \persistence -> do
+    let task = terminalTask
+    persisted <- persistTask persistence task
+    persisted `shouldBe` Right ()
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right store -> do
+        getTask (taskId task) store `shouldBe` Right task
+        startupBlockers store `shouldBe` []
+
+  it "preserves attempt history across a resume" $ withDatabase $ \persistence -> do
+    let resumed = resumeOnce terminalTask
+    persisted <- persistTask persistence resumed
+    persisted `shouldBe` Right ()
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right store ->
+        case getTask (taskId resumed) store of
+          Left err -> expectationFailure (show err)
+          Right task -> lengthAttempts task `shouldBe` 2
+
+  it "reports non-terminal attempts as startup blockers" $ withDatabase $ \persistence -> do
+    persisted <- persistTask persistence queuedTask
+    persisted `shouldBe` Right ()
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right store ->
+        startupBlockers store
+          `shouldBe` [(taskId queuedTask, attemptId (currentAttempt queuedTask), Queued)]
+
+  it "preserves the log cache when publishing a task snapshot" $ do
+    let inserted = either (error . show) id (insertTask queuedTask emptyStore)
+        (_, withLog) = either (error . show) id (appendLogMessage (taskId queuedTask) t0 AgentStream InfoLevel "line" inserted)
+        transitioned = either (error . show) id (applyTaskEvent t0 (taskId queuedTask) Dispatch inserted)
+        published = replaceTaskSnapshot transitioned withLog
+    logsFor (taskId queuedTask) published `shouldBe` logsFor (taskId queuedTask) withLog
+    logsFor (taskId queuedTask) published `shouldSatisfy` (\entries -> length entries == 1)
+
+  it "does not publish a metadata change when the database write fails" $ do
+    withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+      opened <- openPersistence (directory </> "state.db")
+      persistence <- case opened of
+        Left err -> expectationFailure (show err) >> fail "unreachable"
+        Right value -> pure value
+      store <- newTVarIO emptyStore
+      closePersistence persistence
+      result <-
+        withMetadata persistence store $ \current ->
+          (, taskId queuedTask) <$> insertTask queuedTask current
+      case result of
+        Left (StorePersistenceError _) -> pure ()
+        other -> expectationFailure ("expected persistence failure, got " <> show other)
+      getTasks <$> readTVarIO store `shouldReturn` []
+
+withDatabase :: (Persistence -> IO a) -> IO a
+withDatabase action =
+  withSystemTempDirectory "inner-loop-persistence" $ \directory ->
+    bracket
+      (do
+        opened <- openPersistence (directory </> "state.db")
+        either (fail . show) pure opened
+      )
+      closePersistence
+      action
+
+queuedTask :: Task
+queuedTask =
+  newTask
+    (either (error . show) id (mkTaskId "task-persist"))
+    (either (error . show) id (mkAttemptId "attempt-persist"))
+    (either (error . show) id (mkClientLabel "test"))
+    t0
+    TaskSpec
+      { taskPrompt = "persist me"
+      , taskRepository = Just "demo"
+      , taskModel = Just "example/model"
+      , taskResources = Just (Resources (Just 2) (Just 512) (Just 60))
+      }
+
+terminalTask :: Task
+terminalTask =
+  case applyTaskEvent t0 (taskId queuedTask) Dispatch =<< insertTask queuedTask emptyStore of
+    Left err -> error (show err)
+    Right store1 ->
+      case applyTaskEvent t1 (taskId queuedTask) AgentReady store1 of
+        Left err -> error (show err)
+        Right store2 ->
+          case applyTaskEvent t2 (taskId queuedTask) Complete store2 of
+            Left err -> error (show err)
+            Right store3 -> either (error . show) id (getTask (taskId queuedTask) store3)
+
+resumeOnce :: Task -> Task
+resumeOnce task =
+  case resumeTask t2 (taskId task) (either (error . show) id (mkAttemptId "attempt-resume")) =<< insertTask task emptyStore of
+    Left err -> error (show err)
+    Right store -> either (error . show) id (getTask (taskId task) store)
+
+lengthAttempts :: Task -> Int
+lengthAttempts = length . (\(x :| xs) -> x : xs) . taskAttempts
+
+t0 :: UTCTime
+t0 = UTCTime (fromGregorian 2026 12 10) 0
+
+t1 :: UTCTime
+t1 = UTCTime (fromGregorian 2026 12 10) 1.123456
+
+t2 :: UTCTime
+t2 = UTCTime (fromGregorian 2026 12 10) 2

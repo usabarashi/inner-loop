@@ -3,7 +3,7 @@
 A self-hosted inner loop for coding agents. Personal AI agents send work over MCP; the inner loop runs Pi Coding Agent in a disposable, isolated environment per task on NixOS. The web UI is another client of the same HTTP API.
 
 - `inner-loop` is a provisional repository name.
-- Implementation brief: [`inner-loop-implementation-prompt.md`](./inner-loop-implementation-prompt.md)
+- Implementation brief: local planning document, not tracked in this repository
 - Plan: [`docs/implementation-plan.md`](./docs/implementation-plan.md)
 - Decision records: [`docs/adr/`](./docs/adr/)
 
@@ -64,7 +64,7 @@ Do not edit the lockfile by hand.
 
 ## NixOS module
 
-`nix/module.nix` provides the phase (b) service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, `writeRepositories`, and the runner backend. The nspawn runner is available when `services.inner-loop.containerHelper.enable = true`; it starts each task through the root helper and its systemd socket. The backend remains opt-in. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication there, or set `services.inner-loop.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.inner-loop.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
+`nix/module.nix` provides the phase (b) service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, `databasePath` (default `${home}/state.db`; set it to null for in-memory metadata), `writeRepositories`, and the runner backend. The nspawn runner is available when `services.inner-loop.containerHelper.enable = true`; it starts each task through the root helper and its systemd socket. The backend remains opt-in. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication there, or set `services.inner-loop.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.inner-loop.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
 
 The managed container system closure is built from the flake with the fake Pi used by the VM test:
 
@@ -90,7 +90,7 @@ Start the phase (a) API on loopback:
 INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
 ```
 
-`INNER_LOOP_WORKSPACE` is required. `INNER_LOOP_HOST` selects the bind address (default `127.0.0.1`), and `INNER_LOOP_PORT` overrides the default port `8080`. `INNER_LOOP_PI_PATH` selects the Pi executable (default `pi`), and `INNER_LOOP_LOG_ROOT` selects the JSONL log root (default `var/inner-loop`). `INNER_LOOP_MODEL` overrides the default model. `INNER_LOOP_MAX_CONCURRENCY` is 1-64 and `INNER_LOOP_TIMEOUT_SECONDS` is 1-86400 seconds. `INNER_LOOP_ALLOWED_HOSTS` adds comma-separated `host:port` values to the loopback Host allowlist; it is not authentication. `INNER_LOOP_WRITE_REPOSITORIES` is a JSON object mapping repository IDs to HTTPS clone URLs. `INNER_LOOP_REPOSITORY_CLONE=1` enables host-side checkout; the NixOS module sets it only for the local runner.
+`INNER_LOOP_WORKSPACE` is required. `INNER_LOOP_HOST` selects the bind address (default `127.0.0.1`), and `INNER_LOOP_PORT` overrides the default port `8080`. `INNER_LOOP_PI_PATH` selects the Pi executable (default `pi`), and `INNER_LOOP_LOG_ROOT` selects the JSONL log root (default `var/inner-loop`). `INNER_LOOP_MODEL` overrides the default model. `INNER_LOOP_MAX_CONCURRENCY` is 1-64 and `INNER_LOOP_TIMEOUT_SECONDS` is 1-86400 seconds. `INNER_LOOP_ALLOWED_HOSTS` adds comma-separated `host:port` values to the loopback Host allowlist; it is not authentication. `INNER_LOOP_WRITE_REPOSITORIES` is a JSON object mapping repository IDs to HTTPS clone URLs. `INNER_LOOP_REPOSITORY_CLONE=1` enables host-side checkout; the NixOS module sets it only for the local runner. `INNER_LOOP_DATABASE` selects a SQLite metadata file; without it, task metadata remains in memory.
 
 - `GET /healthz`
 - `POST /v1/tasks` with `prompt`, optional `repository` ID, `research_repository`, `model`, and `resources`
@@ -98,7 +98,7 @@ INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
 - `POST /v1/tasks/{task_id}/cancel`
 - `GET /v1/tasks/{task_id}/logs?since=<cursor>&limit=<n>`
 
-Tasks and attempts are held in memory; restarting the API loses them, although their JSONL logs remain on disk. `POST /v1/tasks` returns `202 Accepted` with a task ID. Request bodies are limited to 256 KiB, prompts to 128 KiB, and `limit` on the logs endpoint to 1-1000. Log responses always include a string `next_cursor`; the memory store retains only the newest 10,000 entries, and log response bodies are capped at 1 MiB. A queued task cancellation returns `200` and `cancelled`; a live cancellation returns `202` and `cancelling`. Tasks without a repository run in `INNER_LOOP_WORKSPACE`. An allowlisted `repository` ID is cloned into a per-task directory before Pi starts. `research_repository` is reserved for read-only public-repository research and is rejected by the local runner until the nspawn and egress path exists. Application errors use the JSON `ErrorResponse` body; malformed JSON and invalid query or header values rejected by Servant use Servant's default error body. SIGINT and SIGTERM cancel all tasks before shutdown.
+When `INNER_LOOP_DATABASE` is set, task and attempt metadata is stored in SQLite and terminal tasks survive an API restart. Their JSONL logs remain the log store and are loaded at startup. If a persisted attempt is non-terminal, startup refuses to run and names the affected task and attempt until the restart policy is decided. Without `INNER_LOOP_DATABASE`, tasks and attempts remain in memory and are lost on restart. The SQLite file must be owned by one API process; concurrent API processes on the same database are not supported. Recovery from a refused startup is manual: verify that no runner or container for the named attempt is alive, then decide how to resolve the record. Automatic reconciliation and automatic resume are not implemented in this slice. `POST /v1/tasks` returns `202 Accepted` with a task ID. Request bodies are limited to 256 KiB, prompts to 128 KiB, and `limit` on the logs endpoint to 1-1000. Log responses always include a string `next_cursor`; the memory store retains only the newest 10,000 entries, and log response bodies are capped at 1 MiB. A queued task cancellation returns `200` and `cancelled`; a live cancellation returns `202` and `cancelling`. Tasks without a repository run in `INNER_LOOP_WORKSPACE`. An allowlisted `repository` ID is cloned into a per-task directory before Pi starts. `research_repository` is reserved for read-only public-repository research and is rejected by the local runner until the nspawn and egress path exists. Application errors use the JSON `ErrorResponse` body; malformed JSON and invalid query or header values rejected by Servant use Servant's default error body. SIGINT and SIGTERM cancel all tasks before shutdown.
 
 ## MCP adapter
 
@@ -118,6 +118,7 @@ The adapter listens on `http://127.0.0.1:8090/mcp` by default. Configure it with
 - `INNER_LOOP_MCP_HOST` / `INNER_LOOP_MCP_PORT`
 - `INNER_LOOP_CLIENT_LABEL` (sent as `X-Inner-Loop-Client`)
 - `INNER_LOOP_API_TIMEOUT_MS`
+- `INNER_LOOP_DATABASE` (optional SQLite metadata path; unset keeps metadata in memory)
 - `INNER_LOOP_START_TIMEOUT_MS` (default `180000`; `start_task` may wait for checkout)
 - `INNER_LOOP_MCP_SESSION_TTL_MS` (default `300000`)
 - `INNER_LOOP_MCP_MAX_SESSIONS` (default `100`)

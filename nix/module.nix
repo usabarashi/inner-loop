@@ -87,6 +87,12 @@ in
       description = "Root for per-task JSONL logs.";
     };
 
+    databasePath = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "${cfg.home}/state.db";
+      description = "SQLite metadata database path. Set to null to keep task metadata in memory. Startup refuses to run while a persisted attempt is non-terminal.";
+    };
+
     writeRepositories = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
@@ -461,6 +467,9 @@ in
       }
       // lib.optionalAttrs (cfg.runner == "nspawn" && cfg.containerHelper.enable) {
         INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
+      }
+      // lib.optionalAttrs (cfg.databasePath != null) {
+        INNER_LOOP_DATABASE = cfg.databasePath;
       }
       // lib.optionalAttrs (cfg.agentGhOpRef != null) {
         AGENT_GH_OP_REF = cfg.agentGhOpRef;

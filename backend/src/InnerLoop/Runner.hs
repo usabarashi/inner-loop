@@ -19,6 +19,7 @@ module InnerLoop.Runner
   , RunnerError (..)
   , runnerErrorText
   , newRunner
+  , newRunnerWithPersistence
   , launchTask
   , cancelTask
   , cancelAllTasks
@@ -43,6 +44,7 @@ import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8With)
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
+import InnerLoop.Persistence
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
@@ -97,6 +99,7 @@ data Runner = Runner
   , runnerCancels :: TVar (Map TaskId (TMVar ()))
   , runnerSlots :: QSem
   , runnerLogWriter :: LogWriter
+  , runnerPersistence :: Maybe Persistence
   }
 
 data TaskOutcome
@@ -221,7 +224,10 @@ cleanupLocalSpawn tid processHandle handles =
       `finally` void (waitForProcess processHandle)
 
 newRunner :: RunnerConfig -> TVar Store -> IO Runner
-newRunner config store = do
+newRunner = newRunnerWithPersistence Nothing
+
+newRunnerWithPersistence :: Maybe Persistence -> RunnerConfig -> TVar Store -> IO Runner
+newRunnerWithPersistence persistence config store = do
   cancels <- newTVarIO Map.empty
   slots <- newQSem (max 1 (runnerMaxConcurrency config))
   logWriter <- newLogWriter
@@ -232,6 +238,7 @@ newRunner config store = do
       , runnerCancels = cancels
       , runnerSlots = slots
       , runnerLogWriter = logWriter
+      , runnerPersistence = persistence
       }
 
 launchTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
@@ -409,11 +416,10 @@ currentState runner tid = do
 recordExitCode :: Runner -> TaskId -> Int -> IO ()
 recordExitCode runner tid code = do
   now <- getCurrentTime
-  atomically $ do
-    store <- readTVar (runnerStore runner)
-    case setAttemptExitCode now tid (Just code) store of
-      Left _ -> pure ()
-      Right updated -> writeTVar (runnerStore runner) updated
+  let transition store = (, tid) <$> setAttemptExitCode now tid (Just code) store
+  case runnerPersistence runner of
+    Nothing -> atomically $ modifyTVar' (runnerStore runner) (\store -> case transition store of { Left _ -> store; Right (updated, _) -> updated })
+    Just persistence -> void $ withMetadata persistence (runnerStore runner) transition
 
 finishSuccess :: Runner -> TaskId -> UTCTime -> IO ()
 finishSuccess runner tid now = do
@@ -475,18 +481,23 @@ readAttempt runner tid =
       Right task -> Right (currentAttempt task)
 
 applyEvent :: Runner -> UTCTime -> TaskId -> TaskEvent -> IO (Either RunnerError ())
-applyEvent runner now tid event =
-  atomically $ do
-    store <- readTVar (runnerStore runner)
-    case applyTaskEvent now tid event store of
-      Left (StoreTransitionError _) | event == RequestCancel || event == TeardownComplete ->
-        case getTask tid store of
-          Left err -> pure (Left (RunnerStoreFailure err))
-          Right task ->
-            let attempt = currentAttempt task
-             in pure (Left (RunnerCancelConflict (attemptId attempt) (attemptState attempt)))
-      Left err -> pure (Left (RunnerStoreFailure err))
-      Right updated -> writeTVar (runnerStore runner) updated >> pure (Right ())
+applyEvent runner now tid event = do
+  let transition store = (, tid) <$> applyTaskEvent now tid event store
+  result <- case runnerPersistence runner of
+    Nothing -> atomically $ do
+      store <- readTVar (runnerStore runner)
+      case transition store of
+        Left err -> pure (Left err)
+        Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
+    Just persistence -> withMetadata persistence (runnerStore runner) transition
+  case result of
+    Right () -> pure (Right ())
+    Left (StoreTransitionError _) | event == RequestCancel || event == TeardownComplete -> do
+      attempt <- readAttempt runner tid
+      pure $ case attempt of
+        Left err -> Left err
+        Right current -> Left (RunnerCancelConflict (attemptId current) (attemptState current))
+    Left err -> pure (Left (RunnerStoreFailure err))
 
 readLogs :: Runner -> TaskId -> LogStream -> Handle -> IO (Either String ())
 readLogs runner tid stream handle = do
