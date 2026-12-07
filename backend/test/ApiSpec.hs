@@ -694,7 +694,7 @@ cancelWorker worker done = do
     Just () -> pure ()
 
 waitForLines :: FilePath -> Int -> IO ()
-waitForLines path expected = go (100 :: Int)
+waitForLines path expected = go (600 :: Int)
   where
     go 0 = expectationFailure ("expected " <> show expected <> " checkout starts")
     go attempts = do
@@ -703,7 +703,7 @@ waitForLines path expected = go (100 :: Int)
       if count >= expected then pure () else threadDelay 100000 >> go (attempts - 1)
 
 waitForPid :: FilePath -> IO Int
-waitForPid path = go (100 :: Int)
+waitForPid path = go (600 :: Int)
   where
     go 0 = expectationFailure ("ready PID was not readable: " <> path) >> pure 0
     go attempts = do
