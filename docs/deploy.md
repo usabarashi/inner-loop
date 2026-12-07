@@ -22,6 +22,7 @@ The application does not provide public ingress, DNS, identity-provider, or cert
 - terminate TLS before forwarding to the adapter;
 - authenticate external clients before they reach the adapter;
 - prevent unauthenticated direct reachability;
+- expose only the authenticated MCP endpoint through ingress, keep the backing HTTP API private, and block direct public access to both service ports;
 - forward the MCP endpoint without rewriting the session semantics.
 
 ## 2. NixOS module integration
@@ -89,15 +90,22 @@ The application does not inspect the agent's identity. Authentication and author
 
 ## 4. Real Pi prerequisites
 
-The LAN check uses a fake Pi. For a real task run, the API service user needs:
+The LAN check uses a fake Pi. Authentication is runner-specific.
+
+### Local runner
+
+The API service user needs:
 
 - an absolute `piPath`
 - a writable `HOME`
-- non-interactive Pi authentication
-- the container rootfs containing the same Pi executable, when `runner = "nspawn"`
+- non-interactive Pi authentication for that user
 - a workspace repository that the task may modify
 
-Do not pass secrets into the nspawn container. If the container has restricted egress, the task cannot reach the model API until the infrastructure egress control exists. For an initial run, either use a documented temporary network path or run the API with the local runner and real Pi on a trusted host. Record which path was used.
+### Nspawn runner
+
+The container rootfs needs the same Pi executable and its runtime dependencies. Do not pass Pi credentials or upstream API keys into the container. A real model task is out of scope until the infrastructure egress path can authenticate the model request without placing a credential in the container; until then, use a fake Pi for transport and lifecycle tests.
+
+For an initial local run, use a documented temporary network path if needed and record which path was used. Do not treat network reachability alone as authentication.
 
 ## 5. Verification
 
