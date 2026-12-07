@@ -4,6 +4,7 @@ module PersistenceSpec (spec) where
 
 import Control.Concurrent.STM (newTVarIO, readTVarIO)
 import Control.Exception (IOException, bracket, try)
+import Data.Either (isLeft)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
@@ -29,6 +30,18 @@ spec = describe "metadata persistence" $ do
       Right store -> do
         getTask (taskId task) store `shouldBe` Right task
         startupBlockers store `shouldBe` []
+
+  it "removes a persisted task before handoff" $ withDatabase $ \persistence -> do
+    persisted <- persistTask persistence queuedTask
+    persisted `shouldBe` Right ()
+    loaded <- loadPersistedStore persistence
+    store <- newTVarIO (either (error . show) id loaded)
+    deleted <- deletePersistedTask persistence store (taskId queuedTask)
+    deleted `shouldBe` Right ()
+    remaining <- loadPersistedStore persistence
+    case remaining of
+      Left err -> expectationFailure (show err)
+      Right value -> getTask (taskId queuedTask) value `shouldSatisfy` isLeft
 
   it "preserves attempt history across a resume" $ withDatabase $ \persistence -> do
     let resumed = resumeOnce terminalTask

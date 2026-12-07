@@ -390,17 +390,15 @@ runStarted runner tid cwd spec cancelVar = do
                     Just (ProcessExited ExitSuccess) -> do
                       runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
                       readers <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                      recordExitCode runner tid 0
                       finishTime <- getCurrentTime
                       case readers of
-                        Right () -> finishSuccess runner tid finishTime
+                        Right () -> finishSuccess runner tid finishTime 0
                         Left _ -> void $ applyEvent runner finishTime tid (Fail InternalError)
                     Just (ProcessExited (ExitFailure code)) -> do
                       runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
                       _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                      recordExitCode runner tid code
                       finishTime <- getCurrentTime
-                      finishFailure runner tid finishTime
+                      finishFailure runner tid finishTime code
             Right (_, _, target) -> do
               runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
               void (runnerTargetWait target)
@@ -413,26 +411,32 @@ currentState runner tid = do
   attempt <- readAttempt runner tid
   pure (either (const Nothing) (Just . attemptState) attempt)
 
-recordExitCode :: Runner -> TaskId -> Int -> IO ()
-recordExitCode runner tid code = do
-  now <- getCurrentTime
-  let transition store = (, tid) <$> setAttemptExitCode now tid (Just code) store
-  case runnerPersistence runner of
-    Nothing -> atomically $ modifyTVar' (runnerStore runner) (\store -> case transition store of { Left _ -> store; Right (updated, _) -> updated })
-    Just persistence -> void $ withMetadata persistence (runnerStore runner) transition
+applyEventWithExit :: Runner -> UTCTime -> TaskId -> Int -> TaskEvent -> IO (Either RunnerError ())
+applyEventWithExit runner now tid exitCode event = do
+  let transition store = do
+        withExit <- setAttemptExitCode now tid (Just exitCode) store
+        (, tid) <$> applyTaskEvent now tid event withExit
+  result <- case runnerPersistence runner of
+    Nothing -> atomically $ do
+      store <- readTVar (runnerStore runner)
+      case transition store of
+        Left err -> pure (Left err)
+        Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
+    Just persistence -> retryMetadata 3 (withMetadata persistence (runnerStore runner) transition)
+  pure $ either (Left . RunnerStoreFailure) (const (Right ())) result
 
-finishSuccess :: Runner -> TaskId -> UTCTime -> IO ()
-finishSuccess runner tid now = do
-  completed <- applyEvent runner now tid Complete
+finishSuccess :: Runner -> TaskId -> UTCTime -> Int -> IO ()
+finishSuccess runner tid now exitCode = do
+  completed <- applyEventWithExit runner now tid exitCode Complete
   case completed of
     Right () -> pure ()
     Left _ -> do
       fallbackTime <- getCurrentTime
       void $ applyEvent runner fallbackTime tid TeardownComplete
 
-finishFailure :: Runner -> TaskId -> UTCTime -> IO ()
-finishFailure runner tid now = do
-  failed <- applyEvent runner now tid (Fail AgentError)
+finishFailure :: Runner -> TaskId -> UTCTime -> Int -> IO ()
+finishFailure runner tid now exitCode = do
+  failed <- applyEventWithExit runner now tid exitCode (Fail AgentError)
   case failed of
     Right () -> pure ()
     Left _ -> do
@@ -557,6 +561,16 @@ appendLog runner tid now stream message = do
       (T.take maxLogLineChars message)
       (runnerStore runner)
   pure (either (Left . T.unpack . storeErrorText) (const (Right ())) result)
+
+retryMetadata :: Int -> IO (Either StoreError ()) -> IO (Either StoreError ())
+retryMetadata attempts action = go attempts
+  where
+    go 0 = action
+    go remaining = do
+      result <- action
+      case result of
+        Left (StorePersistenceError _) | remaining > 1 -> threadDelay 100000 >> go (remaining - 1)
+        _ -> pure result
 
 maxLogLineChars :: Int
 maxLogLineChars = 65536

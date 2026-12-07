@@ -24,7 +24,7 @@ module InnerLoop.API
 import Control.Concurrent (ThreadId, killThread, myThreadId, threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, registerDelay, retry, writeTVar)
-import Control.Monad (unless, void, when)
+import Control.Monad (forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject, (.:), (.:?), (.=))
 import qualified Data.ByteString as BS
@@ -373,9 +373,16 @@ startPrepared env request client now tid aid = mask $ \restore -> do
           failTask = do
             failedAt <- getCurrentTime
             let transition store = (, tid) <$> applyTaskEvent failedAt tid (Fail StartupError) store
-            case envPersistence env of
-              Nothing -> atomically $ modifyTVar' (envStore env) (\store -> case transition store of { Left _ -> store; Right (updated, _) -> updated })
-              Just persistence -> void $ withMetadata persistence (envStore env) transition
+            result <- case envPersistence env of
+              Nothing -> do
+                atomically $ modifyTVar' (envStore env) (\store -> case transition store of { Left _ -> store; Right (updated, _) -> updated })
+                pure (Right ())
+              Just persistence -> withMetadata persistence (envStore env) transition
+            case result of
+              Left (StorePersistenceError _) ->
+                forM_ (envPersistence env) $ \persistence ->
+                  void (deletePersistedTask persistence (envStore env) tid)
+              _ -> pure ()
           spec =
             TaskSpec
               { taskPrompt = startPrompt request

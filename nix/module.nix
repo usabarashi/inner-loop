@@ -6,6 +6,7 @@
 }:
 let
   cfg = config.services.inner-loop;
+  databaseDirectory = if cfg.databasePath == null then null else builtins.dirOf cfg.databasePath;
   loopbackHost =
     cfg.address == "127.0.0.1"
     || cfg.address == "localhost"
@@ -90,7 +91,7 @@ in
     databasePath = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = "${cfg.home}/state.db";
-      description = "SQLite metadata database path. Set to null to keep task metadata in memory. Startup refuses to run while a persisted attempt is non-terminal.";
+      description = "SQLite metadata database path. Set to null to keep task metadata in memory. The parent directory is provisioned and made writable. Startup refuses to run while a persisted attempt is non-terminal.";
     };
 
     writeRepositories = lib.mkOption {
@@ -346,7 +347,8 @@ in
       "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
     ]
     ++ lib.optional cfg.containerHelper.enable "d /run/inner-loop 0750 root ${cfg.group} -"
-    ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -";
+    ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -"
+    ++ lib.optional (databaseDirectory != null) "d ${databaseDirectory} 0700 ${cfg.user} ${cfg.group} -";
 
     systemd.sockets.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
       description = "inner-loop container helper socket";
@@ -438,11 +440,13 @@ in
         ProtectHome = true;
         ProtectSystem = "strict";
         RestrictSUIDSGID = true;
-        ReadWritePaths = [
-          cfg.workspaceRoot
-          cfg.logRoot
-          cfg.home
-        ];
+        ReadWritePaths =
+          [
+            cfg.workspaceRoot
+            cfg.logRoot
+            cfg.home
+          ]
+          ++ lib.optional (databaseDirectory != null) databaseDirectory;
       };
       path = [
         pkgs.coreutils

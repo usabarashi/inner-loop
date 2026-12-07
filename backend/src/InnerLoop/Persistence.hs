@@ -10,6 +10,7 @@ module InnerLoop.Persistence
   , loadPersistedStore
   , persistTask
   , withMetadata
+  , deletePersistedTask
   , setBeforePublishFailure
   , setAfterCommitFailure
   , startupBlockers
@@ -421,6 +422,30 @@ withMetadata persistence storeVar transition =
                   Right () -> do
                     atomically $ modifyTVar' storeVar (publishTask task)
                     pure (Right ())
+
+deletePersistedTask :: Persistence -> TVar Store -> TaskId -> IO (Either StoreError ())
+deletePersistedTask persistence storeVar tid =
+  withMVar (persistenceLock persistence) $ \_ -> do
+    broken <- readTVarIO (persistenceBroken persistence)
+    if broken
+      then pure (Left (StorePersistenceError "metadata persistence is unavailable after an interrupted commit; restart the API"))
+      else do
+        current <- readTVarIO storeVar
+        case deleteTask tid current of
+          Left err -> pure (Left err)
+          Right _ -> do
+            result <-
+              trySync $
+                SQLite.withTransaction (persistenceConnection persistence) $
+                  SQLite.execute
+                    (persistenceConnection persistence)
+                    "DELETE FROM tasks WHERE task_id = ?"
+                    (SQLite.Only (taskIdText tid))
+            case result of
+              Left exception -> pure (Left (StorePersistenceError ("metadata persistence failed: " <> T.pack (show exception))))
+              Right () -> do
+                atomically $ modifyTVar' storeVar (\store -> either (const store) id (deleteTask tid store))
+                pure (Right ())
 
 startupBlockers :: Store -> [(TaskId, AttemptId, TaskState)]
 startupBlockers store =

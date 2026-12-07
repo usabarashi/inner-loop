@@ -24,6 +24,7 @@ module InnerLoop.Store
   , readLogEntries
   , loadTaskLogs
   , loadTaskLogsInto
+  , deleteTask
   , publishTask
   , replaceTaskMap
   ) where
@@ -98,6 +99,12 @@ getTask tid store =
 
 getTasks :: Store -> [Task]
 getTasks = Map.elems . storeTasks
+
+deleteTask :: TaskId -> Store -> Either StoreError Store
+deleteTask tid store
+  | Map.member tid (storeTasks store) =
+      Right store {storeTasks = Map.delete tid (storeTasks store), storeLogs = Map.delete tid (storeLogs store)}
+  | otherwise = Left (StoreTaskNotFound tid)
 
 publishTask :: Task -> Store -> Store
 publishTask task store = store {storeTasks = Map.insert (taskId task) task (storeTasks store)}
