@@ -217,6 +217,8 @@
               bash scripts/check-container-helper-tla.sh
               bash scripts/check-launch-recovery-tla.sh
               bash scripts/check-launch-recovery-trace.sh
+              bash scripts/check-repository-startup-tla.sh
+              bash scripts/check-repository-startup-mutations.sh
               bash scripts/check-tla-mutations.sh
               touch $out
             '';

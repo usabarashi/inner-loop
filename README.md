@@ -129,17 +129,19 @@ The flake packages the adapter as `.#packages.<system>.mcp-adapter`. The NixOS m
 
 ## Model checking
 
-`specs/TaskStateMachine.tla` models attempt states, cancellation, resume, and host-restart reconciliation. TLC runs from the devShell.
+`specs/TaskStateMachine.tla` models attempt states, cancellation, resume, and host-restart reconciliation. `specs/RepositoryStartup.tla` models checkout admission, startup registration, runner ownership transfer, and shutdown; its invariants require one cleanup owner, bounded slot accounting, and no surviving startup after shutdown. TLC runs from the devShell.
 
 ```sh
 scripts/check-tla.sh
 scripts/check-tla.sh specs/TaskStateMachine.small.cfg
 scripts/check-tla-traces.sh
 scripts/check-tla-mutations.sh
+scripts/check-repository-startup-tla.sh
+scripts/check-repository-startup-mutations.sh
 nix flake check
 ```
 
-The default configuration uses two tasks and three attempts. The small configuration uses one task and two attempts for quick iteration. The trace replay script dumps the small state graph, converts labeled action edges into JSONL, and replays them through the Haskell store and transition API; unsupported action edges are an error. The mutation script injects a direct queued-to-interrupted transition and a terminal rewrite, and verifies that TLC rejects both. `nix flake check` runs the Haskell test suite and TLA+ checks, and `.github/workflows/ci.yml` runs the Haskell tests, trace replay, and mutation checks.
+The default configuration uses two tasks and three attempts. The small configuration uses one task and two attempts for quick iteration. The trace replay script dumps the small state graph, converts labeled action edges into JSONL, and replays them through the Haskell store and transition API; unsupported action edges are an error. The mutation script injects a direct queued-to-interrupted transition and a terminal rewrite, and verifies that TLC rejects both. `nix flake check` runs the Haskell test suite and TLA+ checks, and `.github/workflows/ci.yml` runs the Haskell tests, trace replay, startup model, and mutation checks.
 
 ## Open decisions
 
