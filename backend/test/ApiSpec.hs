@@ -33,7 +33,9 @@ import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (setFileMode)
-import System.Process (callProcess)
+import System.Environment (getEnvironment)
+import System.Exit (ExitCode (..))
+import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
 import Data.Time.Clock (getCurrentTime)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
@@ -422,9 +424,9 @@ withRepositoryApi action =
     createDirectoryIfMissing True workspace
     createDirectoryIfMissing True source
     writeFile (source </> "README") "demo repository\n"
-    callProcess "git" ["-C", source, "init", "--quiet"]
-    callProcess "git" ["-C", source, "add", "README"]
-    callProcess "git" ["-C", source, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial"]
+    gitSetup ["-C", source, "init", "--quiet"]
+    gitSetup ["-C", source, "add", "README"]
+    gitSetup ["-C", source, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial"]
     writeFile piPath "#!/bin/sh\nexit 0\n"
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
@@ -443,9 +445,9 @@ withRepositoryApiBrokenLog action =
     createDirectoryIfMissing True workspace
     createDirectoryIfMissing True source
     writeFile (source </> "README") "demo repository\n"
-    callProcess "git" ["-C", source, "init", "--quiet"]
-    callProcess "git" ["-C", source, "add", "README"]
-    callProcess "git" ["-C", source, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial"]
+    gitSetup ["-C", source, "init", "--quiet"]
+    gitSetup ["-C", source, "add", "README"]
+    gitSetup ["-C", source, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial"]
     writeFile blocker "not a directory"
     writeFile piPath "#!/bin/sh\nexit 0\n"
     setFileMode piPath 0o755
@@ -633,6 +635,22 @@ groupGone pid = do
 
 shellQuote :: String -> String
 shellQuote value = "'" <> concatMap (\c -> if c == '\'' then "'\\''" else [c]) value <> "'"
+
+gitSetup :: [String] -> IO ()
+gitSetup args = do
+  environment <- filter (\(key, _) -> key `notElem` repositoryLocationVariables) <$> getEnvironment
+  (exitCode, _, err) <- readCreateProcessWithExitCode (proc "git" args) { env = Just environment } ""
+  case exitCode of
+    ExitSuccess -> pure ()
+    ExitFailure _ -> ioError (userError err)
+  where
+    repositoryLocationVariables =
+      [ "GIT_DIR"
+      , "GIT_WORK_TREE"
+      , "GIT_INDEX_FILE"
+      , "GIT_OBJECT_DIRECTORY"
+      , "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+      ]
 
 withWorker :: IO () -> (ThreadId -> MVar () -> IO a) -> IO a
 withWorker action use = bracket acquire release (\(worker, done) -> use worker done)

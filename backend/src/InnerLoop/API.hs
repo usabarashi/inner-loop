@@ -20,8 +20,9 @@ module InnerLoop.API
   , shutdownApp
   ) where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (ThreadId, killThread, myThreadId, threadDelay)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
@@ -29,8 +30,10 @@ import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
-import Control.Exception (IOException, bracket_, try)
+import Control.Exception (IOException, bracket_, finally, mask, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import Data.SOP.BasicFunctors (I (..))
 import Data.Text (Text)
@@ -183,6 +186,7 @@ data AppEnv = AppEnv
   , envAccepting :: TVar Bool
   , envIdCounter :: IORef Int
   , envRepositorySlots :: QSem
+  , envCheckouts :: TVar (Map TaskId (ThreadId, MVar ()))
   }
 
 newAppEnv :: TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
@@ -190,7 +194,8 @@ newAppEnv store runner workspaceRoot config = do
   counter <- newIORef 0
   accepting <- newTVarIO True
   repositorySlots <- newQSem 1
-  pure (AppEnv store runner workspaceRoot config accepting counter repositorySlots)
+  checkouts <- newTVarIO Map.empty
+  pure (AppEnv store runner workspaceRoot config accepting counter repositorySlots checkouts)
 
 apiApp :: AppEnv -> Application
 apiApp env = hostGuard env (bodyLimitGuard (serve (Proxy @API) (apiServer env)))
@@ -274,6 +279,15 @@ apiServer env =
 healthHandler :: Handler Health
 healthHandler = pure (Health "ok")
 
+withCheckout :: AppEnv -> TaskId -> IO a -> IO a
+withCheckout env tid action = mask $ \restore -> do
+  done <- newEmptyMVar
+  worker <- myThreadId
+  atomically $ modifyTVar' (envCheckouts env) (Map.insert tid (worker, done))
+  restore action `finally` do
+    atomically $ modifyTVar' (envCheckouts env) (Map.delete tid)
+    putMVar done ()
+
 startHandler :: AppEnv -> StartTaskRequest -> Maybe Text -> Handler StartTaskResponse
 startHandler env request clientHeader = do
   client <-
@@ -301,7 +315,7 @@ startHandler env request clientHeader = do
 
   now <- liftIO getCurrentTime
   (tid, aid) <- liftIO (newIds env)
-  prepared <- liftIO $
+  prepared <- liftIO $ withCheckout env tid $
     case startRepository request of
       Nothing ->
         prepareRepository
@@ -520,6 +534,9 @@ lastMay values = Just (last values)
 shutdownApp :: AppEnv -> IO ()
 shutdownApp env = do
   atomically $ writeTVar (envAccepting env) False
+  checkouts <- atomically $ readTVar (envCheckouts env)
+  mapM_ (killThread . fst) (Map.elems checkouts)
+  mapM_ (takeMVar . snd) (Map.elems checkouts)
   cancelAllTasks (envRunner env)
   waitForTasks (envRunner env) 100
 
