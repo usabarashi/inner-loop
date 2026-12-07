@@ -36,9 +36,9 @@ export class ApiError extends Error {
 type FetchLike = typeof fetch;
 
 export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fetch): ApiClient {
-  async function request(path: string, init: RequestInit, timeoutMessage: string): Promise<unknown> {
+  async function request(path: string, init: RequestInit, timeoutMessage: string, timeoutMs = config.apiTimeoutMs): Promise<unknown> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), config.apiTimeoutMs);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetchImpl(`${config.apiUrl}${path}`, {
         ...init,
@@ -80,6 +80,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
           body: JSON.stringify(input),
         },
         "inner-loop API request timed out; task start may have succeeded",
+        config.startTimeoutMs,
       );
       if (typeof body !== "object" || body === null || typeof (body as StartTaskResponse).task_id !== "string") {
         throw new ApiError("invalid_response", "inner-loop API returned an invalid response");

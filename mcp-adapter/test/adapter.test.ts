@@ -9,6 +9,7 @@ import { createMcpServer } from "../src/mcpServer.js";
 const config: AdapterConfig = {
   apiUrl: "http://127.0.0.1:8080",
   apiTimeoutMs: 1000,
+  startTimeoutMs: 1000,
   clientLabel: "test-client",
   host: "127.0.0.1",
   port: 8090,

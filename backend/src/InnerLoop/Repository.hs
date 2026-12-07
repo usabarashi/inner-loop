@@ -87,7 +87,7 @@ cloneInto policy root tid url = mask $ \restore -> do
             Left _ -> do
               _ <- try (terminateProcess processHandle) :: IO (Either IOException ())
               _ <- timeout 5000000 (waitForProcess processHandle)
-              pure (Left RepositoryCloneFailed)
+              cleanup target
             Right groupId -> do
               let stop = stopClone groupId processHandle
                   stopAndCleanup = do

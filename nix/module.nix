@@ -18,8 +18,14 @@ let
     || cfg.mcp.address == "[::1]";
   validRepositoryId = id: id != "." && id != ".." && builtins.match "[A-Za-z0-9._-]+" id != null;
   validRepositoryUrl = url:
+    let
+      matched = builtins.match "https://([^/?#[:space:]]+)[^[:space:]]*" url;
+      authority = if matched == null then null else builtins.head matched;
+    in
     lib.hasPrefix "https://" url
-    && builtins.match "https://[^/?#[:space:]]+[^[:space:]]*" url != null
+    && authority != null
+    && authority != "."
+    && authority != ".."
     && !(lib.hasInfix "@" url)
     && !(lib.hasInfix " " url)
     && !(lib.hasInfix "\t" url)
@@ -181,6 +187,11 @@ in
         type = lib.types.ints.positive;
         default = 10000;
         description = "HTTP API request timeout in milliseconds.";
+      };
+      startTimeoutMs = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 150000;
+        description = "start_task request timeout in milliseconds; checkout may take longer than other API calls.";
       };
       sessionTtlMs = lib.mkOption {
         type = lib.types.ints.positive;
@@ -396,6 +407,7 @@ in
         INNER_LOOP_MCP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.mcp.allowedHosts;
         INNER_LOOP_MCP_PORT = toString cfg.mcp.port;
         INNER_LOOP_API_TIMEOUT_MS = toString cfg.mcp.apiTimeoutMs;
+        INNER_LOOP_START_TIMEOUT_MS = toString cfg.mcp.startTimeoutMs;
         INNER_LOOP_MCP_SESSION_TTL_MS = toString cfg.mcp.sessionTtlMs;
         INNER_LOOP_MCP_MAX_SESSIONS = toString cfg.mcp.maxSessions;
       };

@@ -118,6 +118,7 @@ The adapter listens on `http://127.0.0.1:8090/mcp` by default. Configure it with
 - `INNER_LOOP_MCP_HOST` / `INNER_LOOP_MCP_PORT`
 - `INNER_LOOP_CLIENT_LABEL` (sent as `X-Inner-Loop-Client`)
 - `INNER_LOOP_API_TIMEOUT_MS`
+- `INNER_LOOP_START_TIMEOUT_MS` (default `150000`; `start_task` may wait for checkout)
 - `INNER_LOOP_MCP_SESSION_TTL_MS` (default `300000`)
 - `INNER_LOOP_MCP_MAX_SESSIONS` (default `100`)
 - `INNER_LOOP_MCP_ALLOWED_HOSTS` (required for non-loopback binds; comma-separated Host header values, ports are ignored)

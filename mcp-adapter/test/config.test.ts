@@ -8,6 +8,8 @@ test("loads defaults and validates the client label", () => {
   assert.equal(config.clientLabel, "mcp-adapter");
   assert.equal(config.host, "127.0.0.1");
   assert.equal(config.port, 8090);
+  assert.equal(config.apiTimeoutMs, 10000);
+  assert.equal(config.startTimeoutMs, 150000);
   assert.deepEqual(config.allowedHosts, []);
   assert.deepEqual(loadConfig({ INNER_LOOP_MCP_ALLOWED_HOSTS: "192.168.1.201:18090, mcp.example" }).allowedHosts, ["192.168.1.201", "mcp.example"]);
   assert.throws(() => loadConfig({ INNER_LOOP_MCP_ALLOWED_HOSTS: "bad\nhost" }));
@@ -23,7 +25,7 @@ test("loads defaults and validates the client label", () => {
 });
 
 test("reports an unknown start result on timeout", async () => {
-  const config = loadConfig({ INNER_LOOP_API_TIMEOUT_MS: "10" });
+  const config = loadConfig({ INNER_LOOP_API_TIMEOUT_MS: "10", INNER_LOOP_START_TIMEOUT_MS: "10" });
   const timeoutFetch = ((_url: string | URL | Request, init?: RequestInit) =>
     new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));

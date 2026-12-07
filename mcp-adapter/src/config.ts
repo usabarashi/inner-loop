@@ -1,6 +1,7 @@
 export interface AdapterConfig {
   apiUrl: string;
   apiTimeoutMs: number;
+  startTimeoutMs: number;
   clientLabel: string;
   host: string;
   port: number;
@@ -55,6 +56,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AdapterConfig 
   return {
     apiUrl,
     apiTimeoutMs: readInt("INNER_LOOP_API_TIMEOUT_MS", 10000, env),
+    startTimeoutMs: readInt("INNER_LOOP_START_TIMEOUT_MS", 150000, env),
     clientLabel,
     host,
     port: readPort("INNER_LOOP_MCP_PORT", 8090, env),
