@@ -52,6 +52,17 @@ spec = describe "metadata persistence" $ do
         startupBlockers store
           `shouldBe` [(taskId queuedTask, attemptId (currentAttempt queuedTask), Queued)]
 
+  it "treats a committed write as successful when the commit result is uncertain" $ withDatabase $ \persistence -> do
+    store <- newTVarIO emptyStore
+    setAfterCommitFailure persistence True
+    result <-
+      withMetadata persistence store $ \current ->
+        (, taskId queuedTask) <$> insertTask queuedTask current
+    result `shouldBe` Right ()
+    stored <- readTVarIO store
+    getTask (taskId queuedTask) stored `shouldBe` Right queuedTask
+    setAfterCommitFailure persistence False
+
   it "reconciles a committed write when publication is interrupted" $ withDatabase $ \persistence -> do
     store <- newTVarIO emptyStore
     setBeforePublishFailure persistence True
@@ -79,7 +90,8 @@ spec = describe "metadata persistence" $ do
     let inserted = either (error . show) id (insertTask queuedTask emptyStore)
         (_, withLog) = either (error . show) id (appendLogMessage (taskId queuedTask) t0 AgentStream InfoLevel "line" inserted)
         transitioned = either (error . show) id (applyTaskEvent t0 (taskId queuedTask) Dispatch inserted)
-        published = replaceTaskSnapshot transitioned withLog
+        transitionedTask = either (error . show) id (getTask (taskId queuedTask) transitioned)
+        published = publishTask transitionedTask withLog
     logsFor (taskId queuedTask) published `shouldBe` logsFor (taskId queuedTask) withLog
     logsFor (taskId queuedTask) published `shouldSatisfy` (\entries -> length entries == 1)
 

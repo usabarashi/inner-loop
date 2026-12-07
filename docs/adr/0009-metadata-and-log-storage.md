@@ -93,7 +93,7 @@ The refusal is a temporary safety behavior, not a chosen restart policy. It prev
 - SQLite becomes a second persistence authority alongside JSONL. The split must be explicit: metadata in SQLite, logs in JSONL.
 - A crash between a metadata commit and a log append can leave metadata ahead of logs. The API must not invent missing log entries.
 - The SQLite file is a single-process resource. Running multiple API processes against it is outside this proposal.
-- The startup refusal can require operator action after an unclean shutdown until the restart policy is confirmed.
+- The startup refusal can require operator action after an unclean shutdown until the restart policy is confirmed. This matters in deployment because the NixOS module enables SQLite by default.
 - Off-host log delivery, retention, backup, and encryption remain open.
 
 ## Open questions
@@ -102,6 +102,7 @@ The refusal is a temporary safety behavior, not a chosen restart policy. It prev
 - Does `session_id` equal `task_id`, or is a session a separate object?
 - What should startup do with non-terminal attempts: mark interrupted, fail, or resume?
 - Are logs retained indefinitely, by count, by age, or by total bytes?
+- How long are terminal task and attempt rows retained in SQLite? The current proposal has no database-side expiry, so startup load time grows with history.
 - Is off-host log delivery required for M5, or can local JSONL satisfy the current LAN scope?
 - Should the database be backed up, and where should the backup live?
 

@@ -24,7 +24,8 @@ module InnerLoop.Store
   , readLogEntries
   , loadTaskLogs
   , loadTaskLogsInto
-  , replaceTaskSnapshot
+  , publishTask
+  , replaceTaskMap
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
@@ -98,8 +99,11 @@ getTask tid store =
 getTasks :: Store -> [Task]
 getTasks = Map.elems . storeTasks
 
-replaceTaskSnapshot :: Store -> Store -> Store
-replaceTaskSnapshot source target = target {storeTasks = storeTasks source}
+publishTask :: Task -> Store -> Store
+publishTask task store = store {storeTasks = Map.insert (taskId task) task (storeTasks store)}
+
+replaceTaskMap :: Store -> Store -> Store
+replaceTaskMap source target = target {storeTasks = storeTasks source}
 
 appendLogMessage :: TaskId -> UTCTime -> LogStream -> LogLevel -> Text -> Store -> Either StoreError (LogEntry, Store)
 appendLogMessage tid timestamp stream level message store = do

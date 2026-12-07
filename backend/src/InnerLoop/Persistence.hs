@@ -11,6 +11,7 @@ module InnerLoop.Persistence
   , persistTask
   , withMetadata
   , setBeforePublishFailure
+  , setAfterCommitFailure
   , startupBlockers
   ) where
 
@@ -18,7 +19,7 @@ import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Control.Exception (SomeAsyncException, SomeException, fromException, mask, onException, throwIO, try)
-import Control.Monad (when)
+import Control.Monad (void, when)
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString.Lazy as BL
 import Data.List.NonEmpty (NonEmpty (..))
@@ -41,6 +42,7 @@ data Persistence = Persistence
   , persistenceLock :: MVar ()
   , persistenceBroken :: TVar Bool
   , persistenceBeforePublish :: IORef Bool
+  , persistenceAfterCommitFailure :: IORef Bool
   }
 
 data PersistenceError
@@ -65,7 +67,8 @@ openPersistence path = do
     lock <- newMVar ()
     broken <- newTVarIO False
     beforePublish <- newIORef False
-    pure (Persistence connection lock broken beforePublish)
+    afterCommitFailure <- newIORef False
+    pure (Persistence connection lock broken beforePublish afterCommitFailure)
   pure $ case result of
     Left exception -> Left (PersistenceOpenError (show (exception :: SomeException)))
     Right value -> Right value
@@ -275,6 +278,10 @@ setBeforePublishFailure :: Persistence -> Bool -> IO ()
 setBeforePublishFailure persistence enabled =
   writeIORef (persistenceBeforePublish persistence) enabled
 
+setAfterCommitFailure :: Persistence -> Bool -> IO ()
+setAfterCommitFailure persistence enabled =
+  writeIORef (persistenceAfterCommitFailure persistence) enabled
+
 persistTask :: Persistence -> Task -> IO (Either PersistenceError ())
 persistTask persistence task =
   withMVar (persistenceLock persistence) $ \_ -> do
@@ -308,9 +315,13 @@ persistTaskUnlocked persistence task = do
         "DELETE FROM attempts WHERE task_id = ?"
         (SQLite.Only (taskIdText (taskId task)))
       mapM_ (insertAttempt persistence (taskId task)) (zip [0 ..] (NE.toList (taskAttempts task)))
-  pure $ case result of
-    Left exception -> Left (PersistenceQueryError (show exception))
-    Right () -> Right ()
+  case result of
+    Left exception -> pure (Left (PersistenceQueryError (show exception)))
+    Right () -> do
+      injected <- readIORef (persistenceAfterCommitFailure persistence)
+      if injected
+        then pure (Left (PersistenceQueryError "injected uncertain commit"))
+        else pure (Right ())
 
 data AttemptWrite = AttemptWrite
   { writeTaskId :: Text
@@ -385,10 +396,11 @@ withMetadata persistence storeVar transition =
                       atomically $ writeTVar (persistenceBroken persistence) True
                       loaded <- loadStoreUnlocked persistence
                       case loaded of
-                        Left _ -> pure ()
+                        Left _ -> pure Nothing
                         Right store -> do
-                          atomically $ modifyTVar' storeVar (replaceTaskSnapshot store)
+                          atomically $ modifyTVar' storeVar (replaceTaskMap store)
                           atomically $ writeTVar (persistenceBroken persistence) False
+                          pure (Just (getTask (taskId task) store == Right task))
                 persisted <- restore
                   (do
                     result <- persistTaskUnlocked persistence task
@@ -399,13 +411,15 @@ withMetadata persistence storeVar transition =
                         when injected (throwIO (userError "injected failure before metadata publication"))
                         pure (Right ())
                   )
-                  `onException` reconcile
+                  `onException` void reconcile
                 case persisted of
                   Left err -> do
-                    reconcile
-                    pure (Left (StorePersistenceError (persistenceErrorText err)))
+                    reconciled <- reconcile
+                    case reconciled of
+                      Just True -> pure (Right ())
+                      _ -> pure (Left (StorePersistenceError (persistenceErrorText err)))
                   Right () -> do
-                    atomically $ modifyTVar' storeVar (replaceTaskSnapshot next)
+                    atomically $ modifyTVar' storeVar (publishTask task)
                     pure (Right ())
 
 startupBlockers :: Store -> [(TaskId, AttemptId, TaskState)]
