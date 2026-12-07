@@ -4,6 +4,7 @@ export interface AdapterConfig {
   clientLabel: string;
   host: string;
   port: number;
+  allowedHosts: string[];
   sessionTtlMs: number;
   maxSessions: number;
 }
@@ -32,12 +33,32 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AdapterConfig 
   if (clientLabel.length === 0 || [...clientLabel].length > 64 || /\p{Cc}/u.test(clientLabel)) {
     throw new Error("INNER_LOOP_CLIENT_LABEL must be 1-64 characters without control characters");
   }
+  const allowedHosts = (env.INNER_LOOP_MCP_ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+  const host = env.INNER_LOOP_MCP_HOST ?? "127.0.0.1";
+  const normalizedHosts = allowedHosts.map((value) => {
+    if (/\p{Cc}/u.test(value)) {
+      throw new Error("INNER_LOOP_MCP_ALLOWED_HOSTS must not contain control characters");
+    }
+    try {
+      return new URL(`http://${value}`).hostname;
+    } catch {
+      throw new Error(`INNER_LOOP_MCP_ALLOWED_HOSTS contains an invalid host: ${value}`);
+    }
+  });
+  const loopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(host);
+  if (!loopback && normalizedHosts.length === 0) {
+    throw new Error("INNER_LOOP_MCP_ALLOWED_HOSTS is required for a non-loopback MCP bind");
+  }
   return {
     apiUrl,
     apiTimeoutMs: readInt("INNER_LOOP_API_TIMEOUT_MS", 10000, env),
     clientLabel,
-    host: env.INNER_LOOP_MCP_HOST ?? "127.0.0.1",
+    host,
     port: readPort("INNER_LOOP_MCP_PORT", 8090, env),
+    allowedHosts: normalizedHosts,
     sessionTtlMs: readInt("INNER_LOOP_MCP_SESSION_TTL_MS", 300000, env),
     maxSessions: readInt("INNER_LOOP_MCP_MAX_SESSIONS", 100, env),
   };

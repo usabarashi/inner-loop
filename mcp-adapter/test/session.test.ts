@@ -12,6 +12,7 @@ test("limits concurrent sessions and removes expired sessions", async () => {
     clientLabel: "session-test",
     host: "127.0.0.1",
     port: 8090,
+    allowedHosts: [],
     sessionTtlMs: 50,
     maxSessions: 1,
   };

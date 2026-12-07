@@ -11,6 +11,11 @@ let
     || cfg.address == "localhost"
     || cfg.address == "::1"
     || cfg.address == "[::1]";
+  loopbackMcpHost =
+    cfg.mcp.address == "127.0.0.1"
+    || cfg.mcp.address == "localhost"
+    || cfg.mcp.address == "::1"
+    || cfg.mcp.address == "[::1]";
 in
 {
   options.services.inner-loop = {
@@ -125,6 +130,55 @@ in
       default = [ ];
       description = "Additional host:port values for the HTTP Host allowlist.";
     };
+    mcp = {
+      enable = lib.mkEnableOption "the MCP adapter";
+      package = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = "MCP adapter package providing bin/inner-loop-mcp-adapter.";
+      };
+      address = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1";
+        description = "Address for the MCP adapter. A non-loopback binding accepts unauthenticated task submission unless a separate authentication layer is used.";
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 8090;
+        description = "TCP port for the MCP adapter.";
+      };
+      allowedHosts = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Allowed Host header values for DNS rebinding protection when the MCP adapter listens on a non-loopback address.";
+      };
+      apiUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "http://127.0.0.1:${toString cfg.port}";
+        description = "HTTP API base URL used by the MCP adapter.";
+      };
+      clientLabel = lib.mkOption {
+        type = lib.types.str;
+        default = "mcp-adapter";
+        description = "Self-declared client label sent to the HTTP API.";
+      };
+      apiTimeoutMs = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 10000;
+        description = "HTTP API request timeout in milliseconds.";
+      };
+      sessionTtlMs = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 300000;
+        description = "Idle MCP session lifetime in milliseconds.";
+      };
+      maxSessions = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 100;
+        description = "Maximum concurrent MCP sessions.";
+      };
+    };
+
     containerHelper = {
       enable = lib.mkEnableOption "the root container helper";
       socketPath = lib.mkOption {
@@ -164,6 +218,20 @@ in
       {
         assertion = loopbackHost || cfg.allowedHosts != [ ];
         message = "A non-loopback API address requires services.inner-loop.allowedHosts.";
+      }
+      {
+        assertion = !cfg.mcp.enable || cfg.mcp.package != null;
+        message = "services.inner-loop.mcp.package is required when the MCP adapter is enabled.";
+      }
+      {
+        assertion =
+          !cfg.mcp.enable
+          || loopbackMcpHost
+          || (
+            cfg.mcp.allowedHosts != [ ]
+            && builtins.all (host: lib.trim host != "" && !(lib.hasInfix "," host)) cfg.mcp.allowedHosts
+          );
+        message = "A non-loopback services.inner-loop.mcp.address requires services.inner-loop.mcp.allowedHosts.";
       }
       {
         assertion = !cfg.containerHelper.enable || cfg.containerHelper.rootfs != null;
@@ -252,7 +320,6 @@ in
     systemd.services.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
       description = "inner-loop root container helper";
       after = [ "systemd-tmpfiles-setup.service" ];
-      # nspawn sets up mounts and namespaces; validate any systemd sandboxing changes in a Linux VM.
       serviceConfig = {
         ExecStart = pkgs.writeShellScript "inner-loop-container-helper" ''
           set -euo pipefail
@@ -282,6 +349,33 @@ in
         INNER_LOOP_HELPER_MODEL = cfg.model;
         INNER_LOOP_HELPER_STORE = cfg.containerHelper.store;
         INNER_LOOP_HELPER_TIMEOUT_SECONDS = toString cfg.containerHelper.timeoutSeconds;
+      };
+    };
+
+    systemd.services.inner-loop-mcp = lib.mkIf cfg.mcp.enable {
+      description = "inner-loop MCP adapter";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "inner-loop.service" ];
+      wants = [ "inner-loop.service" ];
+      serviceConfig = {
+        ExecStart = "${cfg.mcp.package}/bin/inner-loop-mcp-adapter";
+        User = cfg.user;
+        Group = cfg.group;
+        Restart = "on-failure";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = true;
+        ProtectSystem = "strict";
+      };
+      environment = {
+        INNER_LOOP_API_URL = cfg.mcp.apiUrl;
+        INNER_LOOP_CLIENT_LABEL = cfg.mcp.clientLabel;
+        INNER_LOOP_MCP_HOST = cfg.mcp.address;
+        INNER_LOOP_MCP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.mcp.allowedHosts;
+        INNER_LOOP_MCP_PORT = toString cfg.mcp.port;
+        INNER_LOOP_API_TIMEOUT_MS = toString cfg.mcp.apiTimeoutMs;
+        INNER_LOOP_MCP_SESSION_TTL_MS = toString cfg.mcp.sessionTtlMs;
+        INNER_LOOP_MCP_MAX_SESSIONS = toString cfg.mcp.maxSessions;
       };
     };
 

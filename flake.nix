@@ -41,11 +41,13 @@
         {
           default = haskellPackage pkgs;
           inner-loop-api = haskellPackage pkgs;
+          mcp-adapter = import ./nix/mcp-adapter.nix { inherit pkgs; };
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           nixos-test = import ./nix/tests/module.nix {
             inherit pkgs;
             package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+            mcpPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.mcp-adapter;
           };
           container-test = import ./nix/tests/container.nix {
             inherit pkgs;
@@ -96,6 +98,7 @@
             git
             jq
             nodejs_22
+            prefetch-npm-deps
             sqlite
             tlaplus
             zlib
@@ -139,6 +142,12 @@
                     enable = true;
                     rootfs = "/tmp/rootfs";
                   };
+                  mcp = {
+                    enable = true;
+                    package = pkgs.hello;
+                    address = "0.0.0.0";
+                    allowedHosts = [ "inner-loop.test" ];
+                  };
                 };
               };
               assertions = extra: (nixpkgs.lib.nixosSystem {
@@ -156,19 +165,35 @@
                       "services.inner-loop.containerHelper.workspaceRoot must not be equal to or under a user-writable directory."
                       entry.message)
                   (builtins.filter (entry: !entry.assertion) (assertions extra));
-              safe = !(workspaceFailure { });
-              rejects = extra: workspaceFailure extra;
+              mcpFailure = extra:
+                builtins.any
+                  (entry:
+                    nixpkgs.lib.hasPrefix
+                      "A non-loopback services.inner-loop.mcp.address requires services.inner-loop.mcp.allowedHosts."
+                      entry.message)
+                  (builtins.filter (entry: !entry.assertion) (assertions extra));
+              rejectsWorkspace = extra: workspaceFailure extra;
+              rejectsMcp = hosts: mcpFailure {
+                services.inner-loop.mcp.allowedHosts = nixpkgs.lib.mkForce hosts;
+              };
+              safe = !(workspaceFailure { }) && !(mcpFailure { });
             in
             if
               safe
-              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home"; }
-              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-workspace"; }
-              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-logs"; }
-              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home/child"; }
-              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv//inner-loop-home/./child"; }
-              && rejects { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home/../other"; }
-              && rejects { services.inner-loop.home = nixpkgs.lib.mkForce "/"; }
+              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home"; }
+              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-workspace"; }
+              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-logs"; }
+              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home/child"; }
+              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv//inner-loop-home/./child"; }
+              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home/../other"; }
+              && rejectsWorkspace { services.inner-loop.home = nixpkgs.lib.mkForce "/"; }
               && !(workspaceFailure { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home-other"; })
+              && rejectsMcp [ ]
+              && rejectsMcp [ "" ]
+              && rejectsMcp [ "   " ]
+              && rejectsMcp [ " , " ]
+              && rejectsMcp [ "a,b" ]
+              && !(rejectsMcp [ "inner-loop.test" ])
             then
               pkgs.runCommand "inner-loop-module-eval" { } "touch $out"
             else

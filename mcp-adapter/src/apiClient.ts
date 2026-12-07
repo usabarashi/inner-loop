@@ -56,7 +56,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
           if (typeof body.error?.code === "string") code = body.error.code;
           if (typeof body.error?.message === "string") message = body.error.message;
         } catch {
-          // The API may return a non-JSON error body.
+          // Non-JSON error bodies fall back to the default API error.
         }
         throw new ApiError(code, message, response.status);
       }

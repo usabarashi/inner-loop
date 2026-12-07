@@ -20,7 +20,10 @@ function sessionIdOf(request: { headers: Record<string, string | string[] | unde
 }
 
 export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express {
-  const app = createMcpExpressApp({ host: config.host });
+  const app = createMcpExpressApp({
+    host: config.host,
+    ...(config.allowedHosts.length > 0 ? { allowedHosts: config.allowedHosts } : {}),
+  });
   const sessions = new Map<string, Session>();
   let pendingSessions = 0;
 
@@ -91,7 +94,7 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
         try {
           await server.close();
         } catch {
-          // Preserve the original failure while still responding.
+          // Preserve the original transport failure.
         }
       }
     } finally {

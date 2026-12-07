@@ -255,7 +255,6 @@ waitInactive client path remaining = do
       Nothing -> pure False
     Left _ -> pure False
 
--- Kept for parsing the legacy systemctl show format used by recorded tests.
 parseUnitShow :: String -> Either String UnitSnapshot
 parseUnitShow output = do
   generation <- maybe (Left "missing INNER_LOOP_GENERATION") Right (generationValue fields)
