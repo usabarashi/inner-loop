@@ -192,6 +192,7 @@
               && rejectsMcp [ "" ]
               && rejectsMcp [ "   " ]
               && rejectsMcp [ " , " ]
+              && rejectsMcp [ "a,b" ]
               && !(rejectsMcp [ "inner-loop.test" ])
             then
               pkgs.runCommand "inner-loop-module-eval" { } "touch $out"

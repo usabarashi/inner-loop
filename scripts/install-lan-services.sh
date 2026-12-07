@@ -22,6 +22,32 @@ validate_port() {
   [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
 
+validate_ipv4() {
+  local ip="$1" a b c d octet
+  local IFS=.
+  read -r a b c d <<< "$ip" || return 1
+  for octet in "$a" "$b" "$c" "$d"; do
+    case "$octet" in
+      '' | *[!0-9]*) return 1 ;;
+    esac
+    [ "$octet" -le 255 ] || return 1
+  done
+}
+
+validate_cidr() {
+  local prefix
+  case "$1" in
+    */*) ;;
+    *) return 1 ;;
+  esac
+  prefix="${1#*/}"
+  case "$prefix" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  [ "$prefix" -le 32 ] || return 1
+  validate_ipv4 "${1%/*}"
+}
+
 if ! validate_port "$api_port"; then
   echo "API_PORT must be an integer between 1 and 65535." >&2
   exit 1
@@ -30,6 +56,13 @@ if ! validate_port "$mcp_port"; then
   echo "MCP_PORT must be an integer between 1 and 65535." >&2
   exit 1
 fi
+if [ -n "$client_cidr" ] && ! validate_cidr "$client_cidr"; then
+  echo "CLIENT_CIDR must be an IPv4 address with a /0-/32 prefix." >&2
+  exit 1
+fi
+case "$client_cidr" in
+  */0) echo "warning: CLIENT_CIDR=$client_cidr allows every IPv4 source." >&2 ;;
+esac
 
 services_stopped() {
   for unit in inner-loop-api-lan.service inner-loop-mcp-lan.service; do
@@ -56,12 +89,16 @@ clear_firewall() {
   iptables -X "$chain" 2>/dev/null || true
 }
 
-clear_direct_rules() {
-  while IFS= read -r rule; do
-    [ -n "$rule" ] || continue
-    # shellcheck disable=SC2086
-    iptables -D nixos-fw ${rule#-A nixos-fw }
-  done < <(iptables -S nixos-fw | grep -F -- "--dport $mcp_port -j nixos-fw-accept" || true)
+check_direct_rules() {
+  local rules
+  rules="$(iptables -S nixos-fw)" || return 1
+  rules="$(printf '%s\n' "$rules" | grep -F -- "--dport $mcp_port -j nixos-fw-accept" || true)"
+  if [ -n "$rules" ]; then
+    echo "refusing to modify host firewall rules for MCP port $mcp_port:" >&2
+    printf '%s\n' "$rules" >&2
+    echo "Remove the rule from the host firewall configuration, or remove it manually, then rerun." >&2
+    return 1
+  fi
 }
 
 setup_firewall() {
@@ -74,11 +111,13 @@ setup_firewall() {
 }
 
 if [ "${1:-}" = "--cleanup" ]; then
+  if ! check_direct_rules; then
+    exit 1
+  fi
   if ! stop_services; then
     echo "refusing to remove firewall rules while an inner-loop LAN unit is not confirmed stopped" >&2
     exit 1
   fi
-  clear_direct_rules
   clear_firewall
   rm -rf "$state"
   rm -rf "/var/lib/private/inner-loop-lan"
@@ -101,9 +140,18 @@ if ! printf '%s' "$allowed_hosts" | grep -q '[^,[:space:]]'; then
   echo "Set it to the server hostname or IP used by MCP clients." >&2
   exit 1
 fi
+first_host=""
+IFS=, read -ra host_values <<< "$allowed_hosts"
+for host in "${host_values[@]}"; do
+  host="${host//[[:space:]]/}"
+  if [ -n "$host" ]; then
+    first_host="$host"
+    break
+  fi
+done
 
-if [ -d "$state" ] && [ ! -L "$state" ]; then
-  rm -rf "$state"
+if ! check_direct_rules; then
+  exit 1
 fi
 
 if ! stop_services; then
@@ -111,7 +159,9 @@ if ! stop_services; then
   exit 1
 fi
 
-clear_direct_rules
+if [ -d "$state" ] && [ ! -L "$state" ]; then
+  rm -rf "$state"
+fi
 
 if ! setup_firewall; then
   echo "failed to install the LAN firewall rules" >&2
@@ -153,10 +203,15 @@ start_services() {
     --setenv=INNER_LOOP_CLIENT_LABEL=lan-mcp \
     "$mcp/bin/inner-loop-mcp-adapter" || return 1
 
-  sleep 2
-  for unit in inner-loop-api-lan.service inner-loop-mcp-lan.service; do
-    systemctl is-active --quiet "$unit" || return 1
+  local attempt
+  for attempt in {1..20}; do
+    if curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:$api_port/healthz" >/dev/null 2>&1 \
+      && curl -fsS --connect-timeout 1 --max-time 2 -H "Host: $first_host" "http://127.0.0.1:$mcp_port/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
   done
+  return 1
 }
 
 if ! start_services; then

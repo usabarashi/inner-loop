@@ -93,7 +93,9 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
       } finally {
         try {
           await server.close();
-        } catch {}
+        } catch {
+          // Preserve the original transport failure.
+        }
       }
     } finally {
       pendingSessions -= 1;

@@ -11,6 +11,9 @@ test("loads defaults and validates the client label", () => {
   assert.deepEqual(config.allowedHosts, []);
   assert.deepEqual(loadConfig({ INNER_LOOP_MCP_ALLOWED_HOSTS: "192.168.1.201:18090, mcp.example" }).allowedHosts, ["192.168.1.201", "mcp.example"]);
   assert.throws(() => loadConfig({ INNER_LOOP_MCP_ALLOWED_HOSTS: "bad\nhost" }));
+  assert.throws(() => loadConfig({ INNER_LOOP_MCP_HOST: "0.0.0.0" }));
+  assert.throws(() => loadConfig({ INNER_LOOP_MCP_HOST: "0.0.0.0", INNER_LOOP_MCP_ALLOWED_HOSTS: " , " }));
+  assert.deepEqual(loadConfig({ INNER_LOOP_MCP_HOST: "0.0.0.0", INNER_LOOP_MCP_ALLOWED_HOSTS: "inner-loop.test" }).allowedHosts, ["inner-loop.test"]);
   assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "x".repeat(65) }));
   assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "bad\nlabel" }));
   assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "" }));

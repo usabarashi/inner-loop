@@ -55,7 +55,9 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
           const body = (await response.json()) as { error?: { code?: unknown; message?: unknown } };
           if (typeof body.error?.code === "string") code = body.error.code;
           if (typeof body.error?.message === "string") message = body.error.message;
-        } catch {}
+        } catch {
+          // Non-JSON error bodies fall back to the default API error.
+        }
         throw new ApiError(code, message, response.status);
       }
       return await response.json();

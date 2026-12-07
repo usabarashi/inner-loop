@@ -42,7 +42,7 @@ nix build --no-link .#packages.x86_64-linux.mcp-adapter
 
 ## 2. Install services
 
-The installer creates transient systemd units with `DynamicUser`, so no host user or writable checkout is required. The units disappear on reboot; rerun the installer after a reboot. It uses a fake Pi by default; override `PI_PATH` for a real executable.
+The installer creates transient systemd units with `DynamicUser`, so no host user or writable checkout is required. The units disappear on reboot; rerun the installer after a reboot. `PI_PATH` defaults to `/opt/inner-loop/bin/pi`; the installer stops if that path is not executable. Override it for a real Pi or create the fake Pi below.
 
 On the server:
 
@@ -66,7 +66,9 @@ chmod 755 /opt/inner-loop/bin/pi
 
 `MCP_ALLOWED_HOSTS` is required for the non-loopback bind and enables Host-header validation. It accepts hostnames or IPs, optionally with a port; ports are stripped before matching. Set it to the address clients use in the MCP URL, not the client address.
 
-The installer owns an `INNER_LOOP_LAN` iptables chain. Reinstalling flushes that chain, so changing `CLIENT_CIDR` removes the previous client instead of accumulating rules. Without `CLIENT_CIDR`, the chain has no accept rule and the port stays closed. The chain is runtime state; a reboot or firewall rebuild removes it, and the installer must be rerun. Add the source and port to the host firewall configuration for persistence.
+The installer refuses to run if the host firewall already has a direct accept rule for the MCP port; it does not remove rules it does not own. Remove such a rule from the host configuration or manually before rerunning.
+
+The installer owns an `INNER_LOOP_LAN` iptables chain. Reinstalling flushes that chain, so changing `CLIENT_CIDR` removes the previous client instead of accumulating rules. Without `CLIENT_CIDR`, the chain has no accept rule and the port stays closed. The chain is runtime state; a reboot or firewall rebuild removes it, and the installer must be rerun. For persistence, manage the port in the host firewall configuration and run the services there instead; this installer refuses while a direct host rule exists.
 
 The MCP port is unauthenticated. Allow only the intended client address. Cleanup refuses to remove the firewall chain if either unit remains active. Remove all installer-owned rules and services with:
 
