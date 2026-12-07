@@ -124,9 +124,9 @@ spec = describe "HTTP API" $ do
         Just () -> pure ()
 
   it "observes checkout serialization and slot release with a timing probe" $ withSlowRepositoryApi 30000000 $ \env readyPath ->
-    withWorker (void (startTask env (object ["prompt" .= ("first" :: Text), "repository" .= ("slow" :: Text)]))) $ \first firstDone ->
+    withWorker (void (startTask env (object ["prompt" .= ("first" :: Text), "repository" .= ("slow" :: Text)]))) $ \first firstDone -> do
+      _ <- waitForPid readyPath
       withWorker (void (startTask env (object ["prompt" .= ("second" :: Text), "repository" .= ("slow" :: Text)]))) $ \second secondDone -> do
-        _ <- waitForPid readyPath
         threadDelay 500000
         during <- lines <$> readFile readyPath
         length during `shouldBe` 1

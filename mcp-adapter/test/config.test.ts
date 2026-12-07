@@ -21,6 +21,8 @@ test("loads defaults and validates the client label", () => {
   assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "" }));
   assert.throws(() => loadConfig({ INNER_LOOP_MCP_PORT: "0" }));
   assert.throws(() => loadConfig({ INNER_LOOP_MCP_PORT: "65536" }));
+  assert.throws(() => loadConfig({ INNER_LOOP_API_TIMEOUT_MS: "2147483648" }));
+  assert.throws(() => loadConfig({ INNER_LOOP_START_TIMEOUT_MS: "2147483648" }));
   assert.equal(loadConfig({ INNER_LOOP_MCP_PORT: "65535" }).port, 65535);
 });
 

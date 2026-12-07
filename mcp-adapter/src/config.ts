@@ -17,6 +17,9 @@ function readInt(name: string, fallback: number, env: NodeJS.ProcessEnv): number
   if (!Number.isInteger(value) || value <= 0) {
     throw new Error(`${name} must be a positive integer`);
   }
+  if (value > 2147483647) {
+    throw new Error(`${name} must not exceed 2147483647`);
+  }
   return value;
 }
 
