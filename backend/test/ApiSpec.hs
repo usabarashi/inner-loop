@@ -2,29 +2,43 @@
 
 module Main (main) where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
+import Control.Monad (void)
+import Control.Exception (IOException, bracket, finally, try)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
 import Data.Aeson.Key (fromText)
 import Data.Aeson.Types (Result (..), fromJSON)
+import qualified Data.Map.Strict as Map
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
+import GHC.Clock (getMonotonicTime)
+import System.IO.Error (isDoesNotExistError)
+import System.Posix.Signals (nullSignal, signalProcess)
+import System.Posix.Types (CPid)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API
+import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner
 import InnerLoop.Store (appendLogMessage, emptyStore, getTasks, logsFor)
 import InnerLoop.Types
 import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, status500, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (setFileMode)
+import System.Environment (getEnvironment)
+import System.Exit (ExitCode (..))
+import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
 import Data.Time.Clock (getCurrentTime)
+import System.Timeout (timeout)
+import Text.Read (readMaybe)
 import Test.Hspec
 
 main :: IO ()
@@ -52,6 +66,102 @@ spec = describe "HTTP API" $ do
     simpleStatus response `shouldBe` badRequest400
     errorBody <- decodeBody response
     errorCode errorBody `shouldBe` "invalid_request"
+
+  it "rejects both repository modes" $ withApi $ \env -> do
+    response <-
+      startTask env
+        (object ["prompt" .= ("hello" :: Text), "repository" .= ("demo" :: Text), "research_repository" .= ("https://github.com/example/repo" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "invalid_request"
+
+  it "rejects read-only research on the local runner" $ withApi $ \env -> do
+    response <-
+      startTask env
+        (object ["prompt" .= ("hello" :: Text), "research_repository" .= ("https://github.com/example/repo" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "research_repository_unavailable"
+
+  it "rejects repository checkout when disabled" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("demo" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "repository_unavailable"
+
+  it "rejects a repository outside the allowlist" $ withRepositoryApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("missing" :: Text)])
+    simpleStatus response `shouldBe` badRequest400
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "repository_not_allowed"
+
+  it "checks out an allowed repository" $ withRepositoryApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("demo" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    state <- waitForTerminal env tid
+    state `shouldBe` "succeeded"
+    exists <- doesFileExist (envWorkspaceRoot env </> T.unpack (taskIdText tid) </> "README")
+    exists `shouldBe` True
+
+  it "fails closed and removes the checkout when clone times out" $ withSlowRepositoryApi 100000 $ \env _ -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("slow" :: Text)])
+    simpleStatus response `shouldBe` status500
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "repository_clone_failed"
+    entries <- listDirectory (envWorkspaceRoot env)
+    entries `shouldBe` []
+
+  it "stops a checkout when the request is cancelled" $ withSlowRepositoryApi 30000000 $ \env readyPath ->
+    withWorker (void (startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("slow" :: Text)]))) $ \worker done -> do
+      pid <- waitForPid readyPath
+      deadline <- (+ 20) <$> getMonotonicTime
+      cancelWorker worker done
+      now <- getMonotonicTime
+      let remainingMicros = max 0 (round ((deadline - now) * 1000000))
+      cleaned <- timeout remainingMicros (waitForCancelled (envWorkspaceRoot env) (fromIntegral pid) deadline)
+      case cleaned of
+        Nothing -> expectationFailure "cancellation cleanup did not complete before the deadline"
+        Just () -> pure ()
+
+  it "observes checkout serialization and slot release with a timing probe" $ withSlowRepositoryApi 30000000 $ \env readyPath ->
+    withWorker (void (startTask env (object ["prompt" .= ("first" :: Text), "repository" .= ("slow" :: Text)]))) $ \first firstDone -> do
+      _ <- waitForPid readyPath
+      withWorker (void (startTask env (object ["prompt" .= ("second" :: Text), "repository" .= ("slow" :: Text)]))) $ \second secondDone -> do
+        threadDelay 500000
+        during <- lines <$> readFile readyPath
+        length during `shouldBe` 1
+        cancelWorker first firstDone
+        waitForLines readyPath 2
+        cancelWorker second secondDone
+
+  it "removes the checkout when task log setup fails" $ withRepositoryApiBrokenLog $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("demo" :: Text)])
+    simpleStatus response `shouldBe` status500
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "internal_error"
+    entries <- listDirectory (envWorkspaceRoot env)
+    entries `shouldBe` []
+    tasks <- getTasks <$> readTVarIO (envStore env)
+    length tasks `shouldBe` 1
+
+  it "rolls back an inserted task when shutdown arrives before launch" $ do
+    ready <- newEmptyMVar
+    release <- newEmptyMVar
+    withRepositoryApiHook (\tid -> putMVar ready tid >> takeMVar release) $ \env ->
+      withWorker (void (startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("demo" :: Text)]))) $ \_ _ -> do
+        maybeTid <- timeout 5000000 (takeMVar ready)
+        tid <- case maybeTid of
+          Nothing -> expectationFailure "startup hook was not reached" >> fail "unreachable"
+          Just value -> pure value
+        stopped <- timeout 20000000 (shutdownApp env)
+        case stopped of
+          Nothing -> expectationFailure "shutdown did not complete within 20s"
+          Just () -> pure ()
+        status <- getTaskStatus env tid
+        let taskState = case status of { Object objectValue -> textField "state" objectValue; _ -> Nothing }
+        taskState `shouldBe` Just "failed"
+        entries <- listDirectory (envWorkspaceRoot env)
+        entries `shouldBe` []
 
   it "rejects a non-positive timeout" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (-1 :: Int)]])
@@ -312,7 +422,10 @@ spec = describe "HTTP API" $ do
     state `shouldBe` "cancelled"
 
 withApi :: (AppEnv -> IO a) -> IO a
-withApi action =
+withApi = withApiWithHook (\_ -> pure ())
+
+withApiWithHook :: (TaskId -> IO ()) -> (AppEnv -> IO a) -> IO a
+withApiWithHook beforeLaunch action =
   withSystemTempDirectory "inner-loop-api" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
@@ -321,8 +434,73 @@ withApi action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [])
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    action env { envBeforeLaunch = beforeLaunch }
+
+withRepositoryApi :: (AppEnv -> IO a) -> IO a
+withRepositoryApi = withRepositoryApiHook (\_ -> pure ())
+
+withRepositoryApiHook :: (TaskId -> IO ()) -> (AppEnv -> IO a) -> IO a
+withRepositoryApiHook beforeLaunch action =
+  withSystemTempDirectory "inner-loop-api-repository" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+        source = directory </> "source"
+    createDirectoryIfMissing True workspace
+    createDirectoryIfMissing True source
+    writeFile (source </> "README") "demo repository\n"
+    gitSetup ["-C", source, "init", "--quiet"]
+    gitSetup ["-C", source, "add", "README"]
+    gitSetup ["-C", source, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial"]
+    writeFile piPath "#!/bin/sh\nexit 0\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
+    let policy = RepositoryPolicy True True 120000000 "git" [] (Map.singleton "demo" (T.pack ("file://" <> source)))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
+    action env { envBeforeLaunch = beforeLaunch }
+
+withRepositoryApiBrokenLog :: (AppEnv -> IO a) -> IO a
+withRepositoryApiBrokenLog action =
+  withSystemTempDirectory "inner-loop-api-broken-repository-log" $ \directory -> do
+    let workspace = directory </> "workspace"
+        source = directory </> "source"
+        blocker = directory </> "blocker"
+        piPath = directory </> "pi"
+    createDirectoryIfMissing True workspace
+    createDirectoryIfMissing True source
+    writeFile (source </> "README") "demo repository\n"
+    gitSetup ["-C", source, "init", "--quiet"]
+    gitSetup ["-C", source, "add", "README"]
+    gitSetup ["-C", source, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial"]
+    writeFile blocker "not a directory"
+    writeFile piPath "#!/bin/sh\nexit 0\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
+    let policy = RepositoryPolicy True True 120000000 "git" [] (Map.singleton "demo" (T.pack ("file://" <> source)))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
     action env
+
+withSlowRepositoryApi :: Int -> (AppEnv -> FilePath -> IO a) -> IO a
+withSlowRepositoryApi timeoutMicros action =
+  withSystemTempDirectory "inner-loop-api-slow-repository" $ \directory -> do
+    let workspace = directory </> "workspace"
+        fakeBin = directory </> "bin"
+        fakeGit = fakeBin </> "git"
+        readyPath = directory </> "git-ready"
+    createDirectoryIfMissing True workspace
+    createDirectoryIfMissing True fakeBin
+    writeFile fakeGit ("#!/bin/sh\ntrap '' TERM\necho $$ >> " <> shellQuote readyPath <> "\nsleep 30\n")
+    setFileMode fakeGit 0o755
+    store <- newTVarIO emptyStore
+    let piPath = directory </> "pi"
+    writeFile piPath "#!/bin/sh\nexit 0\n"
+    setFileMode piPath 0o755
+    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
+    let policy = RepositoryPolicy True True timeoutMicros "/bin/sh" [fakeGit] (Map.singleton "slow" "https://example.com/repo")
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
+    action env readyPath
 
 withApiAtLogRoot :: (AppEnv -> IO a) -> IO a
 withApiAtLogRoot action =
@@ -336,7 +514,7 @@ withApiAtLogRoot action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [])
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
     action env
 
 startTask :: AppEnv -> Value -> IO SResponse
@@ -460,6 +638,80 @@ collectLogPages env tid since limit accumulated = go (100 :: Int) since accumula
         [] -> pure entries
         [entry] -> go (attempts - 1) (logsNextCursor page) (entries <> [entry])
         _ -> expectationFailure "expected one log entry per page" >> pure entries
+
+waitForCancelled :: FilePath -> CPid -> Double -> IO ()
+waitForCancelled workspace pid deadline = do
+  entries <- listDirectory workspace
+  gone <- groupGone pid
+  now <- getMonotonicTime
+  if now >= deadline
+    then expectationFailure ("cancel deadline elapsed: entries=" <> show entries <> " groupGone=" <> show gone)
+    else
+      if null entries && gone
+        then pure ()
+        else threadDelay 100000 >> waitForCancelled workspace pid deadline
+
+groupGone :: CPid -> IO Bool
+groupGone pid = do
+  state <- try (signalProcess nullSignal (negate pid)) :: IO (Either IOException ())
+  pure $ case state of
+    Left err -> isDoesNotExistError err
+    Right () -> False
+
+shellQuote :: String -> String
+shellQuote value = "'" <> concatMap (\c -> if c == '\'' then "'\\''" else [c]) value <> "'"
+
+gitSetup :: [String] -> IO ()
+gitSetup args = do
+  environment <- filter (\(key, _) -> key `notElem` repositoryLocationVariables) <$> getEnvironment
+  (exitCode, _, err) <- readCreateProcessWithExitCode (proc "git" args) { env = Just environment } ""
+  case exitCode of
+    ExitSuccess -> pure ()
+    ExitFailure _ -> ioError (userError err)
+  where
+    repositoryLocationVariables =
+      [ "GIT_DIR"
+      , "GIT_WORK_TREE"
+      , "GIT_INDEX_FILE"
+      , "GIT_OBJECT_DIRECTORY"
+      , "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+      ]
+
+withWorker :: IO () -> (ThreadId -> MVar () -> IO a) -> IO a
+withWorker action use = bracket acquire release (\(worker, done) -> use worker done)
+  where
+    acquire = do
+      done <- newEmptyMVar
+      worker <- forkIO (action `finally` putMVar done ())
+      pure (worker, done)
+    release (worker, _) = void (timeout 5000000 (killThread worker))
+
+cancelWorker :: ThreadId -> MVar () -> IO ()
+cancelWorker worker done = do
+  result <- timeout 20000000 (killThread worker >> readMVar done)
+  case result of
+    Nothing -> expectationFailure "worker cancellation did not complete within 20s"
+    Just () -> pure ()
+
+waitForLines :: FilePath -> Int -> IO ()
+waitForLines path expected = go (600 :: Int)
+  where
+    go 0 = expectationFailure ("expected " <> show expected <> " checkout starts")
+    go attempts = do
+      exists <- doesFileExist path
+      count <- if exists then length . lines <$> readFile path else pure 0
+      if count >= expected then pure () else threadDelay 100000 >> go (attempts - 1)
+
+waitForPid :: FilePath -> IO Int
+waitForPid path = go (600 :: Int)
+  where
+    go 0 = expectationFailure ("ready PID was not readable: " <> path) >> pure 0
+    go attempts = do
+      exists <- doesFileExist path
+      value <- if exists then readMaybe <$> readFile path else pure Nothing
+      case value of
+        Just pid -> pure pid
+        Nothing -> threadDelay 50000 >> go (attempts - 1)
 
 waitForFile :: FilePath -> IO ()
 waitForFile path = go (100 :: Int)

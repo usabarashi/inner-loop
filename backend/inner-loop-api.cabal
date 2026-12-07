@@ -18,6 +18,7 @@ library
       InnerLoop.Container.Unit
       InnerLoop.StateMachine
       InnerLoop.Store
+      InnerLoop.Repository
       InnerLoop.Runner
       InnerLoop.API
   build-depends:
@@ -89,11 +90,13 @@ test-suite api-spec
       base
     , aeson
     , bytestring
+    , containers
     , directory
     , filepath
     , hspec
     , http-types
     , inner-loop-api
+    , process
     , stm
     , temporary
     , text

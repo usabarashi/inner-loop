@@ -16,6 +16,25 @@ let
     || cfg.mcp.address == "localhost"
     || cfg.mcp.address == "::1"
     || cfg.mcp.address == "[::1]";
+  validRepositoryId = id: id != "." && id != ".." && builtins.match "[A-Za-z0-9._-]+" id != null;
+  validRepositoryUrl = url:
+    let
+      matched = builtins.match "https://([^:/?#[:space:]]+)(:[0-9]+)?([/?#][^[:space:]]*)?" url;
+      authority = if matched == null then null else builtins.head matched;
+      portGroup = if matched == null then null else builtins.elemAt matched 1;
+      port = if portGroup == null then 443 else builtins.fromJSON (builtins.substring 1 (builtins.stringLength portGroup - 1) portGroup);
+    in
+    lib.hasPrefix "https://" url
+    && authority != null
+    && authority != "."
+    && authority != ".."
+    && port > 0
+    && port <= 65535
+    && !(lib.hasInfix "@" url)
+    && !(lib.hasInfix " " url)
+    && !(lib.hasInfix "\t" url)
+    && !(lib.hasInfix "\n" url)
+    && !(lib.hasInfix "\r" url);
 in
 {
   options.services.inner-loop = {
@@ -66,6 +85,12 @@ in
       type = lib.types.path;
       default = "/var/lib/inner-loop/logs";
       description = "Root for per-task JSONL logs.";
+    };
+
+    writeRepositories = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Allowlisted write repositories keyed by the task-facing repository ID. Values must be HTTPS clone URLs. Checkout is implemented only for the local runner; the nspawn runner rejects repository requests.";
     };
 
     piPath = lib.mkOption {
@@ -167,6 +192,11 @@ in
         default = 10000;
         description = "HTTP API request timeout in milliseconds.";
       };
+      startTimeoutMs = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 180000;
+        description = "start_task request timeout in milliseconds; checkout may take longer than other API calls.";
+      };
       sessionTtlMs = lib.mkOption {
         type = lib.types.ints.positive;
         default = 300000;
@@ -236,6 +266,13 @@ in
       {
         assertion = !cfg.containerHelper.enable || cfg.containerHelper.rootfs != null;
         message = "services.inner-loop.containerHelper.rootfs is required when the helper is enabled.";
+      }
+      {
+        assertion =
+          builtins.all
+            (id: validRepositoryId id && validRepositoryUrl cfg.writeRepositories.${id})
+            (lib.attrNames cfg.writeRepositories);
+        message = "services.inner-loop.writeRepositories keys must match [A-Za-z0-9._-]+ (not . or ..) and values must be HTTPS URLs without userinfo.";
       }
       {
         assertion = !cfg.containerHelper.enable || lib.hasPrefix "/" cfg.piPath;
@@ -374,6 +411,7 @@ in
         INNER_LOOP_MCP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.mcp.allowedHosts;
         INNER_LOOP_MCP_PORT = toString cfg.mcp.port;
         INNER_LOOP_API_TIMEOUT_MS = toString cfg.mcp.apiTimeoutMs;
+        INNER_LOOP_START_TIMEOUT_MS = toString cfg.mcp.startTimeoutMs;
         INNER_LOOP_MCP_SESSION_TTL_MS = toString cfg.mcp.sessionTtlMs;
         INNER_LOOP_MCP_MAX_SESSIONS = toString cfg.mcp.maxSessions;
       };
@@ -418,6 +456,8 @@ in
         INNER_LOOP_MAX_CONCURRENCY = toString cfg.max_concurrency;
         INNER_LOOP_TIMEOUT_SECONDS = toString cfg.timeout;
         INNER_LOOP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
+        INNER_LOOP_WRITE_REPOSITORIES = builtins.toJSON cfg.writeRepositories;
+        INNER_LOOP_REPOSITORY_CLONE = if cfg.runner == "local" then "1" else "0";
       }
       // lib.optionalAttrs (cfg.runner == "nspawn" && cfg.containerHelper.enable) {
         INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;

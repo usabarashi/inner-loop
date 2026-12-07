@@ -12,6 +12,7 @@ const resourcesSchema = z.object({
 const startTaskSchema = z.object({
   prompt: z.string().min(1),
   repository: z.string().optional(),
+  research_repository: z.string().optional(),
   model: z.string().optional(),
   resources: resourcesSchema.optional(),
 });

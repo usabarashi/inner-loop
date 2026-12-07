@@ -1,6 +1,7 @@
 export interface AdapterConfig {
   apiUrl: string;
   apiTimeoutMs: number;
+  startTimeoutMs: number;
   clientLabel: string;
   host: string;
   port: number;
@@ -15,6 +16,14 @@ function readInt(name: string, fallback: number, env: NodeJS.ProcessEnv): number
   const value = Number(raw);
   if (!Number.isInteger(value) || value <= 0) {
     throw new Error(`${name} must be a positive integer`);
+  }
+  return value;
+}
+
+function readTimeoutMs(name: string, fallback: number, env: NodeJS.ProcessEnv): number {
+  const value = readInt(name, fallback, env);
+  if (value > 2147483647) {
+    throw new Error(`${name} must not exceed 2147483647`);
   }
   return value;
 }
@@ -54,7 +63,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AdapterConfig 
   }
   return {
     apiUrl,
-    apiTimeoutMs: readInt("INNER_LOOP_API_TIMEOUT_MS", 10000, env),
+    apiTimeoutMs: readTimeoutMs("INNER_LOOP_API_TIMEOUT_MS", 10000, env),
+    startTimeoutMs: readTimeoutMs("INNER_LOOP_START_TIMEOUT_MS", 180000, env),
     clientLabel,
     host,
     port: readPort("INNER_LOOP_MCP_PORT", 8090, env),
