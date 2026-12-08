@@ -244,6 +244,9 @@ Response (draft):
 
 ### 8. `list_sessions` and `get_session`
 
+> Implementation note (2026-12-08): ADR-0012 confirms that a session is exactly one task, so `session_id` equals `task_id`. The response fields and pagination below remain a proposal.
+
+
 `GET /v1/sessions?limit=50&cursor=...` (draft)
 
 ```json
@@ -293,6 +296,7 @@ Response (draft):
 ```
 
 - Whether to embed the full conversation and logs or reference `get_logs` is unconfirmed. Referencing avoids large responses.
+- `log_cursor` reflects the logs currently loaded into the API cache. If a task's JSONL load failed at startup, the cursor is `0`; clients should treat that as re-reading from the beginning.
 - The source memo does not define what "session contents" includes, so this shape is only a proposal.
 
 ### 9. MCP tools (draft)

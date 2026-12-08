@@ -26,6 +26,12 @@ function fakeApi(overrides: Partial<ApiClient> = {}): ApiClient {
     async getStatus(taskId) {
       return { task_id: taskId, state: "running" };
     },
+    async listSessions(input) {
+      return { items: [], next_cursor: null, input };
+    },
+    async getSession(sessionId) {
+      return { session: { task_id: sessionId }, attempts: [], changed_files: [], log_cursor: "0" };
+    },
     ...overrides,
   };
 }
@@ -44,12 +50,12 @@ async function withMcpClient(api: ApiClient, action: (client: Client) => Promise
   }
 }
 
-test("exposes only start_task and get_status", async () => {
+test("exposes the task and session tools", async () => {
   await withMcpClient(fakeApi(), async (client) => {
     const result = await client.listTools();
     assert.deepEqual(
       result.tools.map((tool) => tool.name).sort(),
-      ["get_status", "start_task"],
+      ["get_session", "get_status", "list_sessions", "start_task"],
     );
   });
 });
@@ -68,12 +74,88 @@ test("starts a task and returns its ID", async () => {
   });
 });
 
+test("lists sessions with pagination input", async () => {
+  await withMcpClient(fakeApi(), async (client) => {
+    const result = await client.callTool({
+      name: "list_sessions",
+      arguments: { limit: 10, cursor: "task-1" },
+    });
+    assert.equal(result.isError, undefined);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.deepEqual(JSON.parse(content[0].text), {
+      items: [],
+      next_cursor: null,
+      input: { limit: 10, cursor: "task-1" },
+    });
+  });
+});
+
+test("gets a session by ID", async () => {
+  await withMcpClient(fakeApi(), async (client) => {
+    const result = await client.callTool({
+      name: "get_session",
+      arguments: { session_id: "task-1" },
+    });
+    assert.equal(result.isError, undefined);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.equal(JSON.parse(content[0].text).session.task_id, "task-1");
+  });
+});
+
+test("preserves session projections over MCP", async () => {
+  const detail = {
+    session: { task_id: "task-1", state: "succeeded", prompt: "fix tests" },
+    attempts: [{ attempt_id: "attempt-1", state: "succeeded" }],
+    changed_files: ["src/example.ts"],
+    log_cursor: "12",
+  };
+  const list = { items: [{ task_id: "task-1", state: "succeeded" }], next_cursor: null };
+  const api = fakeApi({
+    async getSession() {
+      return detail;
+    },
+    async listSessions() {
+      return list;
+    },
+  });
+  await withMcpClient(api, async (client) => {
+    const sessionResult = await client.callTool({ name: "get_session", arguments: { session_id: "task-1" } });
+    const sessionContent = sessionResult.content as Array<{ type: string; text: string }>;
+    assert.deepEqual(JSON.parse(sessionContent[0].text), detail);
+    const listResult = await client.callTool({ name: "list_sessions", arguments: {} });
+    const listContent = listResult.content as Array<{ type: string; text: string }>;
+    assert.deepEqual(JSON.parse(listContent[0].text), list);
+  });
+});
+
 test("rejects invalid tool input", async () => {
   await withMcpClient(fakeApi(), async (client) => {
     const missingPrompt = await client.callTool({ name: "start_task", arguments: {} });
     assert.equal(missingPrompt.isError, true);
     const emptyTaskId = await client.callTool({ name: "get_status", arguments: { task_id: "" } });
     assert.equal(emptyTaskId.isError, true);
+    const invalidLimit = await client.callTool({ name: "list_sessions", arguments: { limit: 0 } });
+    assert.equal(invalidLimit.isError, true);
+    const emptySessionId = await client.callTool({ name: "get_session", arguments: { session_id: "" } });
+    assert.equal(emptySessionId.isError, true);
+  });
+});
+
+test("returns session errors without HTTP details", async () => {
+  const api = fakeApi({
+    async getSession() {
+      throw new ApiError("session_not_found", "session not found", 404);
+    },
+  });
+  await withMcpClient(api, async (client) => {
+    const result = await client.callTool({
+      name: "get_session",
+      arguments: { session_id: "task-missing" },
+    });
+    assert.equal(result.isError, true);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.match(content[0].text, /session_not_found/);
+    assert.doesNotMatch(content[0].text, /404/);
   });
 });
 
@@ -142,6 +224,23 @@ test("sends the client label and maps API errors", async () => {
     assert.equal(error.status, 404);
     return true;
   });
+});
+
+test("requests sessions with pagination and encoded IDs", async () => {
+  const requests: string[] = [];
+  const fakeFetch = (async (url: string | URL | Request) => {
+    requests.push(String(url));
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  const api = createApiClient(config, fakeFetch);
+  await api.listSessions({ limit: 10, cursor: "task-1" });
+  await api.listSessions({});
+  await api.getSession("task/1");
+  assert.deepEqual(requests, [
+    "http://127.0.0.1:8080/v1/sessions?limit=10&cursor=task-1",
+    "http://127.0.0.1:8080/v1/sessions",
+    "http://127.0.0.1:8080/v1/sessions/task%2F1",
+  ]);
 });
 
 test("maps network failures to a generic API error", async () => {

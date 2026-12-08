@@ -16,9 +16,16 @@ export interface StartTaskResponse {
   task_id: string;
 }
 
+export interface ListSessionsInput {
+  limit?: number;
+  cursor?: string;
+}
+
 export interface ApiClient {
   startTask(input: StartTaskInput): Promise<StartTaskResponse>;
   getStatus(taskId: string): Promise<unknown>;
+  listSessions(input: ListSessionsInput): Promise<unknown>;
+  getSession(sessionId: string): Promise<unknown>;
 }
 
 export class ApiError extends Error {
@@ -87,6 +94,16 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
     },
     getStatus(taskId) {
       return request(`/v1/tasks/${encodeURIComponent(taskId)}`, { method: "GET" }, "inner-loop API request timed out");
+    },
+    listSessions(input) {
+      const query = new URLSearchParams();
+      if (input.limit !== undefined) query.set("limit", String(input.limit));
+      if (input.cursor !== undefined) query.set("cursor", input.cursor);
+      const suffix = query.size === 0 ? "" : `?${query.toString()}`;
+      return request(`/v1/sessions${suffix}`, { method: "GET" }, "inner-loop API request timed out");
+    },
+    getSession(sessionId) {
+      return request(`/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "GET" }, "inner-loop API request timed out");
     },
   };
 }

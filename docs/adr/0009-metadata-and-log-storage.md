@@ -7,6 +7,8 @@
 
 > This is a proposal. The store product, session boundary, restart behavior, and off-host log delivery are unconfirmed. Implementation may trail this proposal, but it does not make it a decision.
 
+> Update (2026-12-08): ADR-0012 confirms that a session is exactly one task, so `session_id` equals `task_id`. The session response shape remains proposed.
+
 ## Context
 
 The HTTP API currently keeps tasks and attempts in memory. Restarting the API loses task status, attempt history, and the session list, even though per-task JSONL logs remain on disk. M5 requires tasks and sessions to remain referenceable after the execution environment is destroyed.
@@ -77,8 +79,10 @@ The refusal is a temporary safety behavior, not a chosen restart policy. It prev
 
 ### 5. Sessions
 
-- `list_sessions` and `get_session` are deferred until the session shape and the `session_id` / `task_id` relationship are confirmed.
-- When implemented, they should read task and attempt metadata and reference the existing log endpoint rather than embedding unlimited logs.
+- ADR-0012 confirms that a session is exactly one task across its attempts, so `session_id` equals `task_id`.
+- The read endpoints are implemented as read-only views over persisted task metadata. Their response shape remains a proposal in ADR-0002. Resume remains deferred.
+- `list_sessions` and `get_session` were previously deferred until the session shape and the `session_id` / `task_id` relationship were confirmed.
+- They read task and attempt metadata and reference the existing log endpoint rather than embedding unlimited logs.
 - A session record is not a second copy of a task.
 
 ## Alternatives
@@ -113,4 +117,4 @@ The refusal is a temporary safety behavior, not a chosen restart policy. It prev
 ## References
 
 - `docs/implementation-plan.md`, M5
-- ADR-0001, ADR-0002, ADR-0008
+- ADR-0001, ADR-0002, ADR-0008, ADR-0012

@@ -228,6 +228,52 @@ main = hspec $ do
     it "returns an error for an unknown task" $
       getTask sampleTaskId emptyStore `shouldBe` Left (StoreTaskNotFound sampleTaskId)
 
+    it "projects a session summary from the current attempt" $ do
+      let spec = sampleSpec {taskPrompt = T.replicate 250 "x"}
+          task = newTask sampleTaskId sampleAttemptId sampleClient t0 spec
+          summary = taskSessionSummary task
+      summaryTaskId summary `shouldBe` sampleTaskId
+      summaryState summary `shouldBe` Queued
+      summaryPromptExcerpt summary `shouldBe` T.replicate 200 "x"
+      summaryClient summary `shouldBe` sampleClient
+
+    it "projects a session detail with attempts and the log cursor" $ do
+      let logs = [LogEntry 3 t0 AgentStream InfoLevel "first", LogEntry 7 t1 RunnerStream InfoLevel "second"]
+          detail = taskSessionDetail sampleTask logs
+      detailLogCursor detail `shouldBe` "7"
+      detailChangedFiles detail `shouldBe` []
+      detailAttempts detail `shouldBe` [SessionAttempt sampleAttemptId Queued Nothing Nothing]
+      infoTaskId (detailSession detail) `shouldBe` sampleTaskId
+
+    it "paginates sessions newest first" $ do
+      let thirdId = rightOrFail (mkTaskId "task-3")
+          thirdAttemptId = rightOrFail (mkAttemptId "attempt-3")
+          third = newTask thirdId thirdAttemptId sampleClient t2 sampleSpec
+          store = do
+            first <- insertTask sampleTask emptyStore
+            second <- insertTask runnerTask first
+            insertTask third second
+      case store of
+        Left err -> expectationFailure (show err)
+        Right value -> do
+          fst <$> listSessionsPage 2 Nothing value `shouldBe` Right [third, runnerTask]
+          listSessionsPage 2 Nothing value `shouldBe` Right ([third, runnerTask], Just runnerTaskId)
+          listSessionsPage 2 (Just runnerTaskId) value `shouldBe` Right ([sampleTask], Nothing)
+          listSessionsPage 2 (Just sampleTaskId) value `shouldBe` Right ([], Nothing)
+
+    it "paginates identical timestamps without skipping a task" $ do
+      let second = newTask runnerTaskId runnerAttemptId sampleClient t0 sampleSpec
+          store = do
+            first <- insertTask sampleTask emptyStore
+            insertTask second first
+      case store of
+        Left err -> expectationFailure (show err)
+        Right value -> do
+          listSessionsPage 1 Nothing value `shouldBe` Right ([second], Just runnerTaskId)
+          listSessionsPage 1 (Just runnerTaskId) value `shouldBe` Right ([sampleTask], Nothing)
+          listSessionsPage 2 (Just (rightOrFail (mkTaskId "missing"))) value
+            `shouldBe` Left (StoreTaskNotFound (rightOrFail (mkTaskId "missing")))
+
     it "continues log sequence after loading persisted logs" $
       withSystemTempDirectory "inner-loop" $ \directory -> do
         let path = taskLogPath directory sampleTaskId

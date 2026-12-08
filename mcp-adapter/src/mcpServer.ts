@@ -21,6 +21,15 @@ const getStatusSchema = z.object({
   task_id: z.string().min(1).max(128),
 });
 
+const listSessionsSchema = z.object({
+  limit: z.number().int().min(1).max(100).optional(),
+  cursor: z.string().min(1).max(128).optional(),
+});
+
+const getSessionSchema = z.object({
+  session_id: z.string().min(1).max(128),
+});
+
 function success(value: unknown): CallToolResult {
   return {
     content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
@@ -64,6 +73,38 @@ export function createMcpServer(api: ApiClient): McpServer {
     async ({ task_id }) => {
       try {
         return success(await api.getStatus(task_id));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_sessions",
+    {
+      title: "List sessions",
+      description: "List past task sessions, newest first.",
+      inputSchema: listSessionsSchema,
+    },
+    async (input) => {
+      try {
+        return success(await api.listSessions(input));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_session",
+    {
+      title: "Get session",
+      description: "Return one session with its attempts and log cursor.",
+      inputSchema: getSessionSchema,
+    },
+    async ({ session_id }) => {
+      try {
+        return success(await api.getSession(session_id));
       } catch (error) {
         return failure(error);
       }
