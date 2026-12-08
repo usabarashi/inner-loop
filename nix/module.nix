@@ -91,7 +91,7 @@ in
     databasePath = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = "${cfg.home}/state.db";
-      description = "SQLite metadata database path. Set to null to keep task metadata in memory. The parent directory must exist and be writable; the default home is managed. A sibling `<path>.journal` directory holds pending metadata recovery. Startup refuses to run while a persisted attempt is non-terminal after journal replay.";
+      description = "SQLite metadata database path. Set to null to keep task metadata in memory. The parent directory must exist and be writable; the default home is managed. A sibling `<path>.journal` directory holds pending metadata recovery. Startup marks persisted attempts in starting, running, or cancelling as interrupted after journal replay; queued attempts remain queued and are not dispatched. It does not relaunch tasks automatically.";
     };
 
     writeRepositories = lib.mkOption {

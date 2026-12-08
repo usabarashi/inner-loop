@@ -5,7 +5,7 @@
 - Source: Implementation plan M5 (phase e), ADR-0001, ADR-0002
 - Deciders: User (on acceptance)
 
-> This is a proposal. The store product, session boundary, restart behavior, and off-host log delivery are unconfirmed. Implementation may trail this proposal, but it does not make it a decision.
+> This is a proposal. The store product, off-host log delivery, and remaining fields are unconfirmed. Restart option A is confirmed by ADR-0013. Implementation may trail this proposal, but it does not make it a decision.
 
 > Update (2026-12-08): ADR-0012 confirms that a session is exactly one task, so `session_id` equals `task_id`. The session response shape remains proposed.
 
@@ -21,12 +21,12 @@ The source memo does not choose a metadata store. SQLite and Firestore are both 
 - Metadata must not contain upstream credentials or secrets.
 - The per-task JSONL log remains the log record; do not copy secrets into any store.
 - ADR-0001's task/attempt relationship is still proposed. State means the state of an attempt.
-- ADR-0002's `list_sessions` and `get_session` shapes and the relationship between `session_id` and `task_id` are unconfirmed.
-- Restart behavior for live attempts is undecided. Do not silently relaunch tasks or rewrite live attempts as part of this proposal.
+- ADR-0012 confirms that `session_id` equals `task_id`; the `list_sessions` and `get_session` response shapes remain unconfirmed.
+- Restart behavior for live attempts follows ADR-0013: startup marks `starting`, `running`, and `cancelling` attempts as `interrupted` and does not relaunch them automatically. Do not silently relaunch tasks.
 
 ## Proposal
 
-Everything below is a proposal, not a decision.
+Everything below is a proposal unless it records a decision already accepted in ADR-0012 or ADR-0013.
 
 ### 1. Store choice
 
@@ -52,7 +52,7 @@ attempts
 ```
 
 - `task_id` is the persistence unit. A task owns an ordered attempt history.
-- The proposal treats `task_id` as the session identifier. ADR-0002's session shape must be confirmed before the HTTP API exposes it as such.
+- The session identifier is `task_id` (ADR-0012). The response shape remains proposed in ADR-0002.
 - `repository_id` is the allowlist ID, not the clone URL. The URL stays in server configuration.
 - Logs, workspace contents, checkouts, and Pi authentication are not stored in SQLite.
 - A schema version is stored so an incompatible database fails closed.
@@ -70,12 +70,12 @@ attempts
 ### 4. Startup and recovery
 
 - Before loading tasks, replay the journal intent for each task; startup does not serve requests or start the runner until replay completes. A recovery intent applies only when the database is already at the intended state or still at the recorded predecessor state; a conflict fails startup and leaves the journal intact. A pending insert intent removes a database task that is still queued; a task that has left queued is treated as launched.
-- Load terminal tasks and their attempt history from SQLite at startup.
+- Load persisted tasks and their attempt history from SQLite at startup.
 - Load retained JSONL logs for those tasks so status and log queries work without the original process.
-- If any current attempt is non-terminal after replay, refuse normal startup with a diagnostic naming the affected task and attempt. The records stay intact.
-- Do not automatically relaunch a task, mark it interrupted, or discard it under this proposal. That behavior waits for the restart decision in ADR-0001.
+- After replay, reconcile current attempts in `starting`, `running`, or `cancelling` to `interrupted` (ADR-0013). Terminal attempts are unchanged. `queued` attempts remain queued and are not dispatched automatically.
+- Do not automatically relaunch a task or discard it. Explicit resume creates a new attempt under the same task.
 
-The refusal is a temporary safety behavior, not a chosen restart policy. It prevents a restored `running` record from being presented as live when no process handle exists.
+Reconciliation is the confirmed restart policy. It prevents a restored `running` record from being presented as live when no process handle exists.
 
 ### 5. Sessions
 
@@ -101,14 +101,14 @@ The refusal is a temporary safety behavior, not a chosen restart policy. It prev
 - A crash between a metadata commit and a log append can leave metadata ahead of logs. The API must not invent missing log entries.
 - The SQLite file is a single-process resource. Running multiple API processes against it is outside this proposal.
 - The pending journal narrows the window between a metadata commit and publication, and aborts a queued insert that never reached launch. It does not decide the restart policy for an attempt that was already running.
-- The startup refusal can require operator action after an unclean shutdown until the restart policy is confirmed. This matters in deployment because the NixOS module enables SQLite by default.
+- A surviving environment from before an API restart is not probed or stopped. Marking its attempt `interrupted` prevents automatic relaunch but is not proof of cleanup; operator cleanup remains necessary.
 - Off-host log delivery, retention, backup, and encryption remain open. The pending journal has no expiry; completed entries are removed during replay, while conflicting entries are retained for manual resolution.
 
 ## Open questions
 
 - Is SQLite accepted over Firestore for the current single-host deployment?
-- Does `session_id` equal `task_id`, or is a session a separate object?
-- What should startup do with non-terminal attempts: mark interrupted, fail, or resume?
+- Resolved by ADR-0012: `session_id` equals `task_id`.
+- Resolved by ADR-0013: live attempts become `interrupted`; queued attempts stay queued and are not dispatched.
 - Are logs retained indefinitely, by count, by age, or by total bytes?
 - How long are terminal task and attempt rows retained in SQLite? The current proposal has no database-side expiry, so startup load time grows with history.
 - Is off-host log delivery required for M5, or can local JSONL satisfy the current LAN scope?
@@ -117,4 +117,4 @@ The refusal is a temporary safety behavior, not a chosen restart policy. It prev
 ## References
 
 - `docs/implementation-plan.md`, M5
-- ADR-0001, ADR-0002, ADR-0008, ADR-0012
+- ADR-0001, ADR-0002, ADR-0008, ADR-0012, ADR-0013

@@ -13,7 +13,7 @@ import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveInt
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawn, localStop, newRunnerWithPersistence, piArguments)
 import InnerLoop.Container.Runner (nspawnSpawn, nspawnStop)
-import InnerLoop.Persistence (Persistence, loadPersistedStore, openPersistence, persistenceErrorText, recoverJournal, startupBlockers)
+import InnerLoop.Persistence (Persistence, loadPersistedStore, openPersistence, persistenceErrorText, queuedStartupAttempts, reconcileStartup, recoverJournal)
 import InnerLoop.Store (Store, emptyStore, getTasks, loadTaskLogsInto, newLogWriter, storeErrorText)
 import InnerLoop.Types (attemptIdText, stateToText, taskId, taskIdText)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
@@ -47,14 +47,19 @@ main = do
     Just handle -> do
       either (ioError . userError . T.unpack . persistenceErrorText) pure =<< recoverJournal handle
       loaded <- either (ioError . userError . T.unpack . persistenceErrorText) pure =<< loadPersistedStore handle
-      case startupBlockers loaded of
-        [] -> pure ()
-        blockers -> do
-          forM_ blockers $ \(tid, aid, state) ->
-            hPutStrLn stderr ("cannot start: non-terminal task " <> T.unpack (taskIdText tid) <> " attempt " <> T.unpack (attemptIdText aid) <> " is " <> T.unpack (stateToText state))
-          hPutStrLn stderr "refusing to start with live attempt records; resolve the restart policy before clearing them"
+      store <- newTVarIO loaded
+      reconciled <- reconcileStartup handle store
+      case reconciled of
+        Left (tid, err) -> do
+          hPutStrLn stderr ("cannot reconcile interrupted attempt for task " <> T.unpack (taskIdText tid) <> ": " <> T.unpack (storeErrorText err))
           exitFailure
-      newTVarIO loaded
+        Right taskIds ->
+          forM_ taskIds $ \tid ->
+            hPutStrLn stderr ("warning: marked task " <> T.unpack (taskIdText tid) <> " as interrupted after restart")
+      queued <- queuedStartupAttempts <$> readTVarIO store
+      forM_ queued $ \(tid, aid, state) ->
+        hPutStrLn stderr ("warning: queued task " <> T.unpack (taskIdText tid) <> " attempt " <> T.unpack (attemptIdText aid) <> " is " <> T.unpack (stateToText state) <> "; it will not be dispatched after restart, cancel it")
+      pure store
   forM_ persistence $ \_ -> loadStoredLogs logRoot store
   let (spawn, stop) = case helperSocket of
         Just socket -> (nspawnSpawn socket, nspawnStop socket)

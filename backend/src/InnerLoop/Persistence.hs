@@ -14,11 +14,12 @@ module InnerLoop.Persistence
   , confirmPendingInsert
   , discardPersistedTask
   , recoverJournal
+  , reconcileStartup
   , deletePersistedTask
   , setBeforePublishFailure
   , setAfterCommitFailure
   , setJournalSyncFailure
-  , startupBlockers
+  , queuedStartupAttempts
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
@@ -38,6 +39,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (UTCTime, defaultTimeLocale, formatTime, getCurrentTime, parseTimeM)
+import InnerLoop.StateMachine (TaskEvent (HostRestart))
 import InnerLoop.Store
 import InnerLoop.Types
 import qualified Database.SQLite.Simple as SQLite
@@ -830,12 +832,26 @@ deletePersistedTaskWithExpectation persistence storeVar tid expectation =
                     removeJournalIntent persistence intentId path
                     pure (Right ())
 
-startupBlockers :: Store -> [(TaskId, AttemptId, TaskState)]
-startupBlockers store =
+reconcileStartup :: Persistence -> TVar Store -> IO (Either (TaskId, StoreError) [TaskId])
+reconcileStartup persistence storeVar = do
+  now <- getCurrentTime
+  tasks <- getTasks <$> readTVarIO storeVar
+  let live = [taskId task | task <- tasks, attemptState (currentAttempt task) `elem` [Starting, Running, Cancelling]]
+  go now [] live
+  where
+    go _ reconciled [] = pure (Right (reverse reconciled))
+    go now reconciled (tid : rest) = do
+      result <- withMetadata persistence storeVar $ \store -> (, tid) <$> applyTaskEvent now tid HostRestart store
+      case result of
+        Left err -> pure (Left (tid, err))
+        Right () -> go now (tid : reconciled) rest
+
+queuedStartupAttempts :: Store -> [(TaskId, AttemptId, TaskState)]
+queuedStartupAttempts store =
   [ (taskId task, attemptId attempt, attemptState attempt)
   | task <- getTasks store
   , let attempt = currentAttempt task
-  , not (isTerminal (attemptState attempt))
+  , attemptState attempt == Queued
   ]
 
 withTransactionSafe :: SQLite.Connection -> IO a -> IO a

@@ -30,6 +30,7 @@ import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Container.Unit
+import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask, reconcileStartup)
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
@@ -2081,6 +2082,32 @@ main = hspec $ do
         cancelTask runner sampleTaskId `shouldReturn` Right ()
         attempt <- currentAttemptIO store sampleTaskId
         attemptState attempt `shouldBe` Cancelled
+
+    it "cancels a queued task loaded from a restarted database" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory "exit 0"
+        let databasePath = directory </> "state.db"
+        opened <- openPersistence databasePath
+        persistence <- either (\err -> expectationFailure (show err) >> fail "unreachable") pure opened
+        persistTask persistence sampleTask `shouldReturn` Right ()
+        closePersistence persistence
+
+        reopened <- openPersistence databasePath
+        restarted <- either (\err -> expectationFailure (show err) >> fail "unreachable") pure reopened
+        loaded <- loadPersistedStore restarted
+        store <- newTVarIO (either (error . show) id loaded)
+        reconcileStartup restarted store `shouldReturn` Right []
+        runner <- newRunnerWithPersistence (Just restarted) (testRunnerConfig directory fake 5) store
+        cancelTask runner sampleTaskId `shouldReturn` Right ()
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptState attempt `shouldBe` Cancelled
+        closePersistence restarted
+
+        final <- openPersistence databasePath
+        finalPersistence <- either (\err -> expectationFailure (show err) >> fail "unreachable") pure final
+        finalLoaded <- loadPersistedStore finalPersistence
+        attemptState (currentAttempt (rightOrFail (getTask sampleTaskId (rightOrFail finalLoaded)))) `shouldBe` Cancelled
+        closePersistence finalPersistence
 
     it "refuses to stop a container target through the local stop seam" $ do
       let target = RunnerTarget "task-1" (pure (ExitFailure 1)) (ContainerProcess "container-1")
