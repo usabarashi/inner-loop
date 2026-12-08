@@ -28,7 +28,10 @@ EOF
     deadline = time.monotonic() + 30
     try:
         client.connect("/run/inner-loop/helper.sock")
-        client.settimeout(max(0.001, deadline - time.monotonic()))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail(f"helper request timed out before send for {op} {task}")
+        client.settimeout(remaining)
         client.sendall(sys.argv[1].encode() + b"\n")
         client.shutdown(socket.SHUT_WR)
     except OSError as error:
