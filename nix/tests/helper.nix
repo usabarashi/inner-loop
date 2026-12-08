@@ -9,6 +9,50 @@ while :; do /bin/sleep 1; done
 EOF
     chmod +x $out/bin/pi
   '';
+  helperClient = pkgs.writeText "inner-loop-helper-client.py" ''
+    import json
+    import socket
+    import sys
+    import time
+
+    payload = json.loads(sys.argv[1])
+    op = str(payload.get("op"))
+    task = str(payload.get("task_id"))
+
+    def fail(message):
+        sys.stderr.write(message + "\n")
+        sys.exit(1)
+
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(30)
+    deadline = time.monotonic() + 30
+    try:
+        client.connect("/run/inner-loop/helper.sock")
+        client.settimeout(max(0.001, deadline - time.monotonic()))
+        client.sendall(sys.argv[1].encode() + b"\n")
+        client.shutdown(socket.SHUT_WR)
+    except OSError as error:
+        fail(f"helper request failed for {op} {task}: {error}")
+
+    response = b""
+    while b"\n" not in response:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail(f"helper response timed out for {op} {task}")
+        client.settimeout(remaining)
+        try:
+            chunk = client.recv(4096)
+        except OSError as error:
+            fail(f"helper response failed for {op} {task}: {error}")
+        if not chunk:
+            break
+        response += chunk
+    client.close()
+
+    if not response.endswith(b"\n"):
+        fail(f"helper returned no complete response for {op} {task}")
+    sys.stdout.write(response.decode())
+  '';
 in
 pkgs.testers.nixosTest {
   name = "inner-loop-container-helper";
@@ -41,22 +85,17 @@ pkgs.testers.nixosTest {
                 break
             time.sleep(0.1)
         else:
-            machine.fail("helper socket did not accept a connection")
+            raise AssertionError("helper socket did not accept a connection")
         machine.wait_for_unit("inner-loop-container-helper.service")
 
     def request(op, task):
         payload = json.dumps({"op": op, "task_id": task})
-        command = (
-            "printf '%s\\n' " + shlex.quote(payload)
-            + " | ${pkgs.socat}/bin/socat - UNIX-CONNECT:/run/inner-loop/helper.sock"
+        command = "${pkgs.python3}/bin/python3 ${helperClient} " + shlex.quote(payload)
+        output = machine.succeed(
+            "su -s ${pkgs.bash}/bin/bash inner-loop -c " + shlex.quote(command)
         )
-        for _ in range(5):
-            output = machine.succeed(
-                "su -s ${pkgs.bash}/bin/bash inner-loop -c " + shlex.quote(command)
-            )
-            if output:
-                return output
-            time.sleep(0.5)
+        if not output:
+            raise AssertionError("helper returned no response for " + op + " " + task)
         return output
 
     machine.wait_for_unit("inner-loop-container-helper.socket")
