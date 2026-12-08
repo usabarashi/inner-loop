@@ -4,8 +4,10 @@ module PersistenceSpec (spec) where
 
 import Control.Concurrent.STM (newTVarIO, readTVarIO)
 import Control.Exception (IOException, bracket, try)
+import Control.Monad (forM_)
 import qualified Database.SQLite.Simple as SQLite
 import Data.Either (isLeft, isRight)
+import Data.List (sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
@@ -31,7 +33,7 @@ spec = describe "metadata persistence" $ do
       Left err -> expectationFailure (show err)
       Right store -> do
         getTask (taskId task) store `shouldBe` Right task
-        startupBlockers store `shouldBe` []
+        queuedStartupAttempts store `shouldBe` []
 
   it "rolls back a write when COMMIT cannot acquire the lock" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
     let path = directory </> "state.db"
@@ -76,14 +78,70 @@ spec = describe "metadata persistence" $ do
           Left err -> expectationFailure (show err)
           Right task -> lengthAttempts task `shouldBe` 2
 
-  it "reports non-terminal attempts as startup blockers" $ withDatabase $ \persistence -> do
+  it "reconciles live attempts and leaves queued attempts queued" $ withDatabase $ \persistence -> do
+    let starting = transitionedTask (taskWithIds "task-start" "attempt-start") [Dispatch]
+        running = transitionedTask (taskWithIds "task-run" "attempt-run") [Dispatch, AgentReady]
+        cancelling = transitionedTask (taskWithIds "task-cancel" "attempt-cancel") [Dispatch, AgentReady, RequestCancel]
+        terminal = transitionedTask (taskWithIds "task-terminal" "attempt-terminal") [Dispatch, AgentReady, Complete]
+        tasks = [starting, running, cancelling, terminal, queuedTask]
+    forM_ tasks $ \task -> persistTask persistence task `shouldReturn` Right ()
+    loaded <- loadPersistedStore persistence
+    store <- case loaded of
+      Left err -> expectationFailure (show err) >> fail "unreachable"
+      Right value -> newTVarIO value
+    reconciled <- reconcileStartup persistence store
+    case reconciled of
+      Left err -> expectationFailure (show err)
+      Right ids -> sort ids `shouldBe` sort [taskId starting, taskId running, taskId cancelling]
+    updated <- readTVarIO store
+    forM_ [starting, running, cancelling] $ \task ->
+      attemptState (currentAttempt (rightOrFail (getTask (taskId task) updated))) `shouldBe` Interrupted
+    attemptState (currentAttempt (rightOrFail (getTask (taskId terminal) updated))) `shouldBe` Succeeded
+    attemptState (currentAttempt (rightOrFail (getTask (taskId queuedTask) updated))) `shouldBe` Queued
+    queuedStartupAttempts updated
+      `shouldBe` [(taskId queuedTask, attemptId (currentAttempt queuedTask), Queued)]
+    persistedAgain <- loadPersistedStore persistence
+    case persistedAgain of
+      Left err -> expectationFailure (show err)
+      Right persistedStore -> do
+        forM_ [starting, running, cancelling] $ \task ->
+          attemptState (currentAttempt (rightOrFail (getTask (taskId task) persistedStore))) `shouldBe` Interrupted
+        attemptState (currentAttempt (rightOrFail (getTask (taskId terminal) persistedStore))) `shouldBe` Succeeded
+
+  it "stops startup reconciliation at the first persistence failure" $ withDatabase $ \persistence -> do
+    let first = transitionedTask (taskWithIds "task-a-first" "attempt-a-first") [Dispatch]
+        second = transitionedTask (taskWithIds "task-b-second" "attempt-b-second") [Dispatch, AgentReady]
+    persistTask persistence first `shouldReturn` Right ()
+    persistTask persistence second `shouldReturn` Right ()
+    loaded <- loadPersistedStore persistence
+    store <- case loaded of
+      Left err -> expectationFailure (show err) >> fail "unreachable"
+      Right value -> newTVarIO value
+    setJournalSyncFailure persistence True
+    failed <- reconcileStartup persistence store
+    case failed of
+      Left (tid, _) -> tid `shouldBe` taskId first
+      Right _ -> expectationFailure "reconciliation should stop at the first persistence failure"
+    afterFailure <- readTVarIO store
+    attemptState (currentAttempt (rightOrFail (getTask (taskId first) afterFailure))) `shouldBe` Starting
+    attemptState (currentAttempt (rightOrFail (getTask (taskId second) afterFailure))) `shouldBe` Running
+    setJournalSyncFailure persistence False
+    retried <- reconcileStartup persistence store
+    case retried of
+      Left err -> expectationFailure (show err)
+      Right ids -> sort ids `shouldBe` sort [taskId first, taskId second]
+    updated <- readTVarIO store
+    forM_ [first, second] $ \task ->
+      attemptState (currentAttempt (rightOrFail (getTask (taskId task) updated))) `shouldBe` Interrupted
+
+  it "reports queued attempts after startup reconciliation" $ withDatabase $ \persistence -> do
     persisted <- persistTask persistence queuedTask
     persisted `shouldBe` Right ()
     loaded <- loadPersistedStore persistence
     case loaded of
       Left err -> expectationFailure (show err)
       Right store ->
-        startupBlockers store
+        queuedStartupAttempts store
           `shouldBe` [(taskId queuedTask, attemptId (currentAttempt queuedTask), Queued)]
 
   it "treats a committed write as successful when the commit result is uncertain" $ withDatabase $ \persistence -> do
@@ -388,6 +446,26 @@ withDatabasePath action =
       )
       closePersistence
       (\persistence -> action persistence databasePath)
+
+taskWithIds :: T.Text -> T.Text -> Task
+taskWithIds rawTaskId rawAttemptId =
+  newTask
+    (rightOrFail (mkTaskId rawTaskId))
+    (rightOrFail (mkAttemptId rawAttemptId))
+    (taskClient queuedTask)
+    t0
+    (taskSpec queuedTask)
+
+transitionedTask :: Task -> [TaskEvent] -> Task
+transitionedTask task events =
+  case foldl step (insertTask task emptyStore) events of
+    Left err -> error (show err)
+    Right store -> rightOrFail (getTask (taskId task) store)
+  where
+    step store event = store >>= applyTaskEvent t1 (taskId task) event
+
+rightOrFail :: Show e => Either e a -> a
+rightOrFail = either (error . show) id
 
 queuedTask :: Task
 queuedTask =

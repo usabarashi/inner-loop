@@ -5,7 +5,7 @@
 - Source: Implementation brief sections 5.1, 8.1.1, and 9 (pre-holiday and phase e)
 - Deciders: User (on acceptance)
 
-> This is a draft. State names, transitions, restart behavior, and the relationship between parallel tasks and pi-optchat profiles are all unconfirmed. Even if the implementation uses this draft, keep it `Proposed` and do not mark it `Accepted` until the user confirms it.
+> This is a draft. State names, transitions, and the relationship between parallel tasks and pi-optchat profiles are unconfirmed. Restart option A is confirmed by ADR-0013. Even if the implementation uses this draft, keep it `Proposed` until the remaining items are confirmed.
 
 ## Context
 
