@@ -9,6 +9,7 @@ module InnerLoop.API
   , ApiConfig (..)
   , AppEnv (..)
   , newAppEnv
+  , newAppEnvWithPersistence
   , apiApp
   , StartTaskRequest (..)
   , StartTaskResponse (..)
@@ -22,8 +23,8 @@ module InnerLoop.API
 
 import Control.Concurrent (ThreadId, killThread, myThreadId, threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, registerDelay, retry, writeTVar)
-import Control.Monad (unless, void, when)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, registerDelay, retry, writeTVar)
+import Control.Monad (forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject, (.:), (.:?), (.=))
 import qualified Data.ByteString as BS
@@ -41,6 +42,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import InnerLoop.Persistence
 import InnerLoop.Repository
 import InnerLoop.Runner
 import InnerLoop.StateMachine (TaskEvent (..))
@@ -182,6 +184,7 @@ data ApiConfig = ApiConfig
 
 data AppEnv = AppEnv
   { envStore :: TVar Store
+  , envPersistence :: Maybe Persistence
   , envRunner :: Runner
   , envWorkspaceRoot :: FilePath
   , envApiConfig :: ApiConfig
@@ -193,12 +196,15 @@ data AppEnv = AppEnv
   }
 
 newAppEnv :: TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
-newAppEnv store runner workspaceRoot config = do
+newAppEnv = newAppEnvWithPersistence Nothing
+
+newAppEnvWithPersistence :: Maybe Persistence -> TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
+newAppEnvWithPersistence persistence store runner workspaceRoot config = do
   counter <- newIORef 0
   accepting <- newTVarIO True
   repositorySlots <- newTVarIO True
   checkouts <- newTVarIO Map.empty
-  pure (AppEnv store runner workspaceRoot config accepting counter repositorySlots checkouts (\_ -> pure ()))
+  pure (AppEnv store persistence runner workspaceRoot config accepting counter repositorySlots checkouts (\_ -> pure ()))
 
 apiApp :: AppEnv -> Application
 apiApp env = hostGuard env (bodyLimitGuard (serve (Proxy @API) (apiServer env)))
@@ -318,6 +324,27 @@ withCheckout env tid action = mask $ \restore -> do
       putMVar done ()
 
 
+insertTaskIfAccepting :: AppEnv -> Task -> IO (Maybe Bool)
+insertTaskIfAccepting env task =
+  case envPersistence env of
+    Nothing ->
+      atomically $ do
+        accepting <- readTVar (envAccepting env)
+        if not accepting
+          then pure Nothing
+          else do
+            store <- readTVar (envStore env)
+            case insertTask task store of
+              Left _ -> pure (Just False)
+              Right newStore -> writeTVar (envStore env) newStore >> pure (Just True)
+    Just persistence -> do
+      accepting <- readTVarIO (envAccepting env)
+      if not accepting
+        then pure Nothing
+        else do
+          result <- withMetadata persistence (envStore env) $ \store -> (, taskId task) <$> insertTask task store
+          pure (Just (either (const False) (const True) result))
+
 startPrepared :: AppEnv -> StartTaskRequest -> ClientLabel -> UTCTime -> TaskId -> AttemptId -> IO (Either (Status, Text, Text) StartTaskResponse)
 startPrepared env request client now tid aid = mask $ \restore -> do
   prepared <- restore $
@@ -345,9 +372,17 @@ startPrepared env request client now tid aid = mask $ \restore -> do
               void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
           failTask = do
             failedAt <- getCurrentTime
-            atomically $
-              modifyTVar' (envStore env) $ \store ->
-                either (const store) id (applyTaskEvent failedAt tid (Fail StartupError) store)
+            let transition store = (, tid) <$> applyTaskEvent failedAt tid (Fail StartupError) store
+            result <- case envPersistence env of
+              Nothing -> do
+                atomically $ modifyTVar' (envStore env) (\store -> case transition store of { Left _ -> store; Right (updated, _) -> updated })
+                pure (Right ())
+              Just persistence -> withMetadata persistence (envStore env) transition
+            case result of
+              Left (StorePersistenceError _) ->
+                forM_ (envPersistence env) $ \persistence ->
+                  void (deletePersistedTask persistence (envStore env) tid)
+              _ -> pure ()
           spec =
             TaskSpec
               { taskPrompt = startPrompt request
@@ -357,16 +392,7 @@ startPrepared env request client now tid aid = mask $ \restore -> do
               }
           task = newTask tid aid client now spec
           run = do
-            insertResult <-
-              atomically $ do
-                accepting <- readTVar (envAccepting env)
-                if not accepting
-                  then pure Nothing
-                  else do
-                    store <- readTVar (envStore env)
-                    case insertTask task store of
-                      Left _ -> pure (Just False)
-                      Right newStore -> writeTVar (envStore env) newStore >> pure (Just True)
+            insertResult <- insertTaskIfAccepting env task
             case insertResult of
               Nothing -> do
                 cleanup

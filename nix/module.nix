@@ -6,6 +6,7 @@
 }:
 let
   cfg = config.services.inner-loop;
+  databaseDirectory = if cfg.databasePath == null then null else builtins.dirOf cfg.databasePath;
   loopbackHost =
     cfg.address == "127.0.0.1"
     || cfg.address == "localhost"
@@ -85,6 +86,12 @@ in
       type = lib.types.path;
       default = "/var/lib/inner-loop/logs";
       description = "Root for per-task JSONL logs.";
+    };
+
+    databasePath = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "${cfg.home}/state.db";
+      description = "SQLite metadata database path. Set to null to keep task metadata in memory. The parent directory must exist and be writable; the default home is managed. Startup refuses to run while a persisted attempt is non-terminal.";
     };
 
     writeRepositories = lib.mkOption {
@@ -288,18 +295,24 @@ in
               normalize = value: "/" + lib.concatStringsSep "/" (parts value);
               isNormal = value: lib.hasPrefix "/" (toString value) && !(builtins.any (part: part == "..") (parts value));
               path = normalize cfg.containerHelper.workspaceRoot;
-              userPaths = map normalize [
+              userPaths = map normalize (
+                [
+                  cfg.home
+                  cfg.workspaceRoot
+                  cfg.logRoot
+                ]
+                ++ lib.optional (databaseDirectory != null) databaseDirectory
+              );
+            in
+            isNormal cfg.containerHelper.workspaceRoot
+            && builtins.all (userPath: isNormal userPath) (
+              [
                 cfg.home
                 cfg.workspaceRoot
                 cfg.logRoot
-              ];
-            in
-            isNormal cfg.containerHelper.workspaceRoot
-            && builtins.all (userPath: isNormal userPath) [
-              cfg.home
-              cfg.workspaceRoot
-              cfg.logRoot
-            ]
+              ]
+              ++ lib.optional (databaseDirectory != null) databaseDirectory
+            )
             && builtins.all
               (userPath:
                 path != userPath
@@ -432,11 +445,13 @@ in
         ProtectHome = true;
         ProtectSystem = "strict";
         RestrictSUIDSGID = true;
-        ReadWritePaths = [
-          cfg.workspaceRoot
-          cfg.logRoot
-          cfg.home
-        ];
+        ReadWritePaths =
+          [
+            cfg.workspaceRoot
+            cfg.logRoot
+            cfg.home
+          ]
+          ++ lib.optional (databaseDirectory != null) databaseDirectory;
       };
       path = [
         pkgs.coreutils
@@ -461,6 +476,9 @@ in
       }
       // lib.optionalAttrs (cfg.runner == "nspawn" && cfg.containerHelper.enable) {
         INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
+      }
+      // lib.optionalAttrs (cfg.databasePath != null) {
+        INNER_LOOP_DATABASE = cfg.databasePath;
       }
       // lib.optionalAttrs (cfg.agentGhOpRef != null) {
         AGENT_GH_OP_REF = cfg.agentGhOpRef;

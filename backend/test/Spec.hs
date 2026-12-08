@@ -34,6 +34,7 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
+import qualified PersistenceSpec
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, removeDirectoryRecursive)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
@@ -56,6 +57,8 @@ import Test.Hspec
 
 main :: IO ()
 main = hspec $ do
+  PersistenceSpec.spec
+
   describe "config validation" $ do
     it "accepts a bounded positive integer" $
       parsePositiveIntBounded "VALUE" 64 "7" `shouldBe` Right 7

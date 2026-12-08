@@ -19,6 +19,7 @@ library
       InnerLoop.StateMachine
       InnerLoop.Store
       InnerLoop.Repository
+      InnerLoop.Persistence
       InnerLoop.Runner
       InnerLoop.API
   build-depends:
@@ -36,6 +37,7 @@ library
     , servant
     , servant-server
     , sop-core
+    , sqlite-simple
     , stm
     , text
     , time
@@ -48,6 +50,8 @@ test-suite spec
   type: exitcode-stdio-1.0
   hs-source-dirs: test
   main-is: Spec.hs
+  other-modules:
+      PersistenceSpec
   build-depends:
       base
     , aeson
@@ -60,6 +64,7 @@ test-suite spec
     , inner-loop-api
     , network
     , process
+    , sqlite-simple
     , stm
     , temporary
     , text

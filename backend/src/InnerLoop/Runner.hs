@@ -19,6 +19,7 @@ module InnerLoop.Runner
   , RunnerError (..)
   , runnerErrorText
   , newRunner
+  , newRunnerWithPersistence
   , launchTask
   , cancelTask
   , cancelAllTasks
@@ -43,6 +44,7 @@ import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8With)
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
+import InnerLoop.Persistence
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
@@ -97,6 +99,7 @@ data Runner = Runner
   , runnerCancels :: TVar (Map TaskId (TMVar ()))
   , runnerSlots :: QSem
   , runnerLogWriter :: LogWriter
+  , runnerPersistence :: Maybe Persistence
   }
 
 data TaskOutcome
@@ -221,7 +224,10 @@ cleanupLocalSpawn tid processHandle handles =
       `finally` void (waitForProcess processHandle)
 
 newRunner :: RunnerConfig -> TVar Store -> IO Runner
-newRunner config store = do
+newRunner = newRunnerWithPersistence Nothing
+
+newRunnerWithPersistence :: Maybe Persistence -> RunnerConfig -> TVar Store -> IO Runner
+newRunnerWithPersistence persistence config store = do
   cancels <- newTVarIO Map.empty
   slots <- newQSem (max 1 (runnerMaxConcurrency config))
   logWriter <- newLogWriter
@@ -232,6 +238,7 @@ newRunner config store = do
       , runnerCancels = cancels
       , runnerSlots = slots
       , runnerLogWriter = logWriter
+      , runnerPersistence = persistence
       }
 
 launchTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
@@ -383,17 +390,15 @@ runStarted runner tid cwd spec cancelVar = do
                     Just (ProcessExited ExitSuccess) -> do
                       runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
                       readers <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                      recordExitCode runner tid 0
                       finishTime <- getCurrentTime
                       case readers of
-                        Right () -> finishSuccess runner tid finishTime
-                        Left _ -> void $ applyEvent runner finishTime tid (Fail InternalError)
+                        Right () -> finishSuccess runner tid finishTime 0
+                        Left _ -> void $ applyEventWithExit runner finishTime tid 0 (Fail InternalError)
                     Just (ProcessExited (ExitFailure code)) -> do
                       runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
                       _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                      recordExitCode runner tid code
                       finishTime <- getCurrentTime
-                      finishFailure runner tid finishTime
+                      finishFailure runner tid finishTime code
             Right (_, _, target) -> do
               runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
               void (runnerTargetWait target)
@@ -406,32 +411,37 @@ currentState runner tid = do
   attempt <- readAttempt runner tid
   pure (either (const Nothing) (Just . attemptState) attempt)
 
-recordExitCode :: Runner -> TaskId -> Int -> IO ()
-recordExitCode runner tid code = do
-  now <- getCurrentTime
-  atomically $ do
-    store <- readTVar (runnerStore runner)
-    case setAttemptExitCode now tid (Just code) store of
-      Left _ -> pure ()
-      Right updated -> writeTVar (runnerStore runner) updated
+applyEventWithExit :: Runner -> UTCTime -> TaskId -> Int -> TaskEvent -> IO (Either RunnerError ())
+applyEventWithExit runner now tid exitCode event = do
+  let transition store = do
+        withExit <- setAttemptExitCode now tid (Just exitCode) store
+        (, tid) <$> applyTaskEvent now tid event withExit
+  result <- case runnerPersistence runner of
+    Nothing -> atomically $ do
+      store <- readTVar (runnerStore runner)
+      case transition store of
+        Left err -> pure (Left err)
+        Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
+    Just persistence -> retryMetadata 3 (withMetadata persistence (runnerStore runner) transition)
+  pure $ either (Left . RunnerStoreFailure) (const (Right ())) result
 
-finishSuccess :: Runner -> TaskId -> UTCTime -> IO ()
-finishSuccess runner tid now = do
-  completed <- applyEvent runner now tid Complete
+finishSuccess :: Runner -> TaskId -> UTCTime -> Int -> IO ()
+finishSuccess runner tid now exitCode = do
+  completed <- applyEventWithExit runner now tid exitCode Complete
   case completed of
     Right () -> pure ()
     Left _ -> do
       fallbackTime <- getCurrentTime
-      void $ applyEvent runner fallbackTime tid TeardownComplete
+      void $ applyEventWithExit runner fallbackTime tid exitCode TeardownComplete
 
-finishFailure :: Runner -> TaskId -> UTCTime -> IO ()
-finishFailure runner tid now = do
-  failed <- applyEvent runner now tid (Fail AgentError)
+finishFailure :: Runner -> TaskId -> UTCTime -> Int -> IO ()
+finishFailure runner tid now exitCode = do
+  failed <- applyEventWithExit runner now tid exitCode (Fail AgentError)
   case failed of
     Right () -> pure ()
     Left _ -> do
       fallbackTime <- getCurrentTime
-      void $ applyEvent runner fallbackTime tid TeardownComplete
+      void $ applyEventWithExit runner fallbackTime tid exitCode TeardownComplete
 
 cancelLocally :: Runner -> TaskId -> IO (Either RunnerError ())
 cancelLocally runner tid = do
@@ -475,18 +485,23 @@ readAttempt runner tid =
       Right task -> Right (currentAttempt task)
 
 applyEvent :: Runner -> UTCTime -> TaskId -> TaskEvent -> IO (Either RunnerError ())
-applyEvent runner now tid event =
-  atomically $ do
-    store <- readTVar (runnerStore runner)
-    case applyTaskEvent now tid event store of
-      Left (StoreTransitionError _) | event == RequestCancel || event == TeardownComplete ->
-        case getTask tid store of
-          Left err -> pure (Left (RunnerStoreFailure err))
-          Right task ->
-            let attempt = currentAttempt task
-             in pure (Left (RunnerCancelConflict (attemptId attempt) (attemptState attempt)))
-      Left err -> pure (Left (RunnerStoreFailure err))
-      Right updated -> writeTVar (runnerStore runner) updated >> pure (Right ())
+applyEvent runner now tid event = do
+  let transition store = (, tid) <$> applyTaskEvent now tid event store
+  result <- case runnerPersistence runner of
+    Nothing -> atomically $ do
+      store <- readTVar (runnerStore runner)
+      case transition store of
+        Left err -> pure (Left err)
+        Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
+    Just persistence -> retryMetadata 3 (withMetadata persistence (runnerStore runner) transition)
+  case result of
+    Right () -> pure (Right ())
+    Left (StoreTransitionError _) | event == RequestCancel || event == TeardownComplete -> do
+      attempt <- readAttempt runner tid
+      pure $ case attempt of
+        Left err -> Left err
+        Right current -> Left (RunnerCancelConflict (attemptId current) (attemptState current))
+    Left err -> pure (Left (RunnerStoreFailure err))
 
 readLogs :: Runner -> TaskId -> LogStream -> Handle -> IO (Either String ())
 readLogs runner tid stream handle = do
@@ -546,6 +561,16 @@ appendLog runner tid now stream message = do
       (T.take maxLogLineChars message)
       (runnerStore runner)
   pure (either (Left . T.unpack . storeErrorText) (const (Right ())) result)
+
+retryMetadata :: Int -> IO (Either StoreError ()) -> IO (Either StoreError ())
+retryMetadata attempts action = go attempts
+  where
+    go 0 = action
+    go remaining = do
+      result <- action
+      case result of
+        Left (StorePersistenceError _) | remaining > 1 -> threadDelay 100000 >> go (remaining - 1)
+        _ -> pure result
 
 maxLogLineChars :: Int
 maxLogLineChars = 65536

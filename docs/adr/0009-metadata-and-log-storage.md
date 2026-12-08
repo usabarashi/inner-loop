@@ -1,0 +1,112 @@
+# ADR-0009: Metadata and log storage
+
+- Status: **Proposed (unconfirmed)**
+- Date: 2026-12-07
+- Source: Implementation plan M5 (phase e), ADR-0001, ADR-0002
+- Deciders: User (on acceptance)
+
+> This is a proposal. The store product, session boundary, restart behavior, and off-host log delivery are unconfirmed. Implementation may trail this proposal, but it does not make it a decision.
+
+## Context
+
+The HTTP API currently keeps tasks and attempts in memory. Restarting the API loses task status, attempt history, and the session list, even though per-task JSONL logs remain on disk. M5 requires tasks and sessions to remain referenceable after the execution environment is destroyed.
+
+The source memo does not choose a metadata store. SQLite and Firestore are both candidates. The application is a single NixOS host in the current LAN deployment, and the authority for logs is already a per-task JSONL file.
+
+## Confirmed constraints
+
+- Execution environments are disposable. Conversation, logs, and artifacts are persisted outside.
+- Metadata must not contain upstream credentials or secrets.
+- The per-task JSONL log remains the log record; do not copy secrets into any store.
+- ADR-0001's task/attempt relationship is still proposed. State means the state of an attempt.
+- ADR-0002's `list_sessions` and `get_session` shapes and the relationship between `session_id` and `task_id` are unconfirmed.
+- Restart behavior for live attempts is undecided. Do not silently relaunch tasks or rewrite live attempts as part of this proposal.
+
+## Proposal
+
+Everything below is a proposal, not a decision.
+
+### 1. Store choice
+
+Use a single SQLite database file on the API host for task and attempt metadata.
+
+- The database path is configurable.
+- SQLite is appropriate for the current single-host deployment because it needs no external service and gives transactional updates.
+- Firestore remains an alternative for a multi-host or managed deployment, but it is not required for the current scope.
+
+### 2. Stored records
+
+Store metadata only:
+
+```text
+tasks
+  task_id, prompt, repository_id, model, resources_json,
+  client_label, created_at
+
+attempts
+  attempt_id, task_id, ordinal, state, step,
+  created_at, updated_at, started_at, finished_at,
+  reason, exit_code, changed_files_json
+```
+
+- `task_id` is the persistence unit. A task owns an ordered attempt history.
+- The proposal treats `task_id` as the session identifier. ADR-0002's session shape must be confirmed before the HTTP API exposes it as such.
+- `repository_id` is the allowlist ID, not the clone URL. The URL stays in server configuration.
+- Logs, workspace contents, checkouts, and Pi authentication are not stored in SQLite.
+- A schema version is stored so an incompatible database fails closed.
+
+### 3. Write model
+
+- Metadata mutations are serialized.
+- A mutation reads the current task, applies the state-machine operation, commits the task and all attempts in one SQLite transaction, and only then publishes the committed metadata to readers.
+- Publishing a task must not overwrite concurrent log-cache updates.
+- A database failure must not publish an uncommitted metadata change.
+- Log appends remain on the existing JSONL path and do not require a metadata write.
+
+### 4. Startup and recovery
+
+- Load terminal tasks and their attempt history from SQLite at startup.
+- Load retained JSONL logs for those tasks so status and log queries work without the original process.
+- If any current attempt is non-terminal, refuse normal startup with a diagnostic naming the affected task and attempt. The records stay intact.
+- Do not automatically relaunch a task, mark it interrupted, or discard it under this proposal. That behavior waits for the restart decision in ADR-0001.
+
+The refusal is a temporary safety behavior, not a chosen restart policy. It prevents a restored `running` record from being presented as live when no process handle exists.
+
+### 5. Sessions
+
+- `list_sessions` and `get_session` are deferred until the session shape and the `session_id` / `task_id` relationship are confirmed.
+- When implemented, they should read task and attempt metadata and reference the existing log endpoint rather than embedding unlimited logs.
+- A session record is not a second copy of a task.
+
+## Alternatives
+
+| Alternative | Trade-off |
+| --- | --- |
+| Firestore | Managed and multi-host friendly, but adds cloud dependency, credentials, and network failure modes to a single-host service |
+| JSON snapshot of the whole store | Simple to write, but no transactional task/attempt update and no queryable history |
+| SQLite plus logs in SQLite | One file and one transaction boundary, but duplicates the JSONL log record and grows the metadata database with high-volume output |
+| Event-sourced JSONL only | Logs already carry events, but the current log stream does not contain the full task specification or attempt history |
+
+## Consequences
+
+- A restart can list and inspect terminal tasks without the original process.
+- SQLite becomes a second persistence authority alongside JSONL. The split must be explicit: metadata in SQLite, logs in JSONL.
+- A crash between a metadata commit and a log append can leave metadata ahead of logs. The API must not invent missing log entries.
+- The SQLite file is a single-process resource. Running multiple API processes against it is outside this proposal.
+- The startup refusal can require operator action after an unclean shutdown until the restart policy is confirmed. This matters in deployment because the NixOS module enables SQLite by default.
+- Off-host log delivery, retention, backup, and encryption remain open.
+
+## Open questions
+
+- Is SQLite accepted over Firestore for the current single-host deployment?
+- Does `session_id` equal `task_id`, or is a session a separate object?
+- What should startup do with non-terminal attempts: mark interrupted, fail, or resume?
+- Are logs retained indefinitely, by count, by age, or by total bytes?
+- How long are terminal task and attempt rows retained in SQLite? The current proposal has no database-side expiry, so startup load time grows with history.
+- Is off-host log delivery required for M5, or can local JSONL satisfy the current LAN scope?
+- Should the database be backed up, and where should the backup live?
+
+## References
+
+- `docs/implementation-plan.md`, M5
+- ADR-0001, ADR-0002, ADR-0008

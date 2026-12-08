@@ -1,23 +1,25 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Main (main) where
 
-import Control.Concurrent.STM (newTVarIO)
-import Control.Monad (void)
+import Control.Concurrent.STM (TVar, newTVarIO, readTVarIO)
+import Control.Monad (forM_, void)
 import qualified Data.ByteString as BS
 import Data.Maybe (isNothing)
 import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnv, shutdownApp)
+import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnvWithPersistence, shutdownApp)
 import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
 import InnerLoop.Repository (RepositoryPolicy (..))
-import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawn, localStop, newRunner, piArguments)
+import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawn, localStop, newRunnerWithPersistence, piArguments)
 import InnerLoop.Container.Runner (nspawnSpawn, nspawnStop)
-import InnerLoop.Store (emptyStore)
+import InnerLoop.Persistence (Persistence, loadPersistedStore, openPersistence, persistenceErrorText, startupBlockers)
+import InnerLoop.Store (Store, emptyStore, getTasks, loadTaskLogsInto, newLogWriter, storeErrorText)
+import InnerLoop.Types (attemptIdText, stateToText, taskId, taskIdText)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
 import System.Directory (doesDirectoryExist)
 import System.Environment (lookupEnv)
-import System.Exit (ExitCode (ExitSuccess))
+import System.Exit (ExitCode (ExitSuccess), exitFailure)
 import System.IO (hPutStrLn, stderr)
 import System.Posix.Process (exitImmediately)
 import System.Posix.Signals (Handler (Catch), installHandler, sigINT, sigTERM)
@@ -38,7 +40,21 @@ main = do
   helperSocket <- lookupEnv "INNER_LOOP_HELPER_SOCKET"
   repositories <- either (ioError . userError) pure . parseWriteRepositories =<< lookupEnv "INNER_LOOP_WRITE_REPOSITORIES"
   repositoryClone <- readRepositoryClone
-  store <- newTVarIO emptyStore
+  databasePath <- lookupEnv "INNER_LOOP_DATABASE"
+  persistence <- traverse openDatabase databasePath
+  store <- case persistence of
+    Nothing -> newTVarIO emptyStore
+    Just handle -> do
+      loaded <- either (ioError . userError . T.unpack . persistenceErrorText) pure =<< loadPersistedStore handle
+      case startupBlockers loaded of
+        [] -> pure ()
+        blockers -> do
+          forM_ blockers $ \(tid, aid, state) ->
+            hPutStrLn stderr ("cannot start: non-terminal task " <> T.unpack (taskIdText tid) <> " attempt " <> T.unpack (attemptIdText aid) <> " is " <> T.unpack (stateToText state))
+          hPutStrLn stderr "refusing to start with live attempt records; resolve the restart policy before clearing them"
+          exitFailure
+      newTVarIO loaded
+  forM_ persistence $ \_ -> loadStoredLogs logRoot store
   let (spawn, stop) = case helperSocket of
         Just socket -> (nspawnSpawn socket, nspawnStop socket)
         Nothing -> (localSpawn piPath (piArguments model), localStop)
@@ -50,10 +66,25 @@ main = do
           , runnerDefaultTimeoutSeconds = timeoutSeconds
           , runnerLogRoot = logRoot
           }
-  runner <- newRunner runnerConfig store
-  env <- newAppEnv store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories))
+  runner <- newRunnerWithPersistence persistence runnerConfig store
+  env <- newAppEnvWithPersistence persistence store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories))
   installShutdown env
   runSettings (setHost (fromString host) (setPort port defaultSettings)) (apiApp env)
+
+openDatabase :: FilePath -> IO Persistence
+openDatabase path = do
+  result <- openPersistence path
+  either (ioError . userError . T.unpack . persistenceErrorText) pure result
+
+loadStoredLogs :: FilePath -> TVar Store -> IO ()
+loadStoredLogs logRoot store = do
+  tasks <- getTasks <$> readTVarIO store
+  writer <- newLogWriter
+  forM_ tasks $ \task -> do
+    result <- loadTaskLogsInto writer logRoot (taskId task) store
+    case result of
+      Left err -> hPutStrLn stderr ("warning: cannot load logs for " <> T.unpack (taskIdText (taskId task)) <> ": " <> T.unpack (storeErrorText err))
+      Right () -> pure ()
 
 requireWorkspace :: IO FilePath
 requireWorkspace = do

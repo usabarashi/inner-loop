@@ -1,7 +1,7 @@
 { mkDerivation, aeson, base, bytestring, containers, dbus
 , directory, filepath, hspec, http-types, lib, mtl, network
-, process, servant, servant-server, sop-core, stm, temporary, text
-, time, unix, wai, wai-extra, warp
+, process, servant, servant-server, sop-core, sqlite-simple, stm
+, temporary, text, time, unix, wai, wai-extra, warp
 }:
 mkDerivation {
   pname = "inner-loop-api";
@@ -11,16 +11,16 @@ mkDerivation {
   isExecutable = true;
   libraryHaskellDepends = [
     aeson base bytestring containers dbus directory filepath http-types
-    mtl network process servant servant-server sop-core stm text time
-    unix wai
+    mtl network process servant servant-server sop-core sqlite-simple
+    stm text time unix wai
   ];
   executableHaskellDepends = [
     aeson base bytestring containers directory stm text time unix warp
   ];
   testHaskellDepends = [
     aeson base bytestring containers dbus directory filepath hspec
-    http-types network process stm temporary text time unix wai
-    wai-extra
+    http-types network process sqlite-simple stm temporary text time
+    unix wai wai-extra
   ];
   description = "HTTP API core for inner-loop";
   license = "unknown";
