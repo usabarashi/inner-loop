@@ -62,12 +62,12 @@ attempts
 - Publishing a task must not overwrite concurrent log-cache updates.
 - A database failure must not publish an uncommitted metadata change.
 - Log appends remain on the existing JSONL path and do not require a metadata write.
-- Journal entries record the intent ID and the expected previous attempt state. They are written with a temporary file, fsynced, renamed, and the directory is fsynced before the SQLite mutation.
-- A delete intent removes pending and recovery intents for the same task. A commit failure leaves the latest intent in place.
+- Each task has one journal path. An intent carries its ID, kind, and expected predecessor attempt state/identifiers. It is written with a temporary file, fsynced, renamed, and the directory is fsynced before the SQLite mutation, so a kind change atomically replaces the previous intent.
+- A delete intent replaces the pending or recovery intent for the same task. A commit failure leaves the latest intent in place.
 
 ### 4. Startup and recovery
 
-- Before loading tasks, replay the latest journal intent for each task; startup does not serve requests or start the runner until replay completes. A recovery intent applies only when the database is already at the intended state or still at the recorded predecessor state; a conflict fails startup and leaves the journal intact. A pending insert intent removes a database task that is still queued; a task that has left queued is treated as launched.
+- Before loading tasks, replay the journal intent for each task; startup does not serve requests or start the runner until replay completes. A recovery intent applies only when the database is already at the intended state or still at the recorded predecessor state; a conflict fails startup and leaves the journal intact. A pending insert intent removes a database task that is still queued; a task that has left queued is treated as launched.
 - Load terminal tasks and their attempt history from SQLite at startup.
 - Load retained JSONL logs for those tasks so status and log queries work without the original process.
 - If any current attempt is non-terminal after replay, refuse normal startup with a diagnostic naming the affected task and attempt. The records stay intact.
@@ -98,7 +98,7 @@ The refusal is a temporary safety behavior, not a chosen restart policy. It prev
 - The SQLite file is a single-process resource. Running multiple API processes against it is outside this proposal.
 - The pending journal narrows the window between a metadata commit and publication, and aborts a queued insert that never reached launch. It does not decide the restart policy for an attempt that was already running.
 - The startup refusal can require operator action after an unclean shutdown until the restart policy is confirmed. This matters in deployment because the NixOS module enables SQLite by default.
-- Off-host log delivery, retention, backup, and encryption remain open. The pending journal has no expiry; completed or conflicting entries are removed during replay.
+- Off-host log delivery, retention, backup, and encryption remain open. The pending journal has no expiry; completed entries are removed during replay, while conflicting entries are retained for manual resolution.
 
 ## Open questions
 

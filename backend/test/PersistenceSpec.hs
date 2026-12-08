@@ -14,6 +14,7 @@ import InnerLoop.Persistence
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
+import System.Directory (doesFileExist, removeDirectory)
 import System.FilePath ((</>))
 import System.IO.Error (ioeGetErrorString)
 import System.IO.Temp (withSystemTempDirectory)
@@ -89,7 +90,7 @@ spec = describe "metadata persistence" $ do
     store <- newTVarIO emptyStore
     setAfterCommitFailure persistence True
     result <-
-      withMetadata persistence store $ \current ->
+      withMetadataPendingInsert persistence store $ \current ->
         (, taskId queuedTask) <$> insertTask queuedTask current
     result `shouldBe` Right ()
     stored <- readTVarIO store
@@ -101,7 +102,7 @@ spec = describe "metadata persistence" $ do
     setBeforePublishFailure persistence True
     first <-
       try
-        ( withMetadata persistence store $ \current ->
+        ( withMetadataPendingInsert persistence store $ \current ->
             (, taskId queuedTask) <$> insertTask queuedTask current
         ) :: IO (Either IOException (Either StoreError ()))
     case first of
@@ -119,22 +120,30 @@ spec = describe "metadata persistence" $ do
       Left err -> expectationFailure (show err)
       Right task -> attemptState (currentAttempt task) `shouldBe` Starting
 
-  it "retires a journal entry after a committed write" $ withDatabase $ \persistence -> do
-    store <- newTVarIO emptyStore
+  it "retires a journal entry after a committed write" $ withDatabasePath $ \persistence databasePath -> do
+    let intentPath = journalPathFor databasePath
+    persisted <- persistTask persistence runningTask
+    persisted `shouldBe` Right ()
+    store <- newTVarIO (either (error . show) id (insertTask runningTask emptyStore))
     setBeforePublishFailure persistence True
     first <-
       try
         ( withMetadata persistence store $ \current ->
-            (, taskId queuedTask) <$> insertTask queuedTask current
+            (, taskId runningTask) <$> applyTaskEvent t2 (taskId runningTask) Complete current
         ) :: IO (Either IOException (Either StoreError ()))
     first `shouldSatisfy` isLeft
+    doesFileExist intentPath `shouldReturn` True
     setBeforePublishFailure persistence False
     recovered <- recoverJournal persistence
     recovered `shouldBe` Right ()
     loaded <- loadPersistedStore persistence
     case loaded of
       Left err -> expectationFailure (show err)
-      Right value -> getTask (taskId queuedTask) value `shouldBe` Right queuedTask
+      Right value ->
+        case getTask (taskId runningTask) value of
+          Left err -> expectationFailure (show err)
+          Right task -> attemptState (currentAttempt task) `shouldBe` Succeeded
+    doesFileExist intentPath `shouldReturn` False
 
   it "discards a pending insert journal when startup replays it" $ withDatabase $ \persistence -> do
     store <- newTVarIO emptyStore
@@ -148,6 +157,82 @@ spec = describe "metadata persistence" $ do
     case loaded of
       Left err -> expectationFailure (show err)
       Right value -> getTask (taskId queuedTask) value `shouldSatisfy` isLeft
+
+  it "rejects an insert through the update-only metadata path" $ withDatabasePath $ \persistence databasePath -> do
+    let intentPath = journalPathFor databasePath
+    store <- newTVarIO emptyStore
+    result <-
+      withMetadata persistence store $ \current ->
+        (, taskId queuedTask) <$> insertTask queuedTask current
+    result `shouldBe` Left (StoreTaskNotFound (taskId queuedTask))
+    doesFileExist intentPath `shouldReturn` False
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value -> getTasks value `shouldBe` []
+    recovered <- recoverJournal persistence
+    recovered `shouldBe` Right ()
+
+  it "returns a persistence error when the journal temp file cannot be created" $ withDatabasePath $ \persistence databasePath -> do
+    removeDirectory (databasePath <> ".journal")
+    store <- newTVarIO emptyStore
+    result <-
+      withMetadataPendingInsert persistence store $ \current ->
+        (, taskId queuedTask) <$> insertTask queuedTask current
+    case result of
+      Left (StorePersistenceError _) -> pure ()
+      other -> expectationFailure ("expected journal write failure, got " <> show other)
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value -> getTasks value `shouldBe` []
+
+  it "does not mutate the database when journal fsync fails" $ withDatabasePath $ \persistence databasePath -> do
+    let intentPath = journalPathFor databasePath
+    store <- newTVarIO emptyStore
+    setJournalSyncFailure persistence True
+    first <-
+      withMetadataPendingInsert persistence store $ \current ->
+        (, taskId queuedTask) <$> insertTask queuedTask current
+    first `shouldSatisfy` isLeft
+    doesFileExist intentPath `shouldReturn` True
+    setJournalSyncFailure persistence False
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value -> getTasks value `shouldBe` []
+    recovered <- recoverJournal persistence
+    recovered `shouldBe` Right ()
+    doesFileExist intentPath `shouldReturn` False
+
+  it "replaces a pending insert with a recovery intent before the commit" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+    let path = directory </> "state.db"
+    opened <- openPersistence path
+    persistence <- either (fail . show) pure opened
+    store <- newTVarIO emptyStore
+    inserted <-
+      withMetadataPendingInsert persistence store $ \current ->
+        (, taskId queuedTask) <$> insertTask queuedTask current
+    inserted `shouldBe` Right ()
+    reader <- SQLite.open path
+    SQLite.execute_ reader "BEGIN"
+    _ <- SQLite.query_ reader "SELECT task_id FROM tasks" :: IO [SQLite.Only String]
+    failed <-
+      withMetadata persistence store $ \current ->
+        (, taskId queuedTask) <$> applyTaskEvent t1 (taskId queuedTask) Dispatch current
+    failed `shouldSatisfy` isLeft
+    SQLite.execute_ reader "ROLLBACK"
+    SQLite.close reader
+    recovered <- recoverJournal persistence
+    recovered `shouldBe` Right ()
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value ->
+        case getTask (taskId queuedTask) value of
+          Left err -> expectationFailure (show err)
+          Right task -> attemptState (currentAttempt task) `shouldBe` Starting
+    closePersistence persistence
 
   it "keeps a pending insert when the task has left queued" $ withDatabase $ \persistence -> do
     store <- newTVarIO emptyStore
@@ -259,27 +344,34 @@ spec = describe "metadata persistence" $ do
       store <- newTVarIO emptyStore
       closePersistence persistence
       result <-
-        withMetadata persistence store $ \current ->
+        withMetadataPendingInsert persistence store $ \current ->
           (, taskId queuedTask) <$> insertTask queuedTask current
       case result of
         Left (StorePersistenceError _) -> pure ()
         other -> expectationFailure ("expected persistence failure, got " <> show other)
       getTasks <$> readTVarIO store `shouldReturn` []
-      later <- withMetadata persistence store $ \current -> (, taskId queuedTask) <$> insertTask queuedTask current
+      later <- withMetadataPendingInsert persistence store $ \current -> (, taskId queuedTask) <$> insertTask queuedTask current
       case later of
         Left (StorePersistenceError message) -> message `shouldSatisfy` T.isInfixOf "unavailable"
         other -> expectationFailure ("expected the persistence boundary to stay closed, got " <> show other)
 
+journalPathFor :: FilePath -> FilePath
+journalPathFor databasePath = databasePath <> ".journal" </> "task-task-persist.intent"
+
 withDatabase :: (Persistence -> IO a) -> IO a
-withDatabase action =
-  withSystemTempDirectory "inner-loop-persistence" $ \directory ->
+withDatabase action = withDatabasePath (\persistence _ -> action persistence)
+
+withDatabasePath :: (Persistence -> FilePath -> IO a) -> IO a
+withDatabasePath action =
+  withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+    let databasePath = directory </> "state.db"
     bracket
       (do
-        opened <- openPersistence (directory </> "state.db")
+        opened <- openPersistence databasePath
         either (fail . show) pure opened
       )
       closePersistence
-      action
+      (\persistence -> action persistence databasePath)
 
 queuedTask :: Task
 queuedTask =

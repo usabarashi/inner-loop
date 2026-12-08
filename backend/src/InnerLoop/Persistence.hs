@@ -17,14 +17,15 @@ module InnerLoop.Persistence
   , deletePersistedTask
   , setBeforePublishFailure
   , setAfterCommitFailure
+  , setJournalSyncFailure
   , startupBlockers
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Control.Exception (SomeAsyncException, SomeException, bracket, fromException, mask, onException, throwIO, try)
-import Control.Monad (foldM, forM, forM_, void, when)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, fromException, mask, onException, throwIO, try)
+import Control.Monad (foldM, forM, forM_, unless, void, when)
 import qualified Data.Aeson as Aeson
 import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.:), (.:?), (.=))
 import Data.List (isPrefixOf, maximumBy)
@@ -56,6 +57,7 @@ data Persistence = Persistence
   , persistenceAfterCommitFailure :: IORef Bool
   , persistenceJournalDirectory :: FilePath
   , persistenceIntentCounter :: IORef Integer
+  , persistenceJournalSyncFailure :: IORef Bool
   }
 
 data PersistenceError
@@ -85,7 +87,8 @@ openPersistence path = do
     beforePublish <- newIORef False
     afterCommitFailure <- newIORef False
     intentCounter <- newIORef 0
-    pure (Persistence connection lock broken beforePublish afterCommitFailure journalDirectory intentCounter)
+    journalSyncFailure <- newIORef False
+    pure (Persistence connection lock broken beforePublish afterCommitFailure journalDirectory intentCounter journalSyncFailure)
   pure $ case result of
     Left exception -> Left (PersistenceOpenError (show (exception :: SomeException)))
     Right value -> Right value
@@ -299,6 +302,10 @@ setAfterCommitFailure :: Persistence -> Bool -> IO ()
 setAfterCommitFailure persistence enabled =
   writeIORef (persistenceAfterCommitFailure persistence) enabled
 
+setJournalSyncFailure :: Persistence -> Bool -> IO ()
+setJournalSyncFailure persistence enabled =
+  writeIORef (persistenceJournalSyncFailure persistence) enabled
+
 data JournalKind
   = PendingInsertJournal
   | RecoveryJournal
@@ -371,56 +378,45 @@ journalTaskId intent = case intent of
   JournalUpsert _ task -> taskId task
   JournalDelete tid -> tid
 
-journalIntentOrder :: JournalIntent -> Int
-journalIntentOrder intent = case intent of
-  JournalUpsert PendingInsertJournal _ -> 0
-  JournalUpsert RecoveryJournal _ -> 1
-  JournalUpsert DeleteJournal _ -> 2
-  JournalDelete _ -> 2
-
-journalExtension :: JournalIntent -> String
-journalExtension intent = case intent of
-  JournalUpsert PendingInsertJournal _ -> ".pending"
-  JournalUpsert RecoveryJournal _ -> ".recovery"
-  JournalUpsert DeleteJournal _ -> ".delete"
-  JournalDelete _ -> ".delete"
+journalTaskPath :: Persistence -> TaskId -> FilePath
+journalTaskPath persistence tid =
+  persistenceJournalDirectory persistence
+    </> ("task-" <> T.unpack (taskIdText tid) <> ".intent")
 
 journalPath :: Persistence -> JournalIntent -> FilePath
-journalPath persistence intent =
-  persistenceJournalDirectory persistence
-    </> ("task-" <> T.unpack (taskIdText (journalTaskId intent)) <> journalExtension intent)
+journalPath persistence intent = journalTaskPath persistence (journalTaskId intent)
 
-journalKindFromPath :: FilePath -> Maybe (JournalKind, TaskId)
-journalKindFromPath path =
-  case takeExtension path of
-    ".pending" -> parse PendingInsertJournal
-    ".recovery" -> parse RecoveryJournal
-    ".delete" -> parse DeleteJournal
-    _ -> Nothing
-  where
-    base = takeBaseName path
-    parse kind =
-      case stripPrefix "task-" base of
-        Just raw -> either (const Nothing) (Just . (kind,)) (mkTaskId (T.pack raw))
+journalTaskIdFromPath :: FilePath -> Maybe TaskId
+journalTaskIdFromPath path
+  | takeExtension path /= ".intent" = Nothing
+  | otherwise =
+      case stripPrefix "task-" (takeBaseName path) of
+        Just raw -> either (const Nothing) Just (mkTaskId (T.pack raw))
         Nothing -> Nothing
+  where
     stripPrefix prefix value =
       if prefix `isPrefixOf` value then Just (drop (length prefix) value) else Nothing
 
 writeJournalIntent :: Persistence -> JournalExpectation -> JournalIntent -> IO (Either PersistenceError (Text, FilePath))
 writeJournalIntent persistence expectation intent = do
+  intentId <- newIntentId persistence
+  let path = journalPath persistence intent
+      temp = path <> ".tmp"
+  renamed <- newIORef False
   result <- trySync $ do
-    intentId <- newIntentId persistence
-    let path = journalPath persistence intent
-        temp = path <> ".tmp"
     BL.writeFile temp (Aeson.encode (JournalEntry intentId expectation intent))
     bracket (openFd temp ReadOnly defaultFileFlags) closeFd fileSynchronise
     renameFile temp path
-    syncDirectory (persistenceJournalDirectory persistence)
-    removeOtherJournalIntents persistence (journalTaskId intent) path
+    writeIORef renamed True
+    syncJournalDirectory persistence
     pure (intentId, path)
-  pure $ case result of
-    Left exception -> Left (PersistenceQueryError ("cannot write journal: " <> show exception))
-    Right value -> Right value
+  case result of
+    Right value -> pure (Right value)
+    Left exception -> do
+      wasRenamed <- readIORef renamed
+      unless wasRenamed $ void (try (removeFile temp) :: IO (Either IOException ()))
+      syncDirectoryBestEffort (persistenceJournalDirectory persistence)
+      pure (Left (PersistenceQueryError ("cannot write journal: " <> show exception)))
 
 newIntentId :: Persistence -> IO Text
 newIntentId persistence = do
@@ -429,61 +425,59 @@ newIntentId persistence = do
   counter <- atomicModifyIORef' (persistenceIntentCounter persistence) (\value -> (value + 1, value))
   pure (T.pack (formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" now <> "-" <> show pid <> "-" <> show counter))
 
-syncDirectory :: FilePath -> IO ()
-syncDirectory path =
-  void (try (bracket (openFd path ReadOnly defaultFileFlags) closeFd fileSynchronise) :: IO (Either SomeException ()))
-
-removeOtherJournalIntents :: Persistence -> TaskId -> FilePath -> IO ()
-removeOtherJournalIntents persistence tid keep = do
-  let prefix = "task-" <> T.unpack (taskIdText tid) <> "."
-  files <- listDirectory (persistenceJournalDirectory persistence)
-  forM_ files $ \file ->
-    let path = persistenceJournalDirectory persistence </> file
-     in when (prefix `isPrefixOf` file && path /= keep) $ void (try (removeFile path) :: IO (Either SomeException ()))
+syncJournalDirectory :: Persistence -> IO ()
+syncJournalDirectory persistence = do
+  injected <- readIORef (persistenceJournalSyncFailure persistence)
+  when injected (throwIO (userError "injected journal directory fsync failure"))
   syncDirectory (persistenceJournalDirectory persistence)
+
+syncDirectory :: FilePath -> IO ()
+syncDirectory path = bracket (openFd path ReadOnly defaultFileFlags) closeFd fileSynchronise
+
+syncDirectoryBestEffort :: FilePath -> IO ()
+syncDirectoryBestEffort path =
+  void (try (syncDirectory path) :: IO (Either IOException ()))
 
 removeJournalIntent :: Persistence -> Text -> FilePath -> IO ()
 removeJournalIntent _ intentId path = do
   exists <- doesFileExist path
   when exists $ do
-    decoded <- try (Aeson.eitherDecodeFileStrict' path) :: IO (Either SomeException (Either String JournalEntry))
+    decoded <- try (Aeson.eitherDecodeFileStrict' path) :: IO (Either IOException (Either String JournalEntry))
     case decoded of
       Right (Right entry) | journalIntentId entry == intentId -> do
-        void (try (removeFile path) :: IO (Either SomeException ()))
-        syncDirectory (takeDirectory path)
+        void (try (removeFile path) :: IO (Either IOException ()))
+        syncDirectoryBestEffort (takeDirectory path)
       _ -> pure ()
 
-removeJournalByExtension :: Persistence -> TaskId -> String -> IO ()
-removeJournalByExtension persistence tid extension = do
-  let prefix = "task-" <> T.unpack (taskIdText tid) <> "."
-  result <- try (listDirectory (persistenceJournalDirectory persistence)) :: IO (Either SomeException [FilePath])
-  case result of
-    Left _ -> pure ()
-    Right files ->
-      forM_ files $ \file ->
-        when (prefix `isPrefixOf` file && extension == takeExtension file) $
-          void (try (removeFile (persistenceJournalDirectory persistence </> file)) :: IO (Either SomeException ()))
-  syncDirectory (persistenceJournalDirectory persistence)
+removeJournalIfKind :: Persistence -> TaskId -> JournalKind -> IO ()
+removeJournalIfKind persistence tid kind = do
+  let path = journalTaskPath persistence tid
+  exists <- doesFileExist path
+  when exists $ do
+    decoded <- try (Aeson.eitherDecodeFileStrict' path) :: IO (Either IOException (Either String JournalEntry))
+    case decoded of
+      Right (Right entry)
+        | journalIntentKind (journalIntent entry) == kind -> do
+            void (try (removeFile path) :: IO (Either IOException ()))
+            syncDirectoryBestEffort (persistenceJournalDirectory persistence)
+      _ -> pure ()
 
 removeJournalForTask :: Persistence -> TaskId -> IO ()
 removeJournalForTask persistence tid = do
-  let prefix = "task-" <> T.unpack (taskIdText tid) <> "."
-  result <- try (listDirectory (persistenceJournalDirectory persistence)) :: IO (Either SomeException [FilePath])
-  case result of
-    Left _ -> pure ()
-    Right files ->
-      forM_ files $ \file ->
-        when (prefix `isPrefixOf` file) $ void (try (removeFile (persistenceJournalDirectory persistence </> file)) :: IO (Either SomeException ()))
-  syncDirectory (persistenceJournalDirectory persistence)
+  let path = journalTaskPath persistence tid
+      temp = path <> ".tmp"
+  void (try (removeFile path) :: IO (Either IOException ()))
+  void (try (removeFile temp) :: IO (Either IOException ()))
+  syncDirectoryBestEffort (persistenceJournalDirectory persistence)
 
 readJournalEntries :: Persistence -> IO (Either PersistenceError [JournalEntry])
 readJournalEntries persistence = do
   result <- trySync $ do
     files <- listDirectory (persistenceJournalDirectory persistence)
     parsed <- forM files $ \file ->
-      case journalKindFromPath file of
+      case journalTaskIdFromPath file of
         Nothing -> pure (Right [])
-        Just (_, fileTaskId) -> do
+        Just fileTaskId -> do
           decoded <- Aeson.eitherDecodeFileStrict' (persistenceJournalDirectory persistence </> file)
           pure $ case decoded of
             Left message -> Left (PersistenceDecodeError ("invalid journal entry " <> file <> ": " <> message))
@@ -494,17 +488,6 @@ readJournalEntries persistence = do
   pure $ case result of
     Left exception -> Left (PersistenceQueryError ("cannot read journal: " <> show exception))
     Right entries -> entries
-
-latestJournalEntries :: [JournalEntry] -> [JournalEntry]
-latestJournalEntries entries =
-  Map.elems $
-    Map.fromListWith newer
-      [(journalTaskId (journalIntent entry), entry) | entry <- entries]
-  where
-    newer left right =
-      maximumBy
-        (comparing (\entry -> (journalIntentId entry, journalIntentOrder (journalIntent entry))))
-        [left, right]
 
 recoverJournal :: Persistence -> IO (Either PersistenceError ())
 recoverJournal persistence =
@@ -519,7 +502,7 @@ recoverJournal persistence =
           Right loaded -> do
             let step (Left err) _ = pure (Left err)
                 step (Right current) currentEntry = replayJournal persistence current currentEntry
-            replayed <- foldM step (Right loaded) (latestJournalEntries rawEntries)
+            replayed <- foldM step (Right loaded) rawEntries
             pure (() <$ replayed)
 
 replayJournal :: Persistence -> Store -> JournalEntry -> IO (Either PersistenceError Store)
@@ -715,55 +698,58 @@ withMetadataJournal mode persistence storeVar transition =
           Right (next, tid) ->
             case getTask tid next of
               Left err -> pure (Left err)
-              Right task -> do
-                let kind = case mode of
-                      MetadataRecovery -> RecoveryJournal
-                      MetadataPendingInsert -> PendingInsertJournal
-                let expectation = case (mode, getTask tid current) of
-                      (MetadataRecovery, Right before) ->
-                        JournalExpectation
-                          (Just (attemptState (currentAttempt before)))
-                          (Just (attemptId (currentAttempt before)))
-                          (Just (taskCreatedAt before))
-                      _ -> emptyJournalExpectation
-                journal <- writeJournalIntent persistence expectation (JournalUpsert kind task)
-                case journal of
-                  Left err -> pure (Left (StorePersistenceError (persistenceErrorText err)))
-                  Right (intentId, path) -> do
-                    let reconcile = do
-                          atomically $ writeTVar (persistenceBroken persistence) True
-                          loaded <- loadStoreUnlocked persistence
-                          case loaded of
-                            Left _ -> pure Nothing
-                            Right store -> do
-                              atomically $ modifyTVar' storeVar (replaceTaskMap store)
-                              atomically $ writeTVar (persistenceBroken persistence) False
-                              pure (Just (getTask (taskId task) store == Right task))
-                        removeOnSuccess =
-                          when (mode == MetadataRecovery) (removeJournalIntent persistence intentId path)
-                    persisted <- restore
-                      (do
-                        result <- persistTaskUnlocked persistence task
-                        case result of
-                          Left err -> pure (Left err)
+              Right task ->
+                case (mode, getTask tid current) of
+                  (MetadataRecovery, Left err) -> pure (Left err)
+                  _ -> do
+                    let kind = case mode of
+                          MetadataRecovery -> RecoveryJournal
+                          MetadataPendingInsert -> PendingInsertJournal
+                    let expectation = case (mode, getTask tid current) of
+                          (MetadataRecovery, Right before) ->
+                            JournalExpectation
+                              (Just (attemptState (currentAttempt before)))
+                              (Just (attemptId (currentAttempt before)))
+                              (Just (taskCreatedAt before))
+                          _ -> emptyJournalExpectation
+                    journal <- writeJournalIntent persistence expectation (JournalUpsert kind task)
+                    case journal of
+                      Left err -> pure (Left (StorePersistenceError (persistenceErrorText err)))
+                      Right (intentId, path) -> do
+                        let reconcile = do
+                              atomically $ writeTVar (persistenceBroken persistence) True
+                              loaded <- loadStoreUnlocked persistence
+                              case loaded of
+                                Left _ -> pure Nothing
+                                Right store -> do
+                                  atomically $ modifyTVar' storeVar (replaceTaskMap store)
+                                  atomically $ writeTVar (persistenceBroken persistence) False
+                                  pure (Just (getTask (taskId task) store == Right task))
+                            removeOnSuccess =
+                              when (mode == MetadataRecovery) (removeJournalIntent persistence intentId path)
+                        persisted <- restore
+                          (do
+                            result <- persistTaskUnlocked persistence task
+                            case result of
+                              Left err -> pure (Left err)
+                              Right () -> do
+                                injected <- readIORef (persistenceBeforePublish persistence)
+                                when injected (throwIO (userError "injected failure before metadata publication"))
+                                pure (Right ())
+                          )
+                          `onException` void reconcile
+                        case persisted of
+                          Left err -> do
+                            reconciled <- reconcile
+                            case reconciled of
+                              Just True -> do
+                                removeOnSuccess
+                                pure (Right ())
+                              _ -> pure (Left (StorePersistenceError (persistenceErrorText err)))
                           Right () -> do
-                            injected <- readIORef (persistenceBeforePublish persistence)
-                            when injected (throwIO (userError "injected failure before metadata publication"))
-                            pure (Right ())
-                      )
-                      `onException` void reconcile
-                    case persisted of
-                      Left err -> do
-                        reconciled <- reconcile
-                        case reconciled of
-                          Just True -> do
+                            atomically $ modifyTVar' storeVar (publishTask task)
                             removeOnSuccess
                             pure (Right ())
-                          _ -> pure (Left (StorePersistenceError (persistenceErrorText err)))
-                      Right () -> do
-                        atomically $ modifyTVar' storeVar (publishTask task)
-                        removeOnSuccess
-                        pure (Right ())
 
 confirmPendingInsert :: Persistence -> TaskId -> IO ()
 confirmPendingInsert persistence tid =
@@ -774,7 +760,7 @@ confirmPendingInsert persistence tid =
         case getTask tid store of
           Right task
             | attemptState (currentAttempt task) == Queued -> pure ()
-          _ -> removeJournalByExtension persistence tid ".pending"
+          _ -> removeJournalIfKind persistence tid PendingInsertJournal
       Left _ -> pure ()
 
 discardPersistedTask :: Persistence -> TVar Store -> Task -> IO (Either StoreError ())
