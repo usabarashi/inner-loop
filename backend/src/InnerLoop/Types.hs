@@ -36,6 +36,8 @@ module InnerLoop.Types
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (String), object, withObject, withText, (.:), (.:?), (.=))
+import qualified Data.Aeson as Aeson
+import Data.Aeson.Types (Parser)
 import Data.Char (isControl)
 import Data.List (find)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -208,6 +210,23 @@ data TaskSpec = TaskSpec
   }
   deriving stock (Eq, Show)
 
+instance ToJSON TaskSpec where
+  toJSON spec =
+    object
+      [ "prompt" .= taskPrompt spec
+      , "repository" .= taskRepository spec
+      , "model" .= taskModel spec
+      , "resources" .= taskResources spec
+      ]
+
+instance FromJSON TaskSpec where
+  parseJSON = withObject "TaskSpec" $ \objectValue ->
+    TaskSpec
+      <$> objectValue .: "prompt"
+      <*> objectValue .:? "repository"
+      <*> objectValue .:? "model"
+      <*> objectValue .:? "resources"
+
 data LogStream
   = AgentStream
   | RunnerStream
@@ -313,6 +332,58 @@ currentAttempt = NE.last . taskAttempts
 
 findAttempt :: AttemptId -> Task -> Maybe Attempt
 findAttempt aid task = find ((== aid) . attemptId) (NE.toList (taskAttempts task))
+
+instance ToJSON Attempt where
+  toJSON attempt =
+    object
+      [ "attempt_id" .= attemptId attempt
+      , "state" .= attemptState attempt
+      , "step" .= attemptStep attempt
+      , "created_at" .= attemptCreatedAt attempt
+      , "updated_at" .= attemptUpdatedAt attempt
+      , "started_at" .= attemptStartedAt attempt
+      , "finished_at" .= attemptFinishedAt attempt
+      , "reason" .= attemptReason attempt
+      , "exit_code" .= attemptExitCode attempt
+      , "changed_files" .= attemptChangedFiles attempt
+      ]
+
+instance FromJSON Attempt where
+  parseJSON = withObject "Attempt" $ \objectValue ->
+    Attempt
+      <$> objectValue .: "attempt_id"
+      <*> objectValue .: "state"
+      <*> objectValue .:? "step"
+      <*> objectValue .: "created_at"
+      <*> objectValue .: "updated_at"
+      <*> objectValue .:? "started_at"
+      <*> objectValue .:? "finished_at"
+      <*> objectValue .:? "reason"
+      <*> objectValue .:? "exit_code"
+      <*> objectValue .: "changed_files"
+
+instance ToJSON Task where
+  toJSON task =
+    object
+      [ "task_id" .= taskId task
+      , "spec" .= taskSpec task
+      , "client" .= taskClient task
+      , "created_at" .= taskCreatedAt task
+      , "attempts" .= NE.toList (taskAttempts task)
+      ]
+
+instance FromJSON Task where
+  parseJSON = withObject "Task" $ \objectValue -> do
+    attempts <- objectValue .: "attempts" :: Parser [Attempt]
+    case attempts of
+      [] -> fail "task must have at least one attempt"
+      first : rest ->
+        Task
+          <$> objectValue .: "task_id"
+          <*> objectValue .: "spec"
+          <*> objectValue .: "client"
+          <*> objectValue .: "created_at"
+          <*> pure (first :| rest)
 
 data TaskStatus = TaskStatus
   { statusTaskId :: TaskId

@@ -324,6 +324,11 @@ withCheckout env tid action = mask $ \restore -> do
       putMVar done ()
 
 
+isPersistenceFailure :: StoreError -> Bool
+isPersistenceFailure err = case err of
+  StorePersistenceError _ -> True
+  _ -> False
+
 insertTaskIfAccepting :: AppEnv -> Task -> IO (Maybe Bool)
 insertTaskIfAccepting env task =
   case envPersistence env of
@@ -342,8 +347,13 @@ insertTaskIfAccepting env task =
       if not accepting
         then pure Nothing
         else do
-          result <- withMetadata persistence (envStore env) $ \store -> (, taskId task) <$> insertTask task store
-          pure (Just (either (const False) (const True) result))
+          result <- withMetadataPendingInsert persistence (envStore env) $ \store -> (, taskId task) <$> insertTask task store
+          case result of
+            Right () -> pure (Just True)
+            Left err -> do
+              when (isPersistenceFailure err) $
+                void (discardPersistedTask persistence (envStore env) task)
+              pure (Just False)
 
 startPrepared :: AppEnv -> StartTaskRequest -> ClientLabel -> UTCTime -> TaskId -> AttemptId -> IO (Either (Status, Text, Text) StartTaskResponse)
 startPrepared env request client now tid aid = mask $ \restore -> do
@@ -413,6 +423,7 @@ startPrepared env request client now tid aid = mask $ \restore -> do
                     launched <- launchTask (envRunner env) tid aid cwd spec
                     case launched of
                       Right () -> do
+                        forM_ (envPersistence env) $ \persistence -> confirmPendingInsert persistence tid
                         writeIORef owned True
                         pure (Right (StartTaskResponse tid))
                       Left _ -> do

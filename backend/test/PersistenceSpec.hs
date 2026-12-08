@@ -119,6 +119,128 @@ spec = describe "metadata persistence" $ do
       Left err -> expectationFailure (show err)
       Right task -> attemptState (currentAttempt task) `shouldBe` Starting
 
+  it "retires a journal entry after a committed write" $ withDatabase $ \persistence -> do
+    store <- newTVarIO emptyStore
+    setBeforePublishFailure persistence True
+    first <-
+      try
+        ( withMetadata persistence store $ \current ->
+            (, taskId queuedTask) <$> insertTask queuedTask current
+        ) :: IO (Either IOException (Either StoreError ()))
+    first `shouldSatisfy` isLeft
+    setBeforePublishFailure persistence False
+    recovered <- recoverJournal persistence
+    recovered `shouldBe` Right ()
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value -> getTask (taskId queuedTask) value `shouldBe` Right queuedTask
+
+  it "discards a pending insert journal when startup replays it" $ withDatabase $ \persistence -> do
+    store <- newTVarIO emptyStore
+    inserted <-
+      withMetadataPendingInsert persistence store $ \current ->
+        (, taskId queuedTask) <$> insertTask queuedTask current
+    inserted `shouldBe` Right ()
+    recovered <- recoverJournal persistence
+    recovered `shouldBe` Right ()
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value -> getTask (taskId queuedTask) value `shouldSatisfy` isLeft
+
+  it "keeps a pending insert when the task has left queued" $ withDatabase $ \persistence -> do
+    store <- newTVarIO emptyStore
+    inserted <-
+      withMetadataPendingInsert persistence store $ \current ->
+        (, taskId queuedTask) <$> insertTask queuedTask current
+    inserted `shouldBe` Right ()
+    persisted <- persistTask persistence startingTask
+    persisted `shouldBe` Right ()
+    recovered <- recoverJournal persistence
+    recovered `shouldBe` Right ()
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value ->
+        case getTask (taskId queuedTask) value of
+          Left err -> expectationFailure (show err)
+          Right task -> attemptState (currentAttempt task) `shouldBe` Starting
+
+  it "replays a terminal transition that could not be committed" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+    let path = directory </> "state.db"
+    opened <- openPersistence path
+    persistence <- either (fail . show) pure opened
+    persisted <- persistTask persistence runningTask
+    persisted `shouldBe` Right ()
+    store <- newTVarIO (either (error . show) id (insertTask runningTask emptyStore))
+    reader <- SQLite.open path
+    SQLite.execute_ reader "BEGIN"
+    _ <- SQLite.query_ reader "SELECT task_id FROM tasks" :: IO [SQLite.Only String]
+    failed <-
+      withMetadata persistence store $ \current ->
+        (, taskId runningTask) <$> applyTaskEvent t2 (taskId runningTask) Complete current
+    failed `shouldSatisfy` isLeft
+    SQLite.execute_ reader "ROLLBACK"
+    SQLite.close reader
+    recovered <- recoverJournal persistence
+    recovered `shouldBe` Right ()
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value ->
+        case getTask (taskId runningTask) value of
+          Left err -> expectationFailure (show err)
+          Right task -> attemptState (currentAttempt task) `shouldBe` Succeeded
+    closePersistence persistence
+
+  it "replays a delete that could not be committed" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+    let path = directory </> "state.db"
+    opened <- openPersistence path
+    persistence <- either (fail . show) pure opened
+    persisted <- persistTask persistence queuedTask
+    persisted `shouldBe` Right ()
+    store <- newTVarIO (either (error . show) id (insertTask queuedTask emptyStore))
+    reader <- SQLite.open path
+    SQLite.execute_ reader "BEGIN"
+    _ <- SQLite.query_ reader "SELECT task_id FROM tasks" :: IO [SQLite.Only String]
+    failed <- deletePersistedTask persistence store (taskId queuedTask)
+    failed `shouldSatisfy` isLeft
+    SQLite.execute_ reader "ROLLBACK"
+    SQLite.close reader
+    recovered <- recoverJournal persistence
+    recovered `shouldBe` Right ()
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value -> getTask (taskId queuedTask) value `shouldSatisfy` isLeft
+    closePersistence persistence
+
+  it "does not replay a delete tombstone over a newer task" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+    let path = directory </> "state.db"
+    opened <- openPersistence path
+    persistence <- either (fail . show) pure opened
+    persisted <- persistTask persistence queuedTask
+    persisted `shouldBe` Right ()
+    store <- newTVarIO (either (error . show) id (insertTask queuedTask emptyStore))
+    reader <- SQLite.open path
+    SQLite.execute_ reader "BEGIN"
+    _ <- SQLite.query_ reader "SELECT task_id FROM tasks" :: IO [SQLite.Only String]
+    failed <- deletePersistedTask persistence store (taskId queuedTask)
+    failed `shouldSatisfy` isLeft
+    SQLite.execute_ reader "ROLLBACK"
+    SQLite.close reader
+    let newer = queuedTask {taskCreatedAt = t1}
+    replaced <- persistTask persistence newer
+    replaced `shouldBe` Right ()
+    recovered <- recoverJournal persistence
+    recovered `shouldSatisfy` isLeft
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value -> getTask (taskId queuedTask) value `shouldBe` Right newer
+    closePersistence persistence
+
   it "preserves the log cache when publishing a task snapshot" $ do
     let inserted = either (error . show) id (insertTask queuedTask emptyStore)
         (_, withLog) = either (error . show) id (appendLogMessage (taskId queuedTask) t0 AgentStream InfoLevel "line" inserted)
@@ -184,6 +306,18 @@ terminalTask =
           case applyTaskEvent t2 (taskId queuedTask) Complete store2 of
             Left err -> error (show err)
             Right store3 -> either (error . show) id (getTask (taskId queuedTask) store3)
+
+startingTask :: Task
+startingTask =
+  case applyTaskEvent t1 (taskId queuedTask) Dispatch =<< insertTask queuedTask emptyStore of
+    Left err -> error (show err)
+    Right store -> either (error . show) id (getTask (taskId queuedTask) store)
+
+runningTask :: Task
+runningTask =
+  case applyTaskEvent t1 (taskId queuedTask) AgentReady =<< insertTask startingTask emptyStore of
+    Left err -> error (show err)
+    Right store -> either (error . show) id (getTask (taskId queuedTask) store)
 
 resumeOnce :: Task -> Task
 resumeOnce task =
