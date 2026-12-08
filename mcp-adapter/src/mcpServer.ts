@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { ApiError, type ApiClient } from "./apiClient.js";
+import { ApiError, isValidTaskId, type ApiClient } from "./apiClient.js";
 
 const resourcesSchema = z.object({
   cpu: z.number().int().positive().optional(),
@@ -31,7 +31,11 @@ const getSessionSchema = z.object({
 });
 
 const resumeTaskSchema = z.object({
-  task_id: z.string().min(1).max(128),
+  task_id: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(isValidTaskId, "invalid task_id"),
 });
 
 function success(value: unknown): CallToolResult {

@@ -13,7 +13,7 @@ import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveInt
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawnWithSession, localStop, newRunnerWithPersistence, piArgumentsWithSession)
 import InnerLoop.Container.Runner (nspawnSpawn, nspawnStop)
-import InnerLoop.Persistence (Persistence, loadPersistedStore, openPersistence, persistenceErrorText, queuedStartupAttempts, reconcileStartup, recoverJournal)
+import InnerLoop.Persistence (Persistence, loadPersistedStore, openPersistence, persistenceErrorText, queuedStartupAttempts, reconcilePendingResumes, reconcileStartup, recoverJournal)
 import InnerLoop.Store (Store, emptyStore, getTasks, loadTaskLogsInto, newLogWriter, storeErrorText)
 import InnerLoop.Types (attemptIdText, stateToText, taskId, taskIdText)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
@@ -58,6 +58,14 @@ main = do
         Right taskIds ->
           forM_ taskIds $ \tid ->
             hPutStrLn stderr ("warning: marked task " <> T.unpack (taskIdText tid) <> " as interrupted after restart")
+      pending <- reconcilePendingResumes handle store
+      case pending of
+        Left (tid, err) -> do
+          hPutStrLn stderr ("cannot fail pending resume for task " <> T.unpack (taskIdText tid) <> ": " <> T.unpack (storeErrorText err))
+          exitFailure
+        Right taskIds ->
+          forM_ taskIds $ \tid ->
+            hPutStrLn stderr ("warning: failed pending resume task " <> T.unpack (taskIdText tid) <> " after restart")
       queued <- queuedStartupAttempts <$> readTVarIO store
       forM_ queued $ \(tid, aid, state) ->
         hPutStrLn stderr ("warning: queued task " <> T.unpack (taskIdText tid) <> " attempt " <> T.unpack (attemptIdText aid) <> " is " <> T.unpack (stateToText state) <> "; it will not be dispatched after restart, cancel it")

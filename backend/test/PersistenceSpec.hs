@@ -106,6 +106,40 @@ spec = describe "metadata persistence" $ do
             lengthAttempts task `shouldBe` 2
             attemptState (currentAttempt task) `shouldBe` Queued
 
+  it "does not publish a resumed attempt when the journal write fails" $ withDatabase $ \persistence -> do
+    store <- newTVarIO (rightOrFail (insertTask terminalTask emptyStore))
+    let oldAttempt = attemptId (currentAttempt terminalTask)
+        resumedAttempt = rightOrFail (mkAttemptId "attempt-resume")
+    setJournalSyncFailure persistence True
+    result <-
+      withMetadata persistence store $ \current ->
+        (, taskId terminalTask) <$> resumeTaskExpected t2 (taskId terminalTask) oldAttempt resumedAttempt current
+    result `shouldSatisfy` isLeft
+    setJournalSyncFailure persistence False
+    after <- readTVarIO store
+    case getTask (taskId terminalTask) after of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        lengthAttempts task `shouldBe` 1
+        attemptId (currentAttempt task) `shouldBe` oldAttempt
+
+  it "fails a queued resume left without a runner on restart" $ withDatabase $ \persistence -> do
+    store <- newTVarIO (rightOrFail (insertTask terminalTask emptyStore))
+    let oldAttempt = attemptId (currentAttempt terminalTask)
+        resumedAttempt = rightOrFail (mkAttemptId "attempt-resume")
+    appended <-
+      withMetadata persistence store $ \current ->
+        (, taskId terminalTask) <$> resumeTaskExpectedPending t2 (taskId terminalTask) oldAttempt resumedAttempt current
+    appended `shouldBe` Right ()
+    reconciled <- reconcilePendingResumes persistence store
+    reconciled `shouldBe` Right [taskId terminalTask]
+    after <- readTVarIO store
+    case getTask (taskId terminalTask) after of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        lengthAttempts task `shouldBe` 2
+        attemptState (currentAttempt task) `shouldBe` Failed
+
   it "preserves attempt history across a resume" $ withDatabase $ \persistence -> do
     let resumed = resumeOnce terminalTask
     persisted <- persistTask persistence resumed

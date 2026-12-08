@@ -5,7 +5,7 @@ module Main (main) where
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
 import Data.IORef (atomicModifyIORef', newIORef)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
-import Control.Monad (void)
+import Control.Monad (void, when)
 import Control.Exception (IOException, bracket, finally, try)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
@@ -399,6 +399,24 @@ spec = describe "HTTP API" $ do
     case getTask tid stored of
       Left err -> expectationFailure (show err)
       Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 2
+
+  it "fails the resumed attempt when the pre-launch hook throws" $ withResumeApi $ \env _ _ releasePath -> do
+    calls <- newIORef (0 :: Int)
+    let hook _ = do
+          call <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
+          when (call == 2) (ioError (userError "resume hook failed"))
+    response <- startTask (env { envBeforeLaunch = hook }) (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    _ <- try (postPath (env { envBeforeLaunch = hook }) ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])) :: IO (Either IOException SResponse)
+    waitForTerminal env tid `shouldReturn` "failed"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        length (NE.toList (taskAttempts task)) `shouldBe` 2
+        attemptState (currentAttempt task) `shouldBe` Failed
 
   it "fails the resumed attempt when launch fails" $ withResumeLaunchFailureApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])

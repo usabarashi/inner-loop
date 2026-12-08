@@ -16,6 +16,10 @@ export interface StartTaskResponse {
   task_id: string;
 }
 
+export function isValidTaskId(value: string): boolean {
+  return /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(value);
+}
+
 export interface ResumeTaskResponse {
   task_id: string;
   attempt_id: string;
@@ -103,6 +107,9 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       return request(`/v1/tasks/${encodeURIComponent(taskId)}`, { method: "GET" }, "inner-loop API request timed out");
     },
     async resumeTask(taskId) {
+      if (!isValidTaskId(taskId)) {
+        throw new ApiError("invalid_request", "invalid task_id");
+      }
       const body = await request(
         `/v1/tasks/${encodeURIComponent(taskId)}/resume`,
         { method: "POST" },
@@ -113,7 +120,8 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
         body === null ||
         typeof (body as ResumeTaskResponse).task_id !== "string" ||
         typeof (body as ResumeTaskResponse).attempt_id !== "string" ||
-        typeof (body as ResumeTaskResponse).state !== "string"
+        typeof (body as ResumeTaskResponse).state !== "string" ||
+        (body as ResumeTaskResponse).task_id !== taskId
       ) {
         throw new ApiError("invalid_response", "inner-loop API returned an invalid response");
       }

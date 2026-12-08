@@ -231,6 +231,7 @@ Response (draft): `202 Accepted`
 - The new attempt reuses the task specification, workspace, and Pi session. The API sends a fixed continuation message, not the original prompt again. This message and the following behavior are provisional.
 - If the task workspace or a Pi session matching the task ID and canonical workspace is missing, return `409 resume_workspace_missing` or `409 resume_session_missing`; do not silently start a fresh session.
 - Only one concurrent resume appends an attempt. Losing requests return `409 task_not_resumable`.
+- A resumed attempt is marked internally as `resume_launch` until the runner takes ownership. If the API stops before ownership transfer, startup fails that queued attempt with `startup_error` instead of leaving it queued without a runner.
 - The local runner supports this endpoint. The nspawn runner returns `501 resume_unavailable` before changing metadata because workspace retention and restart-after-stop are not implemented.
 - Resume does not prove that an old process is gone. The operator must verify cleanup before resuming an `interrupted` task (ADR-0013).
 

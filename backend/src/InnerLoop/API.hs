@@ -585,28 +585,36 @@ resumePrepared env tid aid client now = do
                   sessionExists <- resumeSessionAvailable env tid cwd
                   if not sessionExists
                     then pure (Left (status409, "resume_session_missing", "task session is missing"))
-                    else do
-                      appended <- applyResumeTransition env now tid aid
+                    else mask $ \restore -> do
+                      owned <- newIORef False
+                      let cleanup = do
+                            isOwned <- readIORef owned
+                            unless isOwned (failResumedAttemptBestEffort env tid aid)
+                      appended <- restore (applyResumeTransition env now tid (attemptId current) aid) `onException` cleanup
                       case appended of
                         Left (StoreResumeNotTerminal _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
+                        Left (StoreResumeNotCurrent _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
                         Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
                         Left _ -> pure (Left (status500, "internal_error", "internal server error"))
                         Right () -> do
-                          logged <- appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")
+                          logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
                           case logged of
                             Left _ -> do
-                              failResumedAttempt env tid aid
+                              cleanup
                               pure (Left (status500, "internal_error", "internal server error"))
                             Right () -> do
-                              envBeforeLaunch env tid
-                              let spec = (taskSpec task) { taskPrompt = resumePromptText }
-                              launched <- launchTask (envRunner env) tid aid cwd spec
+                              restore (envBeforeLaunch env tid) `onException` cleanup
+                              launched <- launchTask (envRunner env) tid aid cwd (resumeSpec task) `onException` cleanup
                               case launched of
-                                Right () -> pure (Right (ResumeTaskResponse tid aid Queued))
-                                Left err -> do
-                                  void $ appendRunnerLog (envRunner env) tid now RunnerStream ("resume launch failed: " <> runnerErrorText err)
-                                  failResumedAttempt env tid aid
+                                Right () -> do
+                                  writeIORef owned True
+                                  pure (Right (ResumeTaskResponse tid aid Queued))
+                                Left _ -> do
+                                  cleanup
                                   pure (Left (status500, "internal_error", "internal server error"))
+
+resumeSpec :: Task -> TaskSpec
+resumeSpec task = (taskSpec task) { taskPrompt = resumePromptText }
 
 resumeWorkspace :: AppEnv -> Task -> FilePath
 resumeWorkspace env task =
@@ -649,7 +657,7 @@ maxPiSessionHeaderBytes :: Int
 maxPiSessionHeaderBytes = 4096
 
 readPiSessionHeader :: FilePath -> IO (Maybe PiSessionHeader)
-readPiSessionHeader path = do
+readPiSessionHeader path = mask $ \restore -> do
   opened <- try (openFd path ReadOnly defaultFileFlags { nonBlock = True, nofollow = True, cloexec = True }) :: IO (Either IOException Fd)
   case opened of
     Left _ -> pure Nothing
@@ -664,16 +672,17 @@ readPiSessionHeader path = do
               case converted of
                 Left _ -> closeFd fd >> pure Nothing
                 Right handle -> do
-                  result <- try (BS.hGet handle maxPiSessionHeaderBytes `finally` hClose handle) :: IO (Either IOException BS.ByteString)
+                  result <- try (restore (BS.hGet handle maxPiSessionHeaderBytes) `finally` hClose handle) :: IO (Either IOException BS.ByteString)
                   pure $ case result of
                     Left _ -> Nothing
                     Right bytes ->
                       let (line, rest) = BS.break (== 10) bytes
                        in if BS.null rest then Nothing else either (const Nothing) Just (eitherDecodeStrict' line)
 
-applyResumeTransition :: AppEnv -> UTCTime -> TaskId -> AttemptId -> IO (Either StoreError ())
-applyResumeTransition env now tid aid =
-  let transition store = (, tid) <$> resumeTask now tid aid store
+
+applyResumeTransition :: AppEnv -> UTCTime -> TaskId -> AttemptId -> AttemptId -> IO (Either StoreError ())
+applyResumeTransition env now tid predecessor aid =
+  let transition store = (, tid) <$> resumeTaskExpectedPending now tid predecessor aid store
    in case envPersistence env of
         Nothing -> atomically $ do
           store <- readTVar (envStore env)
@@ -682,20 +691,28 @@ applyResumeTransition env now tid aid =
             Right (updated, _) -> writeTVar (envStore env) updated >> pure (Right ())
         Just persistence -> withMetadata persistence (envStore env) transition
 
-failResumedAttempt :: AppEnv -> TaskId -> AttemptId -> IO ()
+failResumedAttemptBestEffort :: AppEnv -> TaskId -> AttemptId -> IO ()
+failResumedAttemptBestEffort env tid aid =
+  mask $ \_ -> retry
+  where
+    retry = do
+      result <- try (failResumedAttempt env tid aid) :: IO (Either IOException (Either StoreError ()))
+      case result of
+        Right (Right ()) -> pure ()
+        Right (Left (StorePersistenceError _)) -> threadDelay 1000000 >> retry
+        Right (Left _) -> pure ()
+        Left _ -> threadDelay 1000000 >> retry
+failResumedAttempt :: AppEnv -> TaskId -> AttemptId -> IO (Either StoreError ())
 failResumedAttempt env tid aid = do
   now <- getCurrentTime
   let transition store = (, tid) <$> applyTaskEventForAttempt now tid aid (Fail StartupError) store
-  result <- case envPersistence env of
+  case envPersistence env of
     Nothing -> atomically $ do
       store <- readTVar (envStore env)
       case transition store of
         Left err -> pure (Left err)
         Right (updated, _) -> writeTVar (envStore env) updated >> pure (Right ())
     Just persistence -> withMetadata persistence (envStore env) transition
-  case result of
-    Left _ -> pure ()
-    Right () -> pure ()
 
 repositoryErrorStatus :: RepositoryError -> Status
 repositoryErrorStatus RepositoryNotAllowed = status400

@@ -30,7 +30,7 @@ import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Container.Unit
-import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask, reconcileStartup)
+import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask, reconcileStartup, setJournalSyncFailure)
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
@@ -205,6 +205,13 @@ main = hspec $ do
           case findAttempt sampleAttemptId task of
             Nothing -> expectationFailure "old attempt missing after resume"
             Just oldAttempt -> attemptState oldAttempt `shouldBe` Succeeded
+
+    it "rejects a resume whose expected predecessor is no longer current" $
+      case updateToSucceeded >>= resumeTask t2 sampleTaskId sampleAttemptId2 of
+        Left err -> expectationFailure (show err)
+        Right store ->
+          resumeTaskExpected t2 sampleTaskId sampleAttemptId (rightOrFail (mkAttemptId "attempt-3")) store
+            `shouldBe` Left (StoreResumeNotCurrent sampleTaskId sampleAttemptId)
 
     it "rejects a late event for an attempt that is no longer current" $
       case updateToSucceeded >>= resumeTask t2 sampleTaskId sampleAttemptId2 of
@@ -2073,6 +2080,43 @@ main = hspec $ do
               Right expected -> response `shouldBe` Just (Just expected)
 
   describe "runner" $ do
+    it "retries terminal publication until metadata is writable" $
+      withSystemTempDirectory "inner-loop-runner-terminal-retry" $ \directory -> do
+        let databasePath = directory </> "state.db"
+            readyPath = directory </> "ready"
+            releasePath = directory </> "release"
+        fake <- writeFakePi directory $ unlines
+          [ "touch " <> readyPath
+          , "while [ ! -f " <> releasePath <> " ]; do sleep 0.05; done"
+          , "exit 0"
+          ]
+        opened <- openPersistence databasePath
+        persistence <- either (\err -> expectationFailure (show err) >> fail "unreachable") pure opened
+        store <- newTaskStore
+        runner <- newRunnerWithPersistence (Just persistence) (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        waitForFile readyPath
+        setJournalSyncFailure persistence True
+        writeFile releasePath ""
+        waitForLogEntry store sampleTaskId "terminal state is not persisted yet"
+        running <- currentAttemptIO store sampleTaskId
+        attemptState running `shouldBe` Running
+        setJournalSyncFailure persistence False
+        waitForTerminal store sampleTaskId `shouldReturn` Succeeded
+        waitForRunnerIdle runner sampleTaskId
+        closePersistence persistence
+        reopened <- openPersistence databasePath
+        finalPersistence <- either (\err -> expectationFailure (show err) >> fail "unreachable") pure reopened
+        loaded <- loadPersistedStore finalPersistence
+        case loaded of
+          Left err -> expectationFailure (show err)
+          Right value -> do
+            let reloadedAttempt = currentAttempt (rightOrFail (getTask sampleTaskId value))
+            attemptId reloadedAttempt `shouldBe` sampleAttemptId
+            attemptState reloadedAttempt `shouldBe` Succeeded
+        closePersistence finalPersistence
+
     it "reconciles a running task to cancelled when no live runner exists after restart" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory "exit 0"
@@ -2723,6 +2767,17 @@ writeFakePi directory body = do
 
 waitForTerminal :: TVar Store -> TaskId -> IO TaskState
 waitForTerminal store tid = waitForState store tid isTerminal
+
+waitForLogEntry :: TVar Store -> TaskId -> T.Text -> IO ()
+waitForLogEntry store tid needle = go (200 :: Int)
+  where
+    go 0 = expectationFailure ("log entry not observed: " <> T.unpack needle) >> error "timeout"
+    go remaining = do
+      stored <- readTVarIO store
+      let found = case logsFor tid stored of
+            Right entries -> any (T.isInfixOf needle . logMessage) entries
+            Left _ -> False
+      if found then pure () else threadDelay 10000 >> go (remaining - 1)
 
 waitForRunnerIdle :: Runner -> TaskId -> IO ()
 waitForRunnerIdle runner tid = go (100 :: Int)

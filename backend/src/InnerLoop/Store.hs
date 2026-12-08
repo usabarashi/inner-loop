@@ -16,6 +16,10 @@ module InnerLoop.Store
   , applyTaskEvent
   , applyTaskEventForAttempt
   , resumeTask
+  , resumeTaskExpected
+  , resumeTaskExpectedPending
+  , resumeLaunchStep
+  , cancelQueuedTask
   , setAttemptStep
   , setAttemptExitCode
   , setChangedFiles
@@ -68,6 +72,8 @@ data StoreError
   | StoreTransitionError TransitionError
   | StoreAttemptNotCurrent TaskId AttemptId
   | StoreResumeNotTerminal TaskState
+  | StoreResumeNotCurrent TaskId AttemptId
+  | StoreTaskNotQueued TaskState
   | StoreTerminalAttempt TaskState
   | StoreAttemptAlreadyExists AttemptId
   | StoreLogOrderError TaskId
@@ -83,6 +89,8 @@ storeErrorText err = case err of
   StoreTransitionError transitionError -> "invalid transition: " <> T.pack (show transitionError)
   StoreAttemptNotCurrent tid aid -> "attempt is not current: " <> taskIdText tid <> " " <> attemptIdText aid
   StoreResumeNotTerminal taskState -> "cannot resume from state: " <> stateToText taskState
+  StoreResumeNotCurrent tid aid -> "resume predecessor is not current: " <> taskIdText tid <> " " <> attemptIdText aid
+  StoreTaskNotQueued state -> "task is not queued: " <> stateToText state
   StoreTerminalAttempt taskState -> "cannot update terminal attempt: " <> stateToText taskState
   StoreAttemptAlreadyExists aid -> "attempt already exists: " <> attemptIdText aid
   StoreLogOrderError tid -> "log sequence is not strictly increasing for task: " <> taskIdText tid
@@ -169,7 +177,17 @@ applyTaskEvent now tid event store = do
   task <- getTask tid store
   case transition (attemptState (currentAttempt task)) event of
     Left transitionError -> Left (StoreTransitionError transitionError)
-    Right newState -> updateAttemptStateUnchecked now tid newState (eventReason event) store
+    Right newState -> do
+      cleared <- clearResumeMarker now tid event store
+      updateAttemptStateUnchecked now tid newState (eventReason event) cleared
+
+clearResumeMarker :: UTCTime -> TaskId -> TaskEvent -> Store -> Either StoreError Store
+clearResumeMarker now tid Dispatch store = do
+  task <- getTask tid store
+  if attemptStep (currentAttempt task) == Just resumeLaunchStep
+    then updateCurrentAttempt now tid (\attempt -> attempt {attemptStep = Nothing}) store
+    else Right store
+clearResumeMarker _ _ _ store = Right store
 
 applyTaskEventForAttempt :: UTCTime -> TaskId -> AttemptId -> TaskEvent -> Store -> Either StoreError Store
 applyTaskEventForAttempt now tid aid event store = do
@@ -213,15 +231,29 @@ eventReason event = case event of
   _ -> Nothing
 
 resumeTask :: UTCTime -> TaskId -> AttemptId -> Store -> Either StoreError Store
-resumeTask now tid newAttemptId store = do
+resumeTask now tid newAttemptId = resumeTaskFrom now tid Nothing newAttemptId
+
+resumeTaskExpected :: UTCTime -> TaskId -> AttemptId -> AttemptId -> Store -> Either StoreError Store
+resumeTaskExpected now tid expectedAttemptId newAttemptId = resumeTaskFrom now tid (Just expectedAttemptId) newAttemptId
+
+resumeTaskExpectedPending :: UTCTime -> TaskId -> AttemptId -> AttemptId -> Store -> Either StoreError Store
+resumeTaskExpectedPending now tid expectedAttemptId newAttemptId store = do
+  resumed <- resumeTaskExpected now tid expectedAttemptId newAttemptId store
+  setAttemptStep now tid (Just resumeLaunchStep) resumed
+
+resumeLaunchStep :: Text
+resumeLaunchStep = "resume_launch"
+
+resumeTaskFrom :: UTCTime -> TaskId -> Maybe AttemptId -> AttemptId -> Store -> Either StoreError Store
+resumeTaskFrom now tid expectedAttemptId newAttemptId store = do
   task <- getTask tid store
   let current = currentAttempt task
-  if not (isTerminal (attemptState current))
-    then Left (StoreResumeNotTerminal (attemptState current))
-    else
-      if any ((== newAttemptId) . attemptId) (NE.toList (taskAttempts task))
-        then Left (StoreAttemptAlreadyExists newAttemptId)
-        else
+  case expectedAttemptId of
+    Just expected | attemptId current /= expected -> Left (StoreResumeNotCurrent tid expected)
+    _
+      | not (isTerminal (attemptState current)) -> Left (StoreResumeNotTerminal (attemptState current))
+      | any ((== newAttemptId) . attemptId) (NE.toList (taskAttempts task)) -> Left (StoreAttemptAlreadyExists newAttemptId)
+      | otherwise ->
           let attempt =
                 Attempt
                   { attemptId = newAttemptId
@@ -236,7 +268,19 @@ resumeTask now tid newAttemptId store = do
                   , attemptChangedFiles = []
                   }
               attempts = taskAttempts task <> (attempt :| [])
-          in pure store {storeTasks = Map.insert tid (task {taskAttempts = attempts}) (storeTasks store)}
+           in pure store {storeTasks = Map.insert tid (task {taskAttempts = attempts}) (storeTasks store)}
+
+cancelQueuedTask :: UTCTime -> TaskId -> AttemptId -> Store -> Either StoreError Store
+cancelQueuedTask now tid aid store = do
+  task <- getTask tid store
+  let current = currentAttempt task
+  if attemptId current /= aid
+    then Left (StoreAttemptNotCurrent tid aid)
+    else if attemptState current /= Queued
+      then Left (StoreTaskNotQueued (attemptState current))
+      else do
+        cancelling <- applyTaskEvent now tid RequestCancel store
+        applyTaskEvent now tid TeardownComplete cancelling
 
 ensureMutableAttempt :: Store -> TaskId -> Either StoreError ()
 ensureMutableAttempt store tid = do

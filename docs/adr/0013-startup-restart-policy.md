@@ -23,7 +23,7 @@ Use option A: mark attempts that were live at startup as `interrupted`, never re
   - `queued` attempts remain `queued` and are not dispatched automatically.
 - Reconciliation itself is persisted through the metadata journal before the API starts serving.
 - Startup assumes exclusive ownership of the SQLite database. Concurrent API processes against the same database are unsupported and could interrupt each other's live work.
-- A queued attempt is not interrupted because no environment was necessarily created. Its recovery remains an open policy: it stays queued until cancelled. The current resume endpoint accepts only terminal attempts.
+- A queued attempt is not interrupted because no environment was necessarily created. It normally stays queued until cancelled. A queued attempt carrying the internal `resume_launch` marker is failed with `startup_error`: resume admitted it but no runner owns it after restart. The current resume endpoint accepts only terminal attempts.
 - The API does not probe or kill an old process or container. A surviving environment from before the restart remains an operator concern.
 
 ## Consequences
