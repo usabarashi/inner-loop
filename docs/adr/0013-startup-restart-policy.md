@@ -23,7 +23,7 @@ Use option A: mark attempts that were live at startup as `interrupted`, never re
   - `queued` attempts remain `queued` and are not dispatched automatically.
 - Reconciliation itself is persisted through the metadata journal before the API starts serving.
 - Startup assumes exclusive ownership of the SQLite database. Concurrent API processes against the same database are unsupported and could interrupt each other's live work.
-- A queued attempt is not interrupted because no environment was necessarily created. Its recovery remains an open policy: it stays queued until cancelled or handled by a future resume path.
+- A queued attempt is not interrupted because no environment was necessarily created. Its recovery remains an open policy: it stays queued until cancelled. The current resume endpoint accepts only terminal attempts.
 - The API does not probe or kill an old process or container. A surviving environment from before the restart remains an operator concern.
 
 ## Consequences
@@ -34,7 +34,7 @@ Use option A: mark attempts that were live at startup as `interrupted`, never re
 - Queued tasks survive as queued records but do not make progress after restart. They must be cancelled or handled explicitly; cancelling a reloaded queued attempt works without a live runner.
 - If startup reconciliation fails after some attempts have already become `interrupted`, the process exits without logging warnings for those completed transitions. The persisted state is correct, and the next startup does not list them because they are no longer live, so that operational log is lost. This affects diagnostics only.
 - A task that was `cancelling` when the process stopped becomes `interrupted`, not `cancelled`. Clients that had just requested cancellation may therefore observe `interrupted` after restart.
-- Explicit resume is still deferred. When implemented, it creates a new attempt under the same task.
+- The local runner now exposes explicit resume, which creates a new attempt under the same task. It refuses to resume an `interrupted` attempt with `409 resume_interrupted_unverified`; an empty runner registry does not prove that an old process is gone. The nspawn runner returns `501 resume_unavailable`.
 - The policy applies to every API start: host reboot, service restart, crash, and deploy restart are treated the same.
 
 ## Alternatives
@@ -47,7 +47,8 @@ Use option A: mark attempts that were live at startup as `interrupted`, never re
 
 - How should a queued attempt be recovered: cancelled automatically, re-dispatched, or left for an explicit resume?
 - Should the API verify that no old environment survives before marking an attempt interrupted?
-- When is an explicit resume API added?
+- When will nspawn resume and workspace retention be designed?
+- How should process ownership be re-established so an `interrupted` task can be resumed safely?
 
 ## References
 

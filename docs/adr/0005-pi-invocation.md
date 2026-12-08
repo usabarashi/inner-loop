@@ -5,7 +5,7 @@
 - Source: Implementation brief sections 5.1, 5.4, 5.5, and M1-0
 - Deciders: User (on acceptance)
 
-> The runner can execute tasks. A real Pi smoke test observed `agent_end`, `agent_settled`, exit code 0, and a succeeded task, but the final-message success rule is still unverified. This ADR records the current proposal; it does not settle JSON versus RPC mode or session storage.
+> The runner can execute tasks. A real Pi smoke test observed `agent_end`, `agent_settled`, exit code 0, and a succeeded task, but the final-message success rule is still unverified. This ADR records the current proposal; it does not settle JSON versus RPC mode. Local per-task session storage is implemented provisionally; nspawn session mounting is not.
 
 ## Context
 
@@ -22,7 +22,8 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 ## Proposal
 
 - Invoke Pi once per task with `--mode json`, an explicit `--model` (task override or the default), `--`, and the prompt.
-- Do not pass `--no-session`. Use Pi's default session storage for now. A per-task session directory and the import/export format are deferred to phase (e).
+- Do not pass `--no-session`. The local runner passes `--session-dir <logRoot>/pi-sessions/<task_id>` and `--session-id <task_id>`. The session directory survives the process and is reused by a resumed attempt. The nspawn runner does not mount a session directory yet.
+- Resume sends a fixed continuation message to the existing session; it does not replay the original task prompt. The API opens candidates with no-follow and nonblocking flags, checks the opened descriptor for a regular file, and reads at most 4 KiB of header line; a FIFO or symlink cannot block or redirect the header read. This protects only the preflight read; it does not prove which file Pi opens when it launches. The header session ID must match the task ID and its canonical cwd must match the task workspace.
 - Store stdout and stderr as raw JSONL log lines. Parsing Pi events into steps and structured results is deferred until the real event contract is observed in M1-0.
 - Rule (decision): success requires exit code 0 and a final assistant message; `agent_settled` alone is not success.
 - M1-0 implementation gap: the current runner treats exit code 0 as the success candidate until the final-message event is verified.
@@ -38,10 +39,11 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 
 ## M1-0 smoke observation
 
-- Pi version: 1.7.0.
+- Pi version: 1.7.0 for the initial smoke test.
 - A read-only task through MCP → adapter → API → Pi reached `succeeded` with exit code 0 and no changed files.
 - Observed events included `agent_end` and `agent_settled`.
 - The runner still treats exit code 0 as the success condition. The final assistant-message rule and whether `AgentReady` means Pi can accept requests remain unverified.
+- Pi 1.8.0 local probes: two separate processes with the same cwd, `--session-dir`, and `--session-id`; the second process read a token from the first session. With an intended session and a newer unrelated session in the same directory, a third process using the intended ID read the intended token and left the unrelated file hash unchanged. This verifies local session selection and reuse, not nspawn or interrupted-process recovery.
 
 ## Known limitations
 
@@ -57,7 +59,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 ## Open questions
 
 1. Is `--mode json` or `--mode rpc` the right integration for cancellation and terminal-state detection?
-2. Where should per-task session storage live, and when should it be loaded or exported?
+2. Local per-task session storage is implemented under the log root. Where should nspawn store sessions, and when should they be loaded, exported, or deleted?
 3. What exact output proves success for the target Pi version?
 4. Should prompts be passed as arguments, stdin, or a session message?
 5. What are the supported Pi versions and their breaking-change policy?

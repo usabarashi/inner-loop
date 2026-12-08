@@ -56,6 +56,7 @@ Everything below is a proposal, not a decision.
 | `POST` | `/v1/tasks` | `start_task` | (a) |
 | `GET` | `/v1/tasks/{task_id}` | `get_status` | (a) |
 | `POST` | `/v1/tasks/{task_id}/cancel` (optional `attempt_id` query) | `cancel_task` | (a) API allowed; MCP exposure unconfirmed |
+| `POST` | `/v1/tasks/{task_id}/resume` | `resume_task` | (e) local runner only |
 | `GET` | `/v1/tasks/{task_id}/logs` | `get_logs` | (a) API allowed; MCP exposure unconfirmed |
 | `GET` | `/v1/sessions` | `list_sessions` | (e) |
 | `GET` | `/v1/sessions/{session_id}` | `get_session` | (e) |
@@ -212,7 +213,28 @@ Response (draft): `202 Accepted`
 - When `cancel_task` is exposed over MCP, `202 cancelling` (including a repeat while the same attempt is current) and `200 cancelled` from the queued shortcut map to tool success with `task_id`, `attempt_id`, and `state`. The terminal alternative's MCP result is unspecified until its HTTP response is decided. Map `409` to a tool error. Exposure in phase (a) is unconfirmed.
 - Whether `cancel_task` and `get_logs` are exposed as phase (a) MCP tools is unconfirmed. They may exist in the API without appearing in the MCP tool list.
 
-### 7. `get_logs` (`GET /v1/tasks/{task_id}/logs?since=...&limit=...`)
+### 7. `resume_task` (`POST /v1/tasks/{task_id}/resume`)
+
+Request (draft): no body.
+
+Response (draft): `202 Accepted`
+
+```json
+{
+  "task_id": "01JEXAMPLE...",
+  "attempt_id": "01JATTEMPT...",
+  "state": "queued"
+}
+```
+
+- The current attempt must be terminal. A non-terminal task, or a task whose runner is still cleaning up, returns `409 task_not_resumable`. An `interrupted` attempt returns `409 resume_interrupted_unverified`; an empty runner registry does not prove that an old process is gone.
+- The new attempt reuses the task specification, workspace, and Pi session. The API sends a fixed continuation message, not the original prompt again. This message and the following behavior are provisional.
+- If the task workspace or a Pi session matching the task ID and canonical workspace is missing, return `409 resume_workspace_missing` or `409 resume_session_missing`; do not silently start a fresh session.
+- Only one concurrent resume appends an attempt. Losing requests return `409 task_not_resumable`.
+- The local runner supports this endpoint. The nspawn runner returns `501 resume_unavailable` before changing metadata because workspace retention and restart-after-stop are not implemented.
+- Resume does not prove that an old process is gone. The operator must verify cleanup before resuming an `interrupted` task (ADR-0013).
+
+### 8. `get_logs` (`GET /v1/tasks/{task_id}/logs?since=...&limit=...`)
 
 | Query | Type | Required | Meaning | Status |
 | --- | --- | --- | --- | --- |
@@ -242,7 +264,7 @@ Response (draft):
 - The entry shape (`seq`, `ts`, `stream`, `level`, `message`) is a proposal. Normalize Pi events rather than returning them raw; add a `raw` field if raw events are needed (proposal).
 - Never log secrets, authorization headers, or environment values. Redact before output.
 
-### 8. `list_sessions` and `get_session`
+### 9. `list_sessions` and `get_session`
 
 > Implementation note (2026-12-08): ADR-0012 confirms that a session is exactly one task, so `session_id` equals `task_id`. The response fields and pagination below remain a proposal.
 
@@ -299,12 +321,13 @@ Response (draft):
 - `log_cursor` reflects the logs currently loaded into the API cache. If a task's JSONL load failed at startup, the cursor is `0`; clients should treat that as re-reading from the beginning.
 - The source memo does not define what "session contents" includes, so this shape is only a proposal.
 
-### 9. MCP tools (draft)
+### 10. MCP tools (draft)
 
 | Tool | Input | Output | Exposed in phase (a) |
 | --- | --- | --- | --- |
 | `start_task` | `prompt` (required), `repository`?, `model`?, `resources`? | `task_id` | Yes |
 | `get_status` | `task_id` | State, step, recent logs, changed files | Yes |
+| `resume_task` | `task_id` | New `attempt_id` and `queued` state | Local runner only |
 | `cancel_task` | `task_id` | Acceptance result | Unconfirmed (API may exist) |
 | `get_logs` | `task_id`, `since`?, `limit`? | Logs, `next_cursor` | Unconfirmed (API may exist) |
 | `list_sessions` | `limit`?, `cursor`? | Session list | No (phase e) |
@@ -317,7 +340,7 @@ Response (draft):
 - Transport is Streamable HTTP over HTTPS. Authentication is handled behind infrastructure-owned ingress. Do not add another auth mechanism to the adapter unilaterally.
 - The adapter is a thin layer and holds no state or logs. It can restart and re-read everything from the API.
 
-### 10. Additional instructions (undefined)
+### 11. Additional instructions (undefined)
 
 The first web UI includes a field for sending an additional instruction while a task runs. The source memo defines no API or MCP tool for it.
 
@@ -330,14 +353,14 @@ Proposal (do not implement, or mark clearly if the UI is built first):
   Response: `202 Accepted`. Delivery uses Pi RPC (`steer` / `follow_up`) or stdin. Not confirmed.
 - Whether to add an MCP tool is undecided. If added, its name and arguments require user confirmation.
 
-### 11. Log streaming (SSE proposal)
+### 12. Log streaming (SSE proposal)
 
 - `GET /v1/tasks/{task_id}/events` returning `text/event-stream` is one option.
 - Event types: `status`, `log`, `end` (draft).
 - SSE is a proposal, not a decision. Polling is sufficient if the detail screen requirements are met without it.
 - Even with SSE, `get_status` and `get_logs` remain the source of truth; SSE is only a notification path and may drop events.
 
-### 12. Error representation (draft)
+### 13. Error representation (draft)
 
 ```json
 {
@@ -362,7 +385,7 @@ Proposal (do not implement, or mark clearly if the UI is built first):
 - The shape of `details` is unconfirmed. Per-field validation details are one option.
 - MCP converts this error into a tool error. Do not pass the HTTP status code through as an MCP response field.
 
-### 13. TypeScript adapter versus native Haskell MCP (reference)
+### 14. TypeScript adapter versus native Haskell MCP (reference)
 
 | Option | Pros | Cons |
 | --- | --- | --- |
@@ -399,6 +422,7 @@ Proposal (do not implement, or mark clearly if the UI is built first):
 10. Should log streaming use SSE? If so, what event format?
 11. What is the full set of error `code` values and the shape of `details`?
 12. Keep the TypeScript adapter, or switch to native Haskell MCP after phase (a)?
+13. Should `resume_task` accept an additional instruction for the new attempt instead of the fixed continuation message?
 
 ## References
 

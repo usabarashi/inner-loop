@@ -30,6 +30,10 @@ const getSessionSchema = z.object({
   session_id: z.string().min(1).max(128),
 });
 
+const resumeTaskSchema = z.object({
+  task_id: z.string().min(1).max(128),
+});
+
 function success(value: unknown): CallToolResult {
   return {
     content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
@@ -73,6 +77,22 @@ export function createMcpServer(api: ApiClient): McpServer {
     async ({ task_id }) => {
       try {
         return success(await api.getStatus(task_id));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "resume_task",
+    {
+      title: "Resume task",
+      description: "Start a new attempt for a finished task, reusing its local session and workspace.",
+      inputSchema: resumeTaskSchema,
+    },
+    async ({ task_id }) => {
+      try {
+        return success(await api.resumeTask(task_id));
       } catch (error) {
         return failure(error);
       }

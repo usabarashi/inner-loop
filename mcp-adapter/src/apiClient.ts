@@ -16,6 +16,12 @@ export interface StartTaskResponse {
   task_id: string;
 }
 
+export interface ResumeTaskResponse {
+  task_id: string;
+  attempt_id: string;
+  state: string;
+}
+
 export interface ListSessionsInput {
   limit?: number;
   cursor?: string;
@@ -24,6 +30,7 @@ export interface ListSessionsInput {
 export interface ApiClient {
   startTask(input: StartTaskInput): Promise<StartTaskResponse>;
   getStatus(taskId: string): Promise<unknown>;
+  resumeTask(taskId: string): Promise<ResumeTaskResponse>;
   listSessions(input: ListSessionsInput): Promise<unknown>;
   getSession(sessionId: string): Promise<unknown>;
 }
@@ -94,6 +101,23 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
     },
     getStatus(taskId) {
       return request(`/v1/tasks/${encodeURIComponent(taskId)}`, { method: "GET" }, "inner-loop API request timed out");
+    },
+    async resumeTask(taskId) {
+      const body = await request(
+        `/v1/tasks/${encodeURIComponent(taskId)}/resume`,
+        { method: "POST" },
+        "inner-loop API request timed out; resume may have succeeded",
+      );
+      if (
+        typeof body !== "object" ||
+        body === null ||
+        typeof (body as ResumeTaskResponse).task_id !== "string" ||
+        typeof (body as ResumeTaskResponse).attempt_id !== "string" ||
+        typeof (body as ResumeTaskResponse).state !== "string"
+      ) {
+        throw new ApiError("invalid_response", "inner-loop API returned an invalid response");
+      }
+      return body as ResumeTaskResponse;
     },
     listSessions(input) {
       const query = new URLSearchParams();

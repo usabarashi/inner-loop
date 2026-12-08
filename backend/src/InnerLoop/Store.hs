@@ -14,6 +14,7 @@ module InnerLoop.Store
   , logsSince
   , logsFor
   , applyTaskEvent
+  , applyTaskEventForAttempt
   , resumeTask
   , setAttemptStep
   , setAttemptExitCode
@@ -65,6 +66,7 @@ data StoreError
   = StoreTaskNotFound TaskId
   | StoreTaskAlreadyExists TaskId
   | StoreTransitionError TransitionError
+  | StoreAttemptNotCurrent TaskId AttemptId
   | StoreResumeNotTerminal TaskState
   | StoreTerminalAttempt TaskState
   | StoreAttemptAlreadyExists AttemptId
@@ -79,6 +81,7 @@ storeErrorText err = case err of
   StoreTaskNotFound tid -> "task not found: " <> taskIdText tid
   StoreTaskAlreadyExists tid -> "task already exists: " <> taskIdText tid
   StoreTransitionError transitionError -> "invalid transition: " <> T.pack (show transitionError)
+  StoreAttemptNotCurrent tid aid -> "attempt is not current: " <> taskIdText tid <> " " <> attemptIdText aid
   StoreResumeNotTerminal taskState -> "cannot resume from state: " <> stateToText taskState
   StoreTerminalAttempt taskState -> "cannot update terminal attempt: " <> stateToText taskState
   StoreAttemptAlreadyExists aid -> "attempt already exists: " <> attemptIdText aid
@@ -167,6 +170,14 @@ applyTaskEvent now tid event store = do
   case transition (attemptState (currentAttempt task)) event of
     Left transitionError -> Left (StoreTransitionError transitionError)
     Right newState -> updateAttemptStateUnchecked now tid newState (eventReason event) store
+
+applyTaskEventForAttempt :: UTCTime -> TaskId -> AttemptId -> TaskEvent -> Store -> Either StoreError Store
+applyTaskEventForAttempt now tid aid event store = do
+  task <- getTask tid store
+  let current = currentAttempt task
+  if attemptId current /= aid
+    then Left (StoreAttemptNotCurrent tid aid)
+    else applyTaskEvent now tid event store
 
 updateCurrentAttempt :: UTCTime -> TaskId -> (Attempt -> Attempt) -> Store -> Either StoreError Store
 updateCurrentAttempt now tid updateFn store = do

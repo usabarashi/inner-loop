@@ -54,7 +54,7 @@ attempts
 - `task_id` is the persistence unit. A task owns an ordered attempt history.
 - The session identifier is `task_id` (ADR-0012). The response shape remains proposed in ADR-0002.
 - `repository_id` is the allowlist ID, not the clone URL. The URL stays in server configuration.
-- Logs, workspace contents, checkouts, and Pi authentication are not stored in SQLite.
+- Logs, workspace contents, checkouts, Pi session files, and Pi authentication are not stored in SQLite. Local Pi session files live under the log root.
 - A schema version is stored so an incompatible database fails closed.
 
 ### 3. Write model

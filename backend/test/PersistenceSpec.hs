@@ -66,6 +66,46 @@ spec = describe "metadata persistence" $ do
       Left err -> expectationFailure (show err)
       Right value -> getTask (taskId queuedTask) value `shouldSatisfy` isLeft
 
+  it "appends a resumed attempt through the metadata journal" $ withDatabase $ \persistence -> do
+    store <- newTVarIO (rightOrFail (insertTask terminalTask emptyStore))
+    let resumedAttempt = rightOrFail (mkAttemptId "attempt-resume")
+    withMetadata persistence store (\current -> (, taskId terminalTask) <$> resumeTask t2 (taskId terminalTask) resumedAttempt current)
+      `shouldReturn` Right ()
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value ->
+        case getTask (taskId terminalTask) value of
+          Left err -> expectationFailure (show err)
+          Right task -> do
+            lengthAttempts task `shouldBe` 2
+            attemptState (currentAttempt task) `shouldBe` Queued
+
+  it "rejects a delayed failure for the previous attempt without changing the resumed attempt or journal" $ withDatabasePath $ \persistence databasePath -> do
+    store <- newTVarIO (rightOrFail (insertTask terminalTask emptyStore))
+    let oldAttempt = attemptId (currentAttempt terminalTask)
+        resumedAttempt = rightOrFail (mkAttemptId "attempt-resume")
+    withMetadata persistence store (\current -> (, taskId terminalTask) <$> resumeTask t2 (taskId terminalTask) resumedAttempt current)
+      `shouldReturn` Right ()
+    delayed <-
+      withMetadata persistence store $ \current ->
+        (, taskId terminalTask) <$> applyTaskEventForAttempt t2 (taskId terminalTask) oldAttempt (Fail StartupError) current
+    delayed `shouldBe` Left (StoreAttemptNotCurrent (taskId terminalTask) oldAttempt)
+    after <- readTVarIO store
+    case getTask (taskId terminalTask) after of
+      Left err -> expectationFailure (show err)
+      Right task -> attemptState (currentAttempt task) `shouldBe` Queued
+    doesFileExist (journalPathFor databasePath) `shouldReturn` False
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value ->
+        case getTask (taskId terminalTask) value of
+          Left err -> expectationFailure (show err)
+          Right task -> do
+            lengthAttempts task `shouldBe` 2
+            attemptState (currentAttempt task) `shouldBe` Queued
+
   it "preserves attempt history across a resume" $ withDatabase $ \persistence -> do
     let resumed = resumeOnce terminalTask
     persisted <- persistTask persistence resumed
