@@ -291,6 +291,51 @@ spec = describe "HTTP API" $ do
     logs <- getLogs env tid
     simpleStatus logs `shouldBe` ok200
 
+  it "lists and reads sessions" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("session prompt" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    _ <- waitForTerminal env tid
+    listResponse <- getSessionsPage env Nothing Nothing
+    simpleStatus listResponse `shouldBe` ok200
+    SessionsResponse items nextCursor <- decodeBody listResponse
+    map summaryTaskId items `shouldBe` [tid]
+    nextCursor `shouldBe` Nothing
+    detailResponse <- getPath env ("/v1/sessions/" <> TE.encodeUtf8 (taskIdText tid))
+    simpleStatus detailResponse `shouldBe` ok200
+    detail <- decodeBody detailResponse
+    infoTaskId (detailSession detail) `shouldBe` tid
+    length (detailAttempts detail) `shouldBe` 1
+    detailLogCursor detail `shouldSatisfy` (/= "0")
+
+  it "paginates sessions newest first" $ withApi $ \env -> do
+    firstResponse <- startTask env (object ["prompt" .= ("first" :: Text)])
+    StartTaskResponse firstId <- decodeBody firstResponse
+    secondResponse <- startTask env (object ["prompt" .= ("second" :: Text)])
+    StartTaskResponse secondId <- decodeBody secondResponse
+    firstPage <- getSessionsPage env (Just 1) Nothing
+    SessionsResponse firstItems firstCursor <- decodeBody firstPage
+    map summaryTaskId firstItems `shouldBe` [secondId]
+    firstCursor `shouldSatisfy` maybe False (const True)
+    let cursor = maybe "" id firstCursor
+    secondPage <- getSessionsPage env (Just 1) (Just cursor)
+    SessionsResponse secondItems secondCursor <- decodeBody secondPage
+    map summaryTaskId secondItems `shouldBe` [firstId]
+    secondCursor `shouldBe` Nothing
+
+  it "rejects invalid session queries and unknown sessions" $ withApi $ \env -> do
+    invalidLimit <- getSessionsPage env (Just 0) Nothing
+    simpleStatus invalidLimit `shouldBe` badRequest400
+    invalidCursor <- getSessionsPage env Nothing (Just "bad cursor")
+    simpleStatus invalidCursor `shouldBe` badRequest400
+    errorBody <- decodeBody invalidCursor
+    errorCode errorBody `shouldBe` "invalid_cursor"
+    unknownCursor <- getSessionsPage env Nothing (Just "task-missing")
+    simpleStatus unknownCursor `shouldBe` badRequest400
+    unknownSession <- getPath env "/v1/sessions/task-missing"
+    simpleStatus unknownSession `shouldBe` notFound404
+    unknownBody <- decodeBody unknownSession
+    errorCode unknownBody `shouldBe` "session_not_found"
+
   it "fails the task when the client log cannot be written" $ withApiAtLogRoot $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])
     simpleStatus response `shouldBe` status500
@@ -565,6 +610,22 @@ startTaskWithClient env client body =
               }
             (encode body)
         )
+    )
+    (apiApp env)
+
+getSessionsPage :: AppEnv -> Maybe Int -> Maybe Text -> IO SResponse
+getSessionsPage env limit cursor =
+  runSession
+    ( request
+        defaultRequest
+          { requestMethod = methodGet
+          , rawPathInfo = "/v1/sessions"
+          , pathInfo = ["v1", "sessions"]
+          , requestHeaders = [(hHost, testHost)]
+          , queryString =
+              maybe [] (\value -> [("limit", Just (TE.encodeUtf8 (T.pack (show value))))]) limit
+                <> maybe [] (\value -> [("cursor", Just (TE.encodeUtf8 value))]) cursor
+          }
     )
     (apiApp env)
 

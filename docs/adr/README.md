@@ -29,6 +29,7 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0008](./0008-egress-isolation.md) | Task egress isolation | Proposed | (d) |
 | [0009](./0009-metadata-and-log-storage.md) | Metadata and log storage | Proposed | (e) |
 | [0011](./0011-repository-access-boundary.md) | Repository access boundary | Proposed | Repository preparation |
+| [0012](./0012-session-identity.md) | Session identity and read boundary | Accepted | (e) |
 
 Add later ADRs when a phase needs them.
 

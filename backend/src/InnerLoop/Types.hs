@@ -31,6 +31,15 @@ module InnerLoop.Types
   , findAttempt
   , TaskStatus (..)
   , taskStatus
+  , SessionAttempt (..)
+  , SessionSummary (..)
+  , SessionInfo (..)
+  , SessionDetail (..)
+  , taskSessionAttempt
+  , taskSessionSummary
+  , taskSessionInfo
+  , taskSessionDetail
+  , sessionPromptExcerpt
   , TaskError (..)
   , taskErrorText
   ) where
@@ -384,6 +393,182 @@ instance FromJSON Task where
           <*> objectValue .: "client"
           <*> objectValue .: "created_at"
           <*> pure (first :| rest)
+
+data SessionAttempt = SessionAttempt
+  { sessionAttemptId :: AttemptId
+  , sessionAttemptState :: TaskState
+  , sessionAttemptStartedAt :: Maybe UTCTime
+  , sessionAttemptFinishedAt :: Maybe UTCTime
+  }
+  deriving stock (Eq, Show)
+
+data SessionSummary = SessionSummary
+  { summaryTaskId :: TaskId
+  , summaryCreatedAt :: UTCTime
+  , summaryUpdatedAt :: UTCTime
+  , summaryState :: TaskState
+  , summaryPromptExcerpt :: Text
+  , summaryRepository :: Maybe Text
+  , summaryClient :: ClientLabel
+  }
+  deriving stock (Eq, Show)
+
+data SessionInfo = SessionInfo
+  { infoTaskId :: TaskId
+  , infoCreatedAt :: UTCTime
+  , infoUpdatedAt :: UTCTime
+  , infoState :: TaskState
+  , infoPrompt :: Text
+  , infoRepository :: Maybe Text
+  , infoClient :: ClientLabel
+  }
+  deriving stock (Eq, Show)
+
+data SessionDetail = SessionDetail
+  { detailSession :: SessionInfo
+  , detailAttempts :: [SessionAttempt]
+  , detailChangedFiles :: [Text]
+  , detailLogCursor :: Text
+  }
+  deriving stock (Eq, Show)
+
+taskSessionAttempt :: Attempt -> SessionAttempt
+taskSessionAttempt attempt =
+  SessionAttempt
+    { sessionAttemptId = attemptId attempt
+    , sessionAttemptState = attemptState attempt
+    , sessionAttemptStartedAt = attemptStartedAt attempt
+    , sessionAttemptFinishedAt = attemptFinishedAt attempt
+    }
+
+taskSessionSummary :: Task -> SessionSummary
+taskSessionSummary task =
+  SessionSummary
+    { summaryTaskId = taskId task
+    , summaryCreatedAt = taskCreatedAt task
+    , summaryUpdatedAt = attemptUpdatedAt attempt
+    , summaryState = attemptState attempt
+    , summaryPromptExcerpt = sessionPromptExcerpt (taskPrompt (taskSpec task))
+    , summaryRepository = taskRepository (taskSpec task)
+    , summaryClient = taskClient task
+    }
+  where
+    attempt = currentAttempt task
+
+taskSessionInfo :: Task -> SessionInfo
+taskSessionInfo task =
+  SessionInfo
+    { infoTaskId = taskId task
+    , infoCreatedAt = taskCreatedAt task
+    , infoUpdatedAt = attemptUpdatedAt attempt
+    , infoState = attemptState attempt
+    , infoPrompt = taskPrompt (taskSpec task)
+    , infoRepository = taskRepository (taskSpec task)
+    , infoClient = taskClient task
+    }
+  where
+    attempt = currentAttempt task
+
+taskSessionDetail :: Task -> [LogEntry] -> SessionDetail
+taskSessionDetail task logs =
+  SessionDetail
+    { detailSession = taskSessionInfo task
+    , detailAttempts = map taskSessionAttempt (NE.toList (taskAttempts task))
+    , detailChangedFiles = attemptChangedFiles (currentAttempt task)
+    , detailLogCursor = T.pack (show (foldr (max . logSeq) 0 logs))
+    }
+
+sessionPromptExcerpt :: Text -> Text
+sessionPromptExcerpt = T.take 200
+
+instance ToJSON SessionAttempt where
+  toJSON attempt =
+    object
+      [ "attempt_id" .= sessionAttemptId attempt
+      , "state" .= sessionAttemptState attempt
+      , "started_at" .= sessionAttemptStartedAt attempt
+      , "finished_at" .= sessionAttemptFinishedAt attempt
+      ]
+
+instance FromJSON SessionAttempt where
+  parseJSON = withObject "SessionAttempt" $ \objectValue ->
+    SessionAttempt
+      <$> objectValue .: "attempt_id"
+      <*> objectValue .: "state"
+      <*> objectValue .:? "started_at"
+      <*> objectValue .:? "finished_at"
+
+instance ToJSON SessionSummary where
+  toJSON summary =
+    object
+      [ "task_id" .= summaryTaskId summary
+      , "created_at" .= summaryCreatedAt summary
+      , "updated_at" .= summaryUpdatedAt summary
+      , "state" .= summaryState summary
+      , "prompt_excerpt" .= summaryPromptExcerpt summary
+      , "repository" .= summaryRepository summary
+      , "client" .= sessionClientJSON (summaryClient summary)
+      ]
+
+instance FromJSON SessionSummary where
+  parseJSON = withObject "SessionSummary" $ \objectValue ->
+    SessionSummary
+      <$> objectValue .: "task_id"
+      <*> objectValue .: "created_at"
+      <*> objectValue .: "updated_at"
+      <*> objectValue .: "state"
+      <*> objectValue .: "prompt_excerpt"
+      <*> objectValue .:? "repository"
+      <*> (objectValue .: "client" >>= parseSessionClient)
+
+instance ToJSON SessionInfo where
+  toJSON info =
+    object
+      [ "task_id" .= infoTaskId info
+      , "created_at" .= infoCreatedAt info
+      , "updated_at" .= infoUpdatedAt info
+      , "state" .= infoState info
+      , "prompt" .= infoPrompt info
+      , "repository" .= infoRepository info
+      , "client" .= sessionClientJSON (infoClient info)
+      ]
+
+instance FromJSON SessionInfo where
+  parseJSON = withObject "SessionInfo" $ \objectValue ->
+    SessionInfo
+      <$> objectValue .: "task_id"
+      <*> objectValue .: "created_at"
+      <*> objectValue .: "updated_at"
+      <*> objectValue .: "state"
+      <*> objectValue .: "prompt"
+      <*> objectValue .:? "repository"
+      <*> (objectValue .: "client" >>= parseSessionClient)
+
+instance ToJSON SessionDetail where
+  toJSON detail =
+    object
+      [ "session" .= detailSession detail
+      , "attempts" .= detailAttempts detail
+      , "changed_files" .= detailChangedFiles detail
+      , "log_cursor" .= detailLogCursor detail
+      ]
+
+instance FromJSON SessionDetail where
+  parseJSON = withObject "SessionDetail" $ \objectValue ->
+    SessionDetail
+      <$> objectValue .: "session"
+      <*> objectValue .: "attempts"
+      <*> objectValue .: "changed_files"
+      <*> objectValue .: "log_cursor"
+
+sessionClientJSON :: ClientLabel -> Value
+sessionClientJSON client = object ["label" .= clientLabelText client]
+
+parseSessionClient :: Value -> Parser ClientLabel
+parseSessionClient = withObject "SessionClient" $ \objectValue -> do
+  label <- objectValue .: "label"
+  either (fail . T.unpack . taskErrorText) pure (mkClientLabel label)
+
 
 data TaskStatus = TaskStatus
   { statusTaskId :: TaskId

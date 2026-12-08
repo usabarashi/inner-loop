@@ -44,7 +44,7 @@ Expected: the adapter listens on `127.0.0.1:8090/mcp`, and `GET /healthz` return
 
 1. Open MCP Inspector.
 2. Add a Streamable HTTP server with URL `http://127.0.0.1:8090/mcp`.
-3. Confirm the tool list contains only `start_task` and `get_status`.
+3. Confirm the tool list contains `start_task`, `get_status`, `list_sessions`, and `get_session`.
 4. Call `start_task`:
 
    ```json
@@ -55,6 +55,7 @@ Expected: the adapter listens on `127.0.0.1:8090/mcp`, and `GET /healthz` return
 
 5. Copy the returned `task_id`.
 6. Call `get_status` with that `task_id` and repeat until the state is terminal.
+7. Call `list_sessions` and confirm the task appears. Call `get_session` with the same ID and confirm the task, attempts, changed files, and log cursor.
 
 Expected states: `queued`, `starting`, `running`, then `succeeded`, `failed`, `cancelled`, or `interrupted`. On success, `changed_files` should be empty for this read-only prompt. The `recent_logs`, `exit`, and `reason` fields should reflect the run. JSONL logs are written under `INNER_LOOP_LOG_ROOT`.
 

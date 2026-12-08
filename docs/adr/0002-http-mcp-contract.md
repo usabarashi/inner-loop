@@ -244,6 +244,9 @@ Response (draft):
 
 ### 8. `list_sessions` and `get_session`
 
+> Implementation note (2026-12-08): ADR-0012 confirms that a session is exactly one task, so `session_id` equals `task_id`. The response fields and pagination below remain a proposal.
+
+
 `GET /v1/sessions?limit=50&cursor=...` (draft)
 
 ```json

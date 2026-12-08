@@ -9,6 +9,7 @@ module InnerLoop.Store
   , insertTask
   , getTask
   , getTasks
+  , listSessionsPage
   , appendLogMessage
   , logsSince
   , logsFor
@@ -36,6 +37,7 @@ import Data.Aeson (eitherDecodeStrict', encode)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Foldable (toList)
+import Data.List (findIndex, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
@@ -99,6 +101,20 @@ getTask tid store =
 
 getTasks :: Store -> [Task]
 getTasks = Map.elems . storeTasks
+
+listSessionsPage :: Int -> Maybe TaskId -> Store -> Either StoreError ([Task], Maybe TaskId)
+listSessionsPage limit cursor store = do
+  remaining <- case cursor of
+    Nothing -> Right ordered
+    Just cursorId -> case findIndex ((== cursorId) . taskId) ordered of
+      Nothing -> Left (StoreTaskNotFound cursorId)
+      Just index -> Right (drop (index + 1) ordered)
+  let pagePlus = take (limit + 1) remaining
+      page = take limit pagePlus
+      nextCursor = if limit > 0 && length pagePlus > limit then Just (taskId (last page)) else Nothing
+  pure (page, nextCursor)
+  where
+    ordered = reverse (sortOn (\task -> (taskCreatedAt task, taskId task)) (getTasks store))
 
 deleteTask :: TaskId -> Store -> Either StoreError Store
 deleteTask tid store

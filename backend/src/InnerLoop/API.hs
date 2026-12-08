@@ -15,6 +15,7 @@ module InnerLoop.API
   , StartTaskResponse (..)
   , CancelTaskResponse (..)
   , LogsResponse (..)
+  , SessionsResponse (..)
   , Health (..)
   , ErrorResponse (..)
   , maxRequestBodyBytes
@@ -60,6 +61,9 @@ maxRequestBodyBytes = 256 * 1024
 maxLogLimit :: Int
 maxLogLimit = 1000
 
+maxSessionLimit :: Int
+maxSessionLimit = 100
+
 maxResponseBytes :: Int
 maxResponseBytes = 1024 * 1024
 
@@ -77,6 +81,8 @@ type API =
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> Get '[JSON] TaskStatus
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "cancel" :> UVerb 'POST '[JSON] CancelResponses
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "logs" :> QueryParam "since" Text :> QueryParam "limit" Int :> Get '[JSON] LogsResponse
+    :<|> "v1" :> "sessions" :> QueryParam "limit" Int :> QueryParam "cursor" Text :> Get '[JSON] SessionsResponse
+    :<|> "v1" :> "sessions" :> Capture "session_id" Text :> Get '[JSON] SessionDetail
 
 data StartTaskRequest = StartTaskRequest
   { startPrompt :: Text
@@ -141,6 +147,25 @@ instance FromJSON LogsResponse where
     LogsResponse
       <$> objectValue .: "entries"
       <*> objectValue .: "next_cursor"
+
+data SessionsResponse = SessionsResponse
+  { sessionItems :: [SessionSummary]
+  , sessionsNextCursor :: Maybe Text
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON SessionsResponse where
+  toJSON response =
+    object
+      [ "items" .= sessionItems response
+      , "next_cursor" .= sessionsNextCursor response
+      ]
+
+instance FromJSON SessionsResponse where
+  parseJSON = withObject "SessionsResponse" $ \objectValue ->
+    SessionsResponse
+      <$> objectValue .: "items"
+      <*> objectValue .:? "next_cursor"
 
 newtype Health = Health
   { healthStatus :: Text
@@ -284,6 +309,8 @@ apiServer env =
     :<|> statusHandler env
     :<|> cancelHandler env
     :<|> logsHandler env
+    :<|> sessionsHandler env
+    :<|> sessionHandler env
 
 healthHandler :: Handler Health
 healthHandler = pure (Health "ok")
@@ -546,6 +573,50 @@ parseTaskId raw =
   case mkTaskId raw of
     Left _ -> throwApiError status400 "invalid_request" "invalid task_id"
     Right tid -> pure tid
+
+parseSessionId :: Text -> Handler TaskId
+parseSessionId raw =
+  case mkTaskId raw of
+    Left _ -> throwApiError status400 "invalid_request" "invalid session_id"
+    Right tid -> pure tid
+
+parseSessionCursor :: Maybe Text -> Handler (Maybe TaskId)
+parseSessionCursor Nothing = pure Nothing
+parseSessionCursor (Just raw) =
+  case mkTaskId raw of
+    Left _ -> throwApiError status400 "invalid_cursor" "invalid session cursor"
+    Right cursor -> pure (Just cursor)
+
+sessionsHandler :: AppEnv -> Maybe Int -> Maybe Text -> Handler SessionsResponse
+sessionsHandler env limit cursor = do
+  let count = maybe 50 id limit
+  when (count <= 0 || count > maxSessionLimit) $
+    throwApiError status400 "invalid_request" "invalid session limit"
+  cursorId <- parseSessionCursor cursor
+  result <- liftIO $ atomically $ listSessionsPage count cursorId <$> readTVar (envStore env)
+  case result of
+    Left (StoreTaskNotFound _) -> throwApiError status400 "invalid_cursor" "session cursor not found"
+    Left _ -> throwApiError status500 "internal_error" "internal server error"
+    Right (tasks, nextCursor) ->
+      pure
+        SessionsResponse
+          { sessionItems = map taskSessionSummary tasks
+          , sessionsNextCursor = fmap taskIdText nextCursor
+          }
+
+sessionHandler :: AppEnv -> Text -> Handler SessionDetail
+sessionHandler env rawSessionId = do
+  tid <- parseSessionId rawSessionId
+  result <- liftIO $ atomically $ do
+    store <- readTVar (envStore env)
+    pure $ do
+      task <- getTask tid store
+      logs <- logsFor tid store
+      pure (taskSessionDetail task logs)
+  case result of
+    Left (StoreTaskNotFound _) -> throwApiError status404 "session_not_found" "session not found"
+    Left _ -> throwApiError status500 "internal_error" "internal server error"
+    Right detail -> pure detail
 
 parseLogCursor :: Maybe Text -> Handler (Maybe Int)
 parseLogCursor Nothing = pure Nothing
