@@ -59,6 +59,7 @@ import System.IO (Handle, hClose)
 import System.Posix.Files (FileStatus, getFdStatus, isRegularFile)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, fdToHandle, openFd)
 import System.Posix.Types (Fd)
+import System.Posix.User (getEffectiveUserID)
 import Text.Read (readMaybe)
 
 maxRequestBodyBytes :: Int
@@ -569,8 +570,11 @@ resumePrepared env tid aid client now = do
     Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
     Left _ -> pure (Left (status500, "internal_error", "internal server error"))
     Right task -> do
+      unprivileged <- (/= 0) <$> getEffectiveUserID
       let current = currentAttempt task
-      if attemptState current == Interrupted
+      if not unprivileged
+        then pure (Left (status409, "resume_requires_unprivileged_runner", "resume requires a runner that cannot bypass session permissions"))
+        else if attemptState current == Interrupted
         then pure (Left (status409, "resume_interrupted_unverified", "interrupted task requires verified cleanup before resume"))
         else if not (isTerminal (attemptState current))
         then pure (Left (status409, "task_not_resumable", "task is not resumable"))
