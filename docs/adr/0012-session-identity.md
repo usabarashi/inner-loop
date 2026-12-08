@@ -37,7 +37,7 @@ A session is exactly one task across all of its attempts.
 
 - `list_sessions` is a read-only view over tasks. It does not duplicate task records.
 - `get_session` returns the task specification, summarized attempts, changed files from the current attempt, and a log cursor. It references the log endpoint rather than embedding an unbounded log stream.
-- Resume behavior remains open. When implemented, it starts a new attempt under the same task and session.
+- The local runner implements resume as a new attempt under the same task and session. It reuses the task workspace and Pi session, but refuses an `interrupted` attempt until process ownership can be re-established. The nspawn runner remains unsupported until workspace retention and restart-after-stop are designed.
 - If a future use case requires cross-task sessions, that is a new decision and a new identifier. Existing `session_id == task_id` clients must not be silently reinterpreted.
 - `list_sessions` currently sorts all tasks in memory per request. This is acceptable at the current history size, but retention and larger histories will need a database-backed index.
 - `prompt_excerpt` is a plain 200-character truncation without a marker. A prompt of exactly 200 characters is indistinguishable from a truncated one; this is a provisional field detail.
@@ -46,7 +46,7 @@ A session is exactly one task across all of its attempts.
 ## Open questions
 
 - The exact session list and detail fields remain Proposed in ADR-0002. The task-ID cursor and allowlist-ID `repository` field are provisional read-shape choices.
-- Retention, off-host log delivery, and restart behavior remain undecided.
+- Retention, off-host log delivery, and nspawn resume remain undecided.
 
 ## References
 

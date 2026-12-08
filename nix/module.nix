@@ -85,7 +85,7 @@ in
     logRoot = lib.mkOption {
       type = lib.types.path;
       default = "/var/lib/inner-loop/logs";
-      description = "Root for per-task JSONL logs.";
+      description = "Root for per-task JSONL logs and local-runner Pi session data.";
     };
 
     databasePath = lib.mkOption {

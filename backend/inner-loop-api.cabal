@@ -130,6 +130,7 @@ executable inner-loop-server
       base
     , bytestring
     , directory
+    , filepath
     , inner-loop-api
     , stm
     , text

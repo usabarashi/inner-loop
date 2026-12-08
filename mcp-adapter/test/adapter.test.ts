@@ -26,6 +26,9 @@ function fakeApi(overrides: Partial<ApiClient> = {}): ApiClient {
     async getStatus(taskId) {
       return { task_id: taskId, state: "running" };
     },
+    async resumeTask(taskId) {
+      return { task_id: taskId, attempt_id: "attempt-2", state: "queued" };
+    },
     async listSessions(input) {
       return { items: [], next_cursor: null, input };
     },
@@ -55,7 +58,7 @@ test("exposes the task and session tools", async () => {
     const result = await client.listTools();
     assert.deepEqual(
       result.tools.map((tool) => tool.name).sort(),
-      ["get_session", "get_status", "list_sessions", "start_task"],
+      ["get_session", "get_status", "list_sessions", "resume_task", "start_task"],
     );
   });
 });
@@ -71,6 +74,22 @@ test("starts a task and returns its ID", async () => {
     const text = content[0];
     assert.equal(text.type, "text");
     assert.deepEqual(JSON.parse(text.text), { task_id: "task-9" });
+  });
+});
+
+test("resumes a task and returns its new attempt", async () => {
+  await withMcpClient(fakeApi(), async (client) => {
+    const result = await client.callTool({
+      name: "resume_task",
+      arguments: { task_id: "task-1" },
+    });
+    assert.equal(result.isError, undefined);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.deepEqual(JSON.parse(content[0].text), {
+      task_id: "task-1",
+      attempt_id: "attempt-2",
+      state: "queued",
+    });
   });
 });
 
@@ -138,6 +157,12 @@ test("rejects invalid tool input", async () => {
     assert.equal(invalidLimit.isError, true);
     const emptySessionId = await client.callTool({ name: "get_session", arguments: { session_id: "" } });
     assert.equal(emptySessionId.isError, true);
+    const emptyResumeId = await client.callTool({ name: "resume_task", arguments: { task_id: "" } });
+    assert.equal(emptyResumeId.isError, true);
+    const dotResumeId = await client.callTool({ name: "resume_task", arguments: { task_id: ".." } });
+    assert.equal(dotResumeId.isError, true);
+    const surrogateResumeId = await client.callTool({ name: "resume_task", arguments: { task_id: "\uD800" } });
+    assert.equal(surrogateResumeId.isError, true);
   });
 });
 
@@ -224,6 +249,65 @@ test("sends the client label and maps API errors", async () => {
     assert.equal(error.status, 404);
     return true;
   });
+});
+
+test("requests resume with a task ID", async () => {
+  const requests: string[] = [];
+  const fakeFetch = (async (url: string | URL | Request) => {
+    requests.push(String(url));
+    return new Response(JSON.stringify({ task_id: "task-1", attempt_id: "attempt-2", state: "queued" }), {
+      status: 202,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+  const api = createApiClient(config, fakeFetch);
+  assert.deepEqual(await api.resumeTask("task-1"), {
+    task_id: "task-1",
+    attempt_id: "attempt-2",
+    state: "queued",
+  });
+  assert.deepEqual(requests, ["http://127.0.0.1:8080/v1/tasks/task-1/resume"]);
+});
+
+test("rejects mismatched resume responses and dot-segment IDs", async () => {
+  const mismatched = createApiClient(
+    config,
+    (async () =>
+      new Response(JSON.stringify({ task_id: "task-other", attempt_id: "attempt-2", state: "queued" }), {
+        status: 202,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch,
+  );
+  await assert.rejects(mismatched.resumeTask("task-1"), (error: unknown) => {
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.code, "invalid_response");
+    return true;
+  });
+
+  let called = false;
+  const dot = createApiClient(
+    config,
+    (async () => {
+      called = true;
+      return new Response("{}", { status: 202 });
+    }) as typeof fetch,
+  );
+  await assert.rejects(dot.resumeTask(".."), (error: unknown) => {
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.code, "invalid_request");
+    return true;
+  });
+  await assert.rejects(dot.resumeTask("task/1"), (error: unknown) => {
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.code, "invalid_request");
+    return true;
+  });
+  await assert.rejects(dot.resumeTask("\uD800"), (error: unknown) => {
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.code, "invalid_request");
+    return true;
+  });
+  assert.equal(called, false);
 });
 
 test("requests sessions with pagination and encoded IDs", async () => {

@@ -22,7 +22,7 @@ Settled by the implementation brief and source memo:
 - `cancel_task` stops a running task.
 - Containers are disposable. The session (conversation, intermediate state, artifacts) is persisted outside.
 - Resuming much later starts a new container with the same `task_id` and loads the branch and conversation history.
-- Whether running tasks resume or fail after a host restart is undecided. Do not settle it unilaterally.
+- Restart behavior follows ADR-0013: attempts that were live at API startup become `interrupted`; they are not resumed automatically.
 - The relationship between parallel tasks and pi-optchat profiles is undecided. Whether to adopt pi-optchat is also undecided.
 - Encoding state transitions in types is one reason for choosing Haskell and Elm.
 

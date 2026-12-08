@@ -3,8 +3,9 @@
 module Main (main) where
 
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
+import Data.IORef (atomicModifyIORef', newIORef)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
-import Control.Monad (void)
+import Control.Monad (void, when)
 import Control.Exception (IOException, bracket, finally, try)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
@@ -15,7 +16,9 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Either (isRight)
+import Data.List (isInfixOf, sort)
 import Data.Text (Text)
+import qualified Data.List.NonEmpty as NE
 import GHC.Clock (getMonotonicTime)
 import System.IO.Error (isDoesNotExistError)
 import System.Posix.Signals (nullSignal, signalProcess)
@@ -26,15 +29,15 @@ import InnerLoop.API
 import InnerLoop.Persistence (loadPersistedStore, openPersistence)
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner
-import InnerLoop.Store (appendLogMessage, emptyStore, getTask, getTasks, logsFor)
+import InnerLoop.Store (appendLogMessage, emptyStore, getTask, getTasks, logsFor, publishTask)
 import InnerLoop.Types
-import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, status500, status503, statusMessage)
+import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, status500, status501, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
-import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory, removeDirectoryRecursive, removeFile)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.Files (setFileMode)
+import System.Posix.Files (createNamedPipe, setFileMode)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
@@ -225,6 +228,210 @@ spec = describe "HTTP API" $ do
     errorBody <- decodeBody response
     errorCode errorBody `shouldBe` "task_not_found"
     statusMessage (simpleStatus response) `shouldBe` "Not Found"
+
+  it "resumes a local task with the same Pi session" $ withResumeApi $ \env sessionRoot argsPath releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    resumed <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+    simpleStatus resumed `shouldBe` accepted202
+    ResumeTaskResponse resumedTask _resumedAttempt state <- decodeBody resumed
+    resumedTask `shouldBe` tid
+    state `shouldBe` Queued
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 2
+    args <- lines <$> readFile argsPath
+    length args `shouldSatisfy` (>= 2)
+    let expectedSession = "--session " <> sessionRoot </> T.unpack (taskIdText tid) </> "session.jsonl"
+        secondArgs = last args
+    secondArgs `shouldSatisfy` isInfixOf expectedSession
+    secondArgs `shouldSatisfy` isInfixOf "Continue the previous task from where it stopped."
+    doesFileExist (sessionRoot </> T.unpack (taskIdText tid) </> "session.jsonl") `shouldReturn` True
+
+  it "rejects resume on a runner that does not support it" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    resumed <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+    simpleStatus resumed `shouldBe` status501
+    errorBody <- decodeBody resumed
+    errorCode errorBody `shouldBe` "resume_unavailable"
+
+  it "rejects resume of an interrupted task without verified cleanup" $ withResumeApi $ \env _ _ releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        let interrupted = (currentAttempt task) { attemptState = Interrupted }
+            updated = task { taskAttempts = NE.fromList [interrupted] }
+        atomically $ modifyTVar' (envStore env) (publishTask updated)
+    resumed <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+    simpleStatus resumed `shouldBe` conflict409
+    errorBody <- decodeBody resumed
+    errorCode errorBody `shouldBe` "resume_interrupted_unverified"
+    after <- readTVarIO (envStore env)
+    case getTask tid after of
+      Left err -> expectationFailure (show err)
+      Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 1
+
+  it "rejects resume when only an unrelated Pi session exists" $ withResumeApi $ \env sessionRoot _ releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    let sessionDirectory = sessionRoot </> T.unpack (taskIdText tid)
+    removeFile (sessionDirectory </> "session.jsonl")
+    writeFile (sessionDirectory </> "unrelated.jsonl") "{\"type\":\"session\",\"version\":3,\"id\":\"task-other\",\"cwd\":\"/tmp\"}\n"
+    resumed <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+    simpleStatus resumed `shouldBe` conflict409
+    errorBody <- decodeBody resumed
+    errorCode errorBody `shouldBe` "resume_session_missing"
+    after <- readTVarIO (envStore env)
+    case getTask tid after of
+      Left err -> expectationFailure (show err)
+      Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 1
+
+  it "ignores non-regular and oversized session entries" $ withResumeApi $ \env sessionRoot _ releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    let sessionDirectory = sessionRoot </> T.unpack (taskIdText tid)
+    createNamedPipe (sessionDirectory </> "000-fifo.jsonl") 0o600
+    writeFile (sessionDirectory </> "001-large.jsonl") (replicate 8192 'x')
+    resumed <- timeout 2000000 (postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object []))
+    case resumed of
+      Nothing -> expectationFailure "resume blocked on a non-regular or oversized session entry"
+      Just responseValue -> do
+        simpleStatus responseValue `shouldBe` accepted202
+        waitForTerminal env tid `shouldReturn` "succeeded"
+
+  it "accepts a matching session header with the newline at the 4096-byte cap" $ withResumeApi $ \env sessionRoot argsPath releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    let sessionDirectory = sessionRoot </> T.unpack (taskIdText tid)
+    cwd <- canonicalizePath (envWorkspaceRoot env)
+    removeFile (sessionDirectory </> "session.jsonl")
+    let header = BL.toStrict (encode (object ["type" .= ("session" :: Text), "id" .= taskIdText tid, "cwd" .= cwd]))
+    BS.writeFile (sessionDirectory </> "session.jsonl") (header <> BS.replicate (4095 - BS.length header) 32 <> "\n")
+    resumed <- timeout 2000000 (postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object []))
+    case resumed of
+      Nothing -> expectationFailure "resume timed out at the header cap boundary"
+      Just responseValue -> do
+        simpleStatus responseValue `shouldBe` accepted202
+        waitForTerminal env tid `shouldReturn` "succeeded"
+    args <- lines <$> readFile argsPath
+    length args `shouldBe` 2
+
+  it "rejects a matching session header whose newline is beyond the 4096-byte cap" $ withResumeApi $ \env sessionRoot argsPath releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    let sessionDirectory = sessionRoot </> T.unpack (taskIdText tid)
+    cwd <- canonicalizePath (envWorkspaceRoot env)
+    removeFile (sessionDirectory </> "session.jsonl")
+    let header = BL.toStrict (encode (object ["type" .= ("session" :: Text), "id" .= taskIdText tid, "cwd" .= cwd]))
+    BS.writeFile (sessionDirectory </> "session.jsonl") (header <> BS.replicate (4096 - BS.length header) 32 <> "\n")
+    resumed <- timeout 2000000 (postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object []))
+    case resumed of
+      Nothing -> expectationFailure "resume blocked on an oversized session header"
+      Just responseValue -> do
+        simpleStatus responseValue `shouldBe` conflict409
+        errorBody <- decodeBody responseValue
+        errorCode errorBody `shouldBe` "resume_session_missing"
+    after <- readTVarIO (envStore env)
+    case getTask tid after of
+      Left err -> expectationFailure (show err)
+      Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 1
+    args <- lines <$> readFile argsPath
+    length args `shouldBe` 1
+
+
+  it "rejects resume when the task workspace is missing" $ withResumeApi $ \env _ _ releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    removeDirectoryRecursive (envWorkspaceRoot env)
+    resumed <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+    simpleStatus resumed `shouldBe` conflict409
+    errorBody <- decodeBody resumed
+    errorCode errorBody `shouldBe` "resume_workspace_missing"
+
+  it "rejects resume when the task session is missing" $ withResumeApi $ \env sessionRoot _ releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    removeDirectoryRecursive (sessionRoot </> T.unpack (taskIdText tid))
+    resumed <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+    simpleStatus resumed `shouldBe` conflict409
+    errorBody <- decodeBody resumed
+    errorCode errorBody `shouldBe` "resume_session_missing"
+
+  it "allows only one concurrent resume" $ withResumeApi $ \env _ _ releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    let path = "/v1/tasks/" <> taskIdText tid <> "/resume"
+    firstVar <- newEmptyMVar
+    secondVar <- newEmptyMVar
+    _ <- forkIO (postPath env path (object []) >>= putMVar firstVar)
+    _ <- forkIO (postPath env path (object []) >>= putMVar secondVar)
+    first <- takeMVar firstVar
+    second <- takeMVar secondVar
+    sort (map simpleStatus [first, second]) `shouldBe` [accepted202, conflict409]
+    writeFile releasePath ""
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 2
+
+  it "fails the resumed attempt when the pre-launch hook throws" $ withResumeApi $ \env _ _ releasePath -> do
+    calls <- newIORef (0 :: Int)
+    let hook _ = do
+          call <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
+          when (call == 2) (ioError (userError "resume hook failed"))
+    response <- startTask (env { envBeforeLaunch = hook }) (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    _ <- try (postPath (env { envBeforeLaunch = hook }) ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])) :: IO (Either IOException SResponse)
+    waitForTerminal env tid `shouldReturn` "failed"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        length (NE.toList (taskAttempts task)) `shouldBe` 2
+        attemptState (currentAttempt task) `shouldBe` Failed
+
+  it "fails the resumed attempt when launch fails" $ withResumeLaunchFailureApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    resumed <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+    simpleStatus resumed `shouldBe` accepted202
+    waitForTerminal env tid `shouldReturn` "failed"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        length (NE.toList (taskAttempts task)) `shouldBe` 2
+        let attempt = currentAttempt task
+        attemptState attempt `shouldBe` Failed
+        attemptReason attempt `shouldBe` Just StartupError
 
   it "returns 404 when cancelling an unknown task" $ withApi $ \env -> do
     response <- postPath env "/v1/tasks/task-unknown/cancel" (object [])
@@ -591,6 +798,97 @@ withApiAtLogRoot action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    action env
+
+withResumeApi :: (AppEnv -> FilePath -> FilePath -> FilePath -> IO a) -> IO a
+withResumeApi action =
+  withSystemTempDirectory "inner-loop-api-resume" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+        sessionRoot = directory </> "sessions"
+        argsPath = directory </> "args"
+        releasePath = directory </> "release"
+    createDirectoryIfMissing True workspace
+    writeFile piPath $ unlines
+      [ "#!/bin/sh"
+      , "printf '%s\\n' \"$*\" >> " <> argsPath
+      , "all_args=\"$*\""
+      , "session=''"
+      , "session_id=''"
+      , "while [ \"$#\" -gt 0 ]; do"
+      , "  case \"$1\" in"
+      , "    --session-dir) session=\"$2\"; shift 2 ;;"
+      , "    --session-id) session_id=\"$2\"; shift 2 ;;"
+      , "    *) shift ;;"
+      , "  esac"
+      , "done"
+      , "if [ -n \"$session\" ]; then"
+      , "  mkdir -p \"$session\""
+      , "  cwd=$(pwd -P)"
+      , "  printf '{\"type\":\"session\",\"version\":3,\"id\":\"%s\",\"cwd\":\"%s\"}\\n' \"$session_id\" \"$cwd\" > \"$session/session.jsonl\""
+      , "fi"
+      , "case \"$all_args\" in"
+      , "  *Continue*) touch .resume-ready; while [ ! -f " <> releasePath <> " ]; do sleep 0.05; done ;;"
+      , "esac"
+      , "exit 0"
+      ]
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    let config =
+          (defaultRunnerConfig piPath workspace)
+            { runnerLogRoot = directory </> "logs"
+            , runnerMaxConcurrency = 1
+            , runnerSpawn = localSpawnWithSession piPath sessionRoot (piArgumentsWithSession "test/model" sessionRoot)
+            , runnerSessionRoot = Just sessionRoot
+            , runnerResumeSupported = True
+            }
+    runner <- newRunner config store
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    action env sessionRoot argsPath releasePath
+
+withResumeLaunchFailureApi :: (AppEnv -> IO a) -> IO a
+withResumeLaunchFailureApi action =
+  withSystemTempDirectory "inner-loop-api-resume-failure" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+        sessionRoot = directory </> "sessions"
+    createDirectoryIfMissing True workspace
+    writeFile piPath $ unlines
+      [ "#!/bin/sh"
+      , "session=''"
+      , "session_id=''"
+      , "while [ \"$#\" -gt 0 ]; do"
+      , "  case \"$1\" in"
+      , "    --session-dir) session=\"$2\"; shift 2 ;;"
+      , "    --session-id) session_id=\"$2\"; shift 2 ;;"
+      , "    *) shift ;;"
+      , "  esac"
+      , "done"
+      , "if [ -n \"$session\" ]; then"
+      , "  mkdir -p \"$session\""
+      , "  cwd=$(pwd -P)"
+      , "  printf '{\"type\":\"session\",\"version\":3,\"id\":\"%s\",\"cwd\":\"%s\"}\\n' \"$session_id\" \"$cwd\" > \"$session/session.jsonl\""
+      , "fi"
+      , "exit 0"
+      ]
+    setFileMode piPath 0o755
+    calls <- newIORef (0 :: Int)
+    let spawn tid cwd specValue = do
+          call <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
+          if call == 1
+            then localSpawnWithSession piPath sessionRoot (piArgumentsWithSession "test/model" sessionRoot) tid cwd specValue
+            else pure (Left "resume spawn failed")
+    store <- newTVarIO emptyStore
+    let config =
+          (defaultRunnerConfig piPath workspace)
+            { runnerLogRoot = directory </> "logs"
+            , runnerMaxConcurrency = 1
+            , runnerSpawn = spawn
+            , runnerSessionRoot = Just sessionRoot
+            , runnerResumeSupported = True
+            }
+    runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
     action env
 

@@ -8,14 +8,17 @@ module InnerLoop.Runner
   , defaultRunnerConfig
   , defaultPiModel
   , piArguments
+  , piArgumentsWithSession
   , RunnerSpawn
   , RunnerTargetBackend (..)
   , RunnerTarget (..)
   , memoizeWait
   , localSpawn
+  , localSpawnWithSession
   , RunnerStop
   , localStop
   , Runner
+  , runnerConfig
   , RunnerError (..)
   , runnerErrorText
   , newRunner
@@ -24,20 +27,22 @@ module InnerLoop.Runner
   , cancelTask
   , cancelAllTasks
   , runnerTasks
+  , runnerHasLiveTask
   , appendRunnerLog
   , reapReader
   ) where
 
-import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDelay)
+import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, readMVar, tryPutMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM
-import Control.Exception (IOException, SomeException, bracket_, catch, finally, mask, onException, try, uninterruptibleMask_)
-import Control.Monad (void)
+import Control.Exception (IOException, SomeException, bracket_, catch, finally, mask, onException, throwIO, try, uninterruptibleMask_)
+import Control.Monad (foldM, void, when)
 import qualified Data.ByteString as BS
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
+import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -48,12 +53,13 @@ import InnerLoop.Persistence
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
-import System.Directory (canonicalizePath, doesDirectoryExist)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.FilePath (isAbsolute, makeRelative, splitDirectories)
+import System.FilePath (isAbsolute, makeRelative, splitDirectories, (</>))
 import System.IO (Handle, hClose, hSetBinaryMode)
 import System.IO.Error (isDoesNotExistError, isEOFError)
+import System.Posix.Files (setFileMode)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CPid)
 import System.Process
@@ -91,12 +97,14 @@ data RunnerConfig = RunnerConfig
   , runnerTermGraceSeconds :: Int
   , runnerLogRoot :: FilePath
   , runnerWorkspaceRoot :: FilePath
+  , runnerSessionRoot :: Maybe FilePath
+  , runnerResumeSupported :: Bool
   }
 
 data Runner = Runner
   { runnerConfig :: RunnerConfig
   , runnerStore :: TVar Store
-  , runnerCancels :: TVar (Map TaskId (TMVar ()))
+  , runnerCancels :: TVar (Map TaskId (AttemptId, TMVar ()))
   , runnerSlots :: QSem
   , runnerLogWriter :: LogWriter
   , runnerPersistence :: Maybe Persistence
@@ -104,6 +112,7 @@ data Runner = Runner
 
 data TaskOutcome
   = ProcessExited ExitCode
+  | WaitFailed String
   | CancelRequested
   | ReaderFailed String
 
@@ -136,8 +145,29 @@ defaultPiModel = "opencode-go/deepseek-v4.1-flash"
 
 piArguments :: String -> TaskSpec -> [String]
 piArguments defaultModel spec =
+  piArgumentsFor defaultModel [] spec
+
+piArgumentsWithSession :: String -> FilePath -> TaskId -> TaskSpec -> [String]
+piArgumentsWithSession defaultModel sessionRoot tid spec =
+  piArgumentsFor
+    defaultModel
+    (case taskSessionFile spec of
+       Just path -> ["--session", path]
+       Nothing ->
+         [ "--session-dir"
+         , sessionDirectory sessionRoot tid
+         , "--session-id"
+         , T.unpack (taskIdText tid)
+         ])
+    spec
+
+piArgumentsFor :: String -> [String] -> TaskSpec -> [String]
+piArgumentsFor defaultModel sessionArguments spec =
   let model = maybe defaultModel T.unpack (taskModel spec)
-   in ["--mode", "json", "--model", model, "--", T.unpack (taskPrompt spec)]
+   in ["--mode", "json"] <> sessionArguments <> ["--model", model, "--", T.unpack (taskPrompt spec)]
+
+sessionDirectory :: FilePath -> TaskId -> FilePath
+sessionDirectory root tid = root </> T.unpack (taskIdText tid)
 
 allowedEnvironmentKeys :: [String]
 allowedEnvironmentKeys =
@@ -175,6 +205,8 @@ defaultRunnerConfig executable workspaceRoot =
     , runnerTermGraceSeconds = 2
     , runnerLogRoot = "var/inner-loop"
     , runnerWorkspaceRoot = workspaceRoot
+    , runnerSessionRoot = Nothing
+    , runnerResumeSupported = False
     }
 
 localSpawn :: FilePath -> (TaskSpec -> [String]) -> RunnerSpawn
@@ -211,6 +243,18 @@ localSpawn executable arguments tid cwd spec = do
           )
           `onException` cleanupOnError
 
+localSpawnWithSession :: FilePath -> FilePath -> (TaskId -> TaskSpec -> [String]) -> RunnerSpawn
+localSpawnWithSession executable sessionRoot arguments tid cwd spec = do
+  prepared <- try $ do
+    createDirectoryIfMissing True sessionRoot
+    let directory = sessionDirectory sessionRoot tid
+    createDirectoryIfMissing True directory
+    -- A resume transcript must not be recreated by Pi if it disappears before launch.
+    setFileMode directory (if isJust (taskSessionFile spec) then 0o555 else 0o700)
+  case prepared of
+    Left exception -> pure (Left ("cannot prepare Pi session directory: " <> show (exception :: IOException)))
+    Right () -> localSpawn executable (arguments tid) tid cwd spec
+
 cleanupLocalSpawn :: TaskId -> ProcessHandle -> [Maybe Handle] -> IO ()
 cleanupLocalSpawn tid processHandle handles =
   uninterruptibleMask_ $
@@ -242,7 +286,7 @@ newRunnerWithPersistence persistence config store = do
       }
 
 launchTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
-launchTask runner tid aid cwd spec = do
+launchTask runner tid aid cwd spec = mask $ \restore -> do
   attempt <- readAttempt runner tid
   case attempt of
     Left err -> pure (Left err)
@@ -250,28 +294,43 @@ launchTask runner tid aid cwd spec = do
       | attemptId current /= aid -> pure (Left (RunnerAttemptMismatch tid))
       | attemptState current /= Queued -> pure (Left (RunnerTaskNotQueued (attemptState current)))
       | otherwise -> do
-          valid <- validateWorkingDirectory (runnerConfig runner) cwd
+          valid <- restore (validateWorkingDirectory (runnerConfig runner) cwd)
           case valid of
             Left err -> pure (Left err)
             Right canonicalCwd -> do
-              loaded <- loadTaskLogsInto (runnerLogWriter runner) (runnerLogRoot (runnerConfig runner)) tid (runnerStore runner)
+              loaded <- restore (loadTaskLogsInto (runnerLogWriter runner) (runnerLogRoot (runnerConfig runner)) tid (runnerStore runner))
               case loaded of
                 Left err -> pure (Left (RunnerStoreFailure err))
                 Right () -> do
                   cancelVar <- newEmptyTMVarIO
-                  registered <-
+                  registration <-
                     atomically $ do
+                      store <- readTVar (runnerStore runner)
                       cancels <- readTVar (runnerCancels runner)
-                      if Map.member tid cancels
-                        then pure False
-                        else do
-                          writeTVar (runnerCancels runner) (Map.insert tid cancelVar cancels)
-                          pure True
-                  if registered
-                    then do
-                      void $ forkFinally (runQueued runner tid aid canonicalCwd spec cancelVar) (\_ -> cleanup runner tid)
-                      pure (Right ())
-                    else pure (Left (RunnerAlreadyLaunched tid))
+                      case getTask tid store of
+                        Left _ -> pure (Left (RunnerTaskNotFound tid))
+                        Right task ->
+                          let current = currentAttempt task
+                           in if attemptId current /= aid
+                                then pure (Left (RunnerAttemptMismatch tid))
+                                else if attemptState current /= Queued
+                                  then pure (Left (RunnerTaskNotQueued (attemptState current)))
+                                  else if Map.member tid cancels
+                                    then pure (Left (RunnerAlreadyLaunched tid))
+                                    else do
+                                      writeTVar (runnerCancels runner) (Map.insert tid (aid, cancelVar) cancels)
+                                      pure (Right ())
+                  case registration of
+                    Left err -> pure (Left err)
+                    Right () -> do
+                      forked <- try (forkIOWithUnmask $ \unmask ->
+                        (unmask (runQueued runner tid aid canonicalCwd spec cancelVar)
+                          `finally` cleanup runner tid)) :: IO (Either SomeException ThreadId)
+                      case forked of
+                        Left exception -> do
+                          atomically $ modifyTVar' (runnerCancels runner) (Map.delete tid)
+                          throwIO exception
+                        Right _ -> pure (Right ())
 
 cancelTask :: Runner -> TaskId -> IO (Either RunnerError ())
 cancelTask runner tid = do
@@ -279,10 +338,10 @@ cancelTask runner tid = do
   case attempt of
     Left err -> pure (Left err)
     Right current -> case attemptState current of
-      Queued -> cancelLocally runner tid
-      Starting -> cancelLiveOrLocally runner tid
-      Running -> cancelLiveOrLocally runner tid
-      Cancelling -> cancelLiveOrLocally runner tid
+      Queued -> cancelQueued runner tid (attemptId current)
+      Starting -> cancelLiveOrLocally runner tid (attemptId current)
+      Running -> cancelLiveOrLocally runner tid (attemptId current)
+      Cancelling -> cancelLiveOrLocally runner tid (attemptId current)
       state -> pure (Left (RunnerTaskNotCancellable (attemptId current) state))
 
 validateWorkingDirectory :: RunnerConfig -> FilePath -> IO (Either RunnerError FilePath)
@@ -310,112 +369,146 @@ runQueued runner tid aid cwd spec cancelVar =
     case attempt of
       Right current
         | attemptId current == aid && attemptState current == Queued ->
-            runStarted runner tid cwd spec cancelVar
+            runStarted runner tid aid cwd spec cancelVar
       _ -> pure ()
 
-runStarted :: Runner -> TaskId -> FilePath -> TaskSpec -> TMVar () -> IO ()
-runStarted runner tid cwd spec cancelVar = do
+dispatchWithRetry :: Runner -> UTCTime -> TaskId -> AttemptId -> IO Bool
+dispatchWithRetry runner now tid aid = go
+  where
+    go = do
+      result <- applyEvent runner now tid aid Dispatch
+      case result of
+        Right () -> pure True
+        Left (RunnerStoreFailure (StorePersistenceError _)) -> threadDelay 1000000 >> go
+        Left _ -> pure False
+
+runStarted :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
+runStarted runner tid aid cwd spec cancelVar = do
   now <- getCurrentTime
-  dispatched <- applyEvent runner now tid Dispatch
-  case dispatched of
-    Left _ -> pure ()
-    Right () -> do
+  dispatched <- dispatchWithRetry runner now tid aid
+  if dispatched then do
       revalidated <- validateWorkingDirectory (runnerConfig runner) cwd
       case revalidated of
         Left err -> do
           failureTime <- getCurrentTime
           void $ appendLog runner tid failureTime RunnerStream ("runner working directory failed: " <> runnerErrorText err)
-          void $ applyEvent runner failureTime tid (Fail StartupError)
-        Right spawnCwd -> do
+          void $ applyEvent runner failureTime tid aid (Fail StartupError)
+        Right spawnCwd -> mask $ \restore -> do
           spawned <- runnerSpawn (runnerConfig runner) tid spawnCwd spec
           case spawned of
             Left message -> do
               failureTime <- getCurrentTime
               void $ appendLog runner tid failureTime RunnerStream ("runner spawn failed: " <> T.pack message)
-              void $ applyEvent runner failureTime tid (Fail StartupError)
+              void $ applyEvent runner failureTime tid aid (Fail StartupError)
             Right (Just outHandle, Just errHandle, target) -> do
-              hSetBinaryMode outHandle True
-              hSetBinaryMode errHandle True
-              outDone <- newEmptyMVar
-              errDone <- newEmptyMVar
-              failureVar <- newEmptyTMVarIO
-              outThread <- forkFinally (readLogs runner tid AgentStream outHandle) (notifyReader failureVar outDone)
-              errThread <- forkFinally (readLogs runner tid StderrStream errHandle) (notifyReader failureVar errDone)
-              exitVar <- newEmptyTMVarIO
-              void $ forkIO $ runnerTargetWait target >>= atomically . putTMVar exitVar
-              readyTime <- getCurrentTime
-              -- AgentReady is emitted at process start; Pi readiness is not verified.
-              ready <- applyEvent runner readyTime tid AgentReady
-              case ready of
-                Left _ -> do
-                  runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
-                  void $ runnerTargetWait target
-                  _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                  state <- currentState runner tid
-                  case state of
-                    Just Cancelling -> do
-                      finishTime <- getCurrentTime
-                      void $ applyEvent runner finishTime tid TeardownComplete
-                    Just Starting -> do
-                      failureTime <- getCurrentTime
-                      void $ applyEvent runner failureTime tid (Fail InternalError)
-                    _ -> pure ()
-                Right () -> do
-                  let timeoutMicros = fromIntegral (max 1 (taskTimeout runner spec)) * 1000000
-                  outcome <-
-                    timeout timeoutMicros $
-                      atomically $
-                        (ProcessExited <$> takeTMVar exitVar)
-                          `orElse` (CancelRequested <$ takeTMVar cancelVar)
-                          `orElse` (ReaderFailed <$> takeTMVar failureVar)
-                  case outcome of
-                    Nothing -> do
-                      runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
-                      void $ runnerTargetWait target
-                      _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                      failureTime <- getCurrentTime
-                      void $ applyEvent runner failureTime tid (Fail Timeout)
-                    Just CancelRequested -> do
-                      runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
-                      void $ runnerTargetWait target
-                      _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                      finishTime <- getCurrentTime
-                      void $ applyEvent runner finishTime tid TeardownComplete
-                    Just (ReaderFailed _) -> do
-                      runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
-                      void $ runnerTargetWait target
-                      _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                      failureTime <- getCurrentTime
-                      void $ applyEvent runner failureTime tid (Fail InternalError)
-                    Just (ProcessExited ExitSuccess) -> do
-                      runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
-                      readers <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                      finishTime <- getCurrentTime
-                      case readers of
-                        Right () -> finishSuccess runner tid finishTime 0
-                        Left _ -> void $ applyEventWithExit runner finishTime tid 0 (Fail InternalError)
-                    Just (ProcessExited (ExitFailure code)) -> do
-                      runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
-                      _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
-                      finishTime <- getCurrentTime
-                      finishFailure runner tid finishTime code
-            Right (_, _, target) -> do
+              outThreadRef <- newIORef Nothing
+              errThreadRef <- newIORef Nothing
+              exitVar <- newEmptyTMVarIO :: IO (TMVar (Either SomeException ExitCode))
+              waitThreadRef <- newIORef Nothing
+              let waitForExit = atomically (readTMVar exitVar)
+                  cleanupSpawned = do
+                    outThread <- readIORef outThreadRef
+                    errThread <- readIORef errThreadRef
+                    maybe (pure ()) (ignoreException . killThread) outThread
+                    maybe (pure ()) (ignoreException . killThread) errThread
+                    ignoreIOException (hClose outHandle)
+                    ignoreIOException (hClose errHandle)
+                    ignoreException (runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target)
+                    waiter <- readIORef waitThreadRef
+                    case waiter of
+                      Just _ -> ignoreException (void waitForExit)
+                      Nothing -> ignoreException (void (runnerTargetWait target))
+              let runSpawned = do
+                    hSetBinaryMode outHandle True
+                    hSetBinaryMode errHandle True
+                    outDone <- newEmptyMVar
+                    errDone <- newEmptyMVar
+                    failureVar <- newEmptyTMVarIO
+                    outThread <- mask $ \restoreReader -> do
+                      thread <- forkFinally (restoreReader (readLogs runner tid AgentStream outHandle)) (notifyReader failureVar outDone)
+                      writeIORef outThreadRef (Just thread)
+                      pure thread
+                    errThread <- mask $ \restoreReader -> do
+                      thread <- forkFinally (restoreReader (readLogs runner tid StderrStream errHandle)) (notifyReader failureVar errDone)
+                      writeIORef errThreadRef (Just thread)
+                      pure thread
+                    _ <- mask $ \_ -> do
+                      waiter <- forkFinally (runnerTargetWait target) (\result -> atomically (putTMVar exitVar result))
+                      writeIORef waitThreadRef (Just waiter)
+                      pure waiter
+                    readyTime <- getCurrentTime
+                    -- AgentReady is emitted at process start; Pi readiness is not verified.
+                    ready <- applyEvent runner readyTime tid aid AgentReady
+                    case ready of
+                      Left _ -> do
+                        runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
+                        exitResult <- waitForExit
+                        _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                        rejectionTime <- getCurrentTime
+                        recordReadyRejection runner rejectionTime tid aid exitResult
+                      Right () -> do
+                        let timeoutMicros = fromIntegral (max 1 (taskTimeout runner spec)) * 1000000
+                        outcome <-
+                          timeout timeoutMicros $
+                            atomically $
+                              ((\result -> either (WaitFailed . show) ProcessExited result) <$> readTMVar exitVar)
+                                `orElse` (CancelRequested <$ takeTMVar cancelVar)
+                                `orElse` (ReaderFailed <$> takeTMVar failureVar)
+                        case outcome of
+                          Nothing -> do
+                            runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
+                            exitResult <- waitForExit
+                            _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                            failureTime <- getCurrentTime
+                            recordFailureAfterWait runner failureTime tid aid (case exitResult of Left _ -> True; Right _ -> False) Timeout
+                          Just CancelRequested -> do
+                            runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
+                            exitResult <- waitForExit
+                            _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                            finishTime <- getCurrentTime
+                            case exitResult of
+                              Right _ -> void $ applyEvent runner finishTime tid aid TeardownComplete
+                              Left _ -> void $ applyEvent runner finishTime tid aid (Fail TeardownError)
+                          Just (ReaderFailed _) -> do
+                            runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
+                            exitResult <- waitForExit
+                            _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                            failureTime <- getCurrentTime
+                            recordFailureAfterWait runner failureTime tid aid (case exitResult of Left _ -> True; Right _ -> False) InternalError
+                          Just (WaitFailed message) -> do
+                            runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
+                            void waitForExit
+                            _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                            failureTime <- getCurrentTime
+                            void $ appendLog runner tid failureTime RunnerStream ("runner wait failed: " <> T.pack message)
+                            recordFailureAfterWait runner failureTime tid aid True InternalError
+                          Just (ProcessExited ExitSuccess) -> do
+                            runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
+                            readers <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                            finishTime <- getCurrentTime
+                            case readers of
+                              Right () -> finishSuccess runner tid aid finishTime 0
+                              Left _ -> void $ applyEventWithExit runner finishTime tid aid 0 (Fail InternalError)
+                          Just (ProcessExited (ExitFailure code)) -> do
+                            runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
+                            _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
+                            finishTime <- getCurrentTime
+                            finishFailure runner tid aid finishTime code
+              restore runSpawned `onException` cleanupSpawned
+            Right (outHandle, errHandle, target) -> do
+              mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [outHandle, errHandle]
               runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
               void (runnerTargetWait target)
               failureTime <- getCurrentTime
               void $ appendLog runner tid failureTime RunnerStream "runner spawn failed: missing process handles"
-              void $ applyEvent runner failureTime tid (Fail StartupError)
+              void $ applyEvent runner failureTime tid aid (Fail StartupError)
+  else pure ()
 
-currentState :: Runner -> TaskId -> IO (Maybe TaskState)
-currentState runner tid = do
-  attempt <- readAttempt runner tid
-  pure (either (const Nothing) (Just . attemptState) attempt)
-
-applyEventWithExit :: Runner -> UTCTime -> TaskId -> Int -> TaskEvent -> IO (Either RunnerError ())
-applyEventWithExit runner now tid exitCode event = do
+applyEventWithExit :: Runner -> UTCTime -> TaskId -> AttemptId -> Int -> TaskEvent -> IO (Either RunnerError ())
+applyEventWithExit runner now tid aid exitCode event = do
   let transition store = do
         withExit <- setAttemptExitCode now tid (Just exitCode) store
-        (, tid) <$> applyTaskEvent now tid event withExit
+        (, tid) <$> applyTaskEventForAttempt now tid aid event withExit
   result <- case runnerPersistence runner of
     Nothing -> atomically $ do
       store <- readTVar (runnerStore runner)
@@ -423,58 +516,203 @@ applyEventWithExit runner now tid exitCode event = do
         Left err -> pure (Left err)
         Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
     Just persistence -> retryMetadata 3 (withMetadata persistence (runnerStore runner) transition)
-  pure $ either (Left . RunnerStoreFailure) (const (Right ())) result
+  pure $ case result of
+    Right () -> Right ()
+    Left (StoreAttemptNotCurrent _ _) -> Left (RunnerAttemptMismatch tid)
+    Left err -> Left (RunnerStoreFailure err)
 
-finishSuccess :: Runner -> TaskId -> UTCTime -> Int -> IO ()
-finishSuccess runner tid now exitCode = do
-  completed <- applyEventWithExit runner now tid exitCode Complete
-  case completed of
-    Right () -> pure ()
-    Left _ -> do
-      fallbackTime <- getCurrentTime
-      void $ applyEventWithExit runner fallbackTime tid exitCode TeardownComplete
+applyTerminalWithExit :: Runner -> UTCTime -> TaskId -> AttemptId -> Int -> TaskEvent -> IO (Either RunnerError ())
+applyTerminalWithExit runner now tid aid exitCode preferred = do
+  let transition store = do
+        task <- getTask tid store
+        let current = currentAttempt task
+        if attemptId current /= aid
+          then Left (StoreAttemptNotCurrent tid aid)
+          else do
+            withExit <- setAttemptExitCode now tid (Just exitCode) store
+            let event = if preferred == Complete && attemptState current == Cancelling then TeardownComplete else preferred
+            (, tid) <$> applyTaskEventForAttempt now tid aid event withExit
+  result <- case runnerPersistence runner of
+    Nothing -> atomically $ do
+      store <- readTVar (runnerStore runner)
+      case transition store of
+        Left err -> pure (Left err)
+        Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
+    Just persistence -> withMetadata persistence (runnerStore runner) transition
+  pure $ case result of
+    Right () -> Right ()
+    Left (StoreAttemptNotCurrent _ _) -> Left (RunnerAttemptMismatch tid)
+    Left err -> Left (RunnerStoreFailure err)
 
-finishFailure :: Runner -> TaskId -> UTCTime -> Int -> IO ()
-finishFailure runner tid now exitCode = do
-  failed <- applyEventWithExit runner now tid exitCode (Fail AgentError)
-  case failed of
-    Right () -> pure ()
-    Left _ -> do
-      fallbackTime <- getCurrentTime
-      void $ applyEventWithExit runner fallbackTime tid exitCode TeardownComplete
+recordReadyRejection :: Runner -> UTCTime -> TaskId -> AttemptId -> Either SomeException ExitCode -> IO ()
+recordReadyRejection runner now tid aid exitResult = go 3
+  where
+    go 0 = do
+      void $ appendLog runner tid now RunnerStream "cannot persist ready rejection after retries"
+      ioError (userError ("cannot persist ready rejection for " <> T.unpack (taskIdText tid) <> "/" <> T.unpack (attemptIdText aid)))
+    go remaining = do
+      result <- applyReadyRejected runner now tid aid exitResult
+      case result of
+        Right () -> pure ()
+        Left (RunnerAttemptMismatch _) -> pure ()
+        Left err@(RunnerStoreFailure (StorePersistenceError _))
+          | remaining <= 1 -> do
+              void $ appendLog runner tid now RunnerStream ("cannot persist ready rejection: " <> runnerErrorText err)
+              ioError (userError ("cannot persist ready rejection for " <> T.unpack (taskIdText tid) <> "/" <> T.unpack (attemptIdText aid) <> ": " <> T.unpack (runnerErrorText err)))
+          | otherwise -> do
+              void $ appendLog runner tid now RunnerStream ("ready rejection is not persisted yet: " <> runnerErrorText err)
+              threadDelay 1000000
+              go (remaining - 1)
+        Left err -> do
+          void $ appendLog runner tid now RunnerStream ("cannot record ready rejection: " <> runnerErrorText err)
+          ioError (userError ("cannot record ready rejection: " <> T.unpack (runnerErrorText err)))
 
-cancelLocally :: Runner -> TaskId -> IO (Either RunnerError ())
-cancelLocally runner tid = do
+applyReadyRejected :: Runner -> UTCTime -> TaskId -> AttemptId -> Either SomeException ExitCode -> IO (Either RunnerError ())
+applyReadyRejected runner now tid aid exitResult = do
+  let transition store = do
+        task <- getTask tid store
+        let current = currentAttempt task
+        if attemptId current /= aid
+          then Left (StoreAttemptNotCurrent tid aid)
+          else case attemptState current of
+            Cancelling ->
+              let event = case exitResult of
+                    Right _ -> TeardownComplete
+                    Left _ -> Fail TeardownError
+               in (, tid) <$> applyTaskEventForAttempt now tid aid event store
+            Starting -> (, tid) <$> applyTaskEventForAttempt now tid aid (Fail InternalError) store
+            _ -> pure (store, tid)
+  result <- case runnerPersistence runner of
+    Nothing -> atomically $ do
+      store <- readTVar (runnerStore runner)
+      case transition store of
+        Left err -> pure (Left err)
+        Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
+    Just persistence -> withMetadata persistence (runnerStore runner) transition
+  pure $ case result of
+    Right () -> Right ()
+    Left (StoreAttemptNotCurrent _ _) -> Left (RunnerAttemptMismatch tid)
+    Left err -> Left (RunnerStoreFailure err)
+
+recordFailureAfterWait :: Runner -> UTCTime -> TaskId -> AttemptId -> Bool -> FailureReason -> IO ()
+recordFailureAfterWait runner now tid aid waitFailed preferred = go 3
+  where
+    go 0 = do
+      void $ appendLog runner tid now RunnerStream "cannot persist failure after wait"
+      ioError (userError ("cannot persist failure after wait for " <> T.unpack (taskIdText tid) <> "/" <> T.unpack (attemptIdText aid)))
+    go remaining = do
+      result <- applyFailureAfterWait runner now tid aid waitFailed preferred
+      case result of
+        Right () -> pure ()
+        Left (RunnerAttemptMismatch _) -> pure ()
+        Left err@(RunnerStoreFailure (StorePersistenceError _))
+          | remaining <= 1 -> do
+              void $ appendLog runner tid now RunnerStream ("cannot persist failure after wait: " <> runnerErrorText err)
+              ioError (userError ("cannot persist failure after wait for " <> T.unpack (taskIdText tid) <> "/" <> T.unpack (attemptIdText aid) <> ": " <> T.unpack (runnerErrorText err)))
+          | otherwise -> do
+              void $ appendLog runner tid now RunnerStream ("failure after wait is not persisted yet: " <> runnerErrorText err)
+              threadDelay 1000000
+              go (remaining - 1)
+        Left err -> do
+          void $ appendLog runner tid now RunnerStream ("cannot record failure after wait: " <> runnerErrorText err)
+          ioError (userError ("cannot record failure after wait: " <> T.unpack (runnerErrorText err)))
+
+applyFailureAfterWait :: Runner -> UTCTime -> TaskId -> AttemptId -> Bool -> FailureReason -> IO (Either RunnerError ())
+applyFailureAfterWait runner now tid aid waitFailed preferred = do
+  let transition store = do
+        task <- getTask tid store
+        let current = currentAttempt task
+        if attemptId current /= aid
+          then Left (StoreAttemptNotCurrent tid aid)
+          else
+            let reason = if waitFailed && attemptState current == Cancelling then TeardownError else preferred
+             in (, tid) <$> applyTaskEventForAttempt now tid aid (Fail reason) store
+  result <- case runnerPersistence runner of
+    Nothing -> atomically $ do
+      store <- readTVar (runnerStore runner)
+      case transition store of
+        Left err -> pure (Left err)
+        Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
+    Just persistence -> withMetadata persistence (runnerStore runner) transition
+  pure $ case result of
+    Right () -> Right ()
+    Left (StoreAttemptNotCurrent _ _) -> Left (RunnerAttemptMismatch tid)
+    Left err -> Left (RunnerStoreFailure err)
+
+finishSuccess :: Runner -> TaskId -> AttemptId -> UTCTime -> Int -> IO ()
+finishSuccess runner tid aid now exitCode =
+  finishTerminal runner tid aid now exitCode Complete
+
+finishFailure :: Runner -> TaskId -> AttemptId -> UTCTime -> Int -> IO ()
+finishFailure runner tid aid now exitCode =
+  finishTerminal runner tid aid now exitCode (Fail AgentError)
+
+finishTerminal :: Runner -> TaskId -> AttemptId -> UTCTime -> Int -> TaskEvent -> IO ()
+finishTerminal runner tid aid now exitCode preferred = retry 3
+  where
+    retry 0 = do
+      void $ appendLog runner tid now RunnerStream "cannot persist terminal state after retries"
+      ioError (userError ("cannot persist terminal state for " <> T.unpack (taskIdText tid) <> "/" <> T.unpack (attemptIdText aid)))
+    retry remaining = do
+      result <- applyTerminalWithExit runner now tid aid exitCode preferred
+      case result of
+        Right () -> pure ()
+        Left (RunnerAttemptMismatch _) -> pure ()
+        Left err@(RunnerStoreFailure (StorePersistenceError _))
+          | remaining <= 1 -> do
+              void $ appendLog runner tid now RunnerStream ("cannot persist terminal state: " <> runnerErrorText err)
+              ioError (userError ("cannot persist terminal state for " <> T.unpack (taskIdText tid) <> "/" <> T.unpack (attemptIdText aid) <> ": " <> T.unpack (runnerErrorText err)))
+          | otherwise -> do
+              void $ appendLog runner tid now RunnerStream ("terminal state is not persisted yet: " <> runnerErrorText err)
+              threadDelay 1000000
+              retry (remaining - 1)
+        Left err -> do
+          void $ appendLog runner tid now RunnerStream ("cannot record terminal state: " <> runnerErrorText err)
+          ioError (userError ("cannot record terminal state: " <> T.unpack (runnerErrorText err)))
+
+cancelQueued :: Runner -> TaskId -> AttemptId -> IO (Either RunnerError ())
+cancelQueued runner tid aid = do
   now <- getCurrentTime
-  first <- applyEvent runner now tid RequestCancel
-  case first of
-    Left err -> pure (Left err)
-    Right () -> do
-      second <- applyEvent runner now tid TeardownComplete
-      signalCancel runner tid
-      pure second
+  result <- applyQueuedCancellation runner now tid aid
+  case result of
+    Right () -> signalCancel runner tid aid >> pure (Right ())
+    Left (RunnerTaskNotQueued state)
+      | state `elem` [Starting, Running, Cancelling] -> requestCancel runner tid aid
+    Left (RunnerTaskNotQueued state) -> pure (Left (RunnerTaskNotCancellable aid state))
+    other -> pure other
 
-cancelLiveOrLocally :: Runner -> TaskId -> IO (Either RunnerError ())
-cancelLiveOrLocally runner tid = do
-  live <- atomically $ Map.member tid <$> readTVar (runnerCancels runner)
-  if live
-    then requestCancel runner tid
-    else cancelLocally runner tid
-
-requestCancel :: Runner -> TaskId -> IO (Either RunnerError ())
-requestCancel runner tid = do
+cancelLocally :: Runner -> TaskId -> AttemptId -> IO (Either RunnerError ())
+cancelLocally runner tid aid = do
   now <- getCurrentTime
-  transitioned <- applyEvent runner now tid RequestCancel
-  signalCancel runner tid
+  result <- applyEvents runner now tid aid [RequestCancel, TeardownComplete]
+  case result of
+    Right () -> signalCancel runner tid aid >> pure (Right ())
+    other -> pure other
+
+cancelLiveOrLocally :: Runner -> TaskId -> AttemptId -> IO (Either RunnerError ())
+cancelLiveOrLocally runner tid aid = do
+  registered <- atomically $ Map.lookup tid <$> readTVar (runnerCancels runner)
+  if maybe False ((== aid) . fst) registered
+    then requestCancel runner tid aid
+    else cancelLocally runner tid aid
+
+requestCancel :: Runner -> TaskId -> AttemptId -> IO (Either RunnerError ())
+requestCancel runner tid aid = do
+  now <- getCurrentTime
+  transitioned <- applyEvent runner now tid aid RequestCancel
+  case transitioned of
+    Right () -> signalCancel runner tid aid
+    Left _ -> pure ()
   pure transitioned
 
-signalCancel :: Runner -> TaskId -> IO ()
-signalCancel runner tid =
+signalCancel :: Runner -> TaskId -> AttemptId -> IO ()
+signalCancel runner tid aid =
   atomically $ do
     cancels <- readTVar (runnerCancels runner)
     case Map.lookup tid cancels of
       Nothing -> pure ()
-      Just cancelVar -> void (tryPutTMVar cancelVar ())
+      Just (registeredAid, cancelVar) ->
+        when (registeredAid == aid) (void (tryPutTMVar cancelVar ()))
 
 readAttempt :: Runner -> TaskId -> IO (Either RunnerError Attempt)
 readAttempt runner tid =
@@ -484,9 +722,25 @@ readAttempt runner tid =
       Left err -> Left (RunnerStoreFailure err)
       Right task -> Right (currentAttempt task)
 
-applyEvent :: Runner -> UTCTime -> TaskId -> TaskEvent -> IO (Either RunnerError ())
-applyEvent runner now tid event = do
-  let transition store = (, tid) <$> applyTaskEvent now tid event store
+applyQueuedCancellation :: Runner -> UTCTime -> TaskId -> AttemptId -> IO (Either RunnerError ())
+applyQueuedCancellation runner now tid aid = do
+  let transition store = (, tid) <$> cancelQueuedTask now tid aid store
+  result <- case runnerPersistence runner of
+    Nothing -> atomically $ do
+      store <- readTVar (runnerStore runner)
+      case transition store of
+        Left err -> pure (Left err)
+        Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
+    Just persistence -> retryMetadata 3 (withMetadata persistence (runnerStore runner) transition)
+  pure $ case result of
+    Right () -> Right ()
+    Left (StoreAttemptNotCurrent _ _) -> Left (RunnerAttemptMismatch tid)
+    Left (StoreTaskNotQueued state) -> Left (RunnerTaskNotQueued state)
+    Left err -> Left (RunnerStoreFailure err)
+
+applyEvents :: Runner -> UTCTime -> TaskId -> AttemptId -> [TaskEvent] -> IO (Either RunnerError ())
+applyEvents runner now tid aid events = do
+  let transition store = (, tid) <$> foldM (\current event -> applyTaskEventForAttempt now tid aid event current) store events
   result <- case runnerPersistence runner of
     Nothing -> atomically $ do
       store <- readTVar (runnerStore runner)
@@ -496,6 +750,27 @@ applyEvent runner now tid event = do
     Just persistence -> retryMetadata 3 (withMetadata persistence (runnerStore runner) transition)
   case result of
     Right () -> pure (Right ())
+    Left (StoreAttemptNotCurrent _ _) -> pure (Left (RunnerAttemptMismatch tid))
+    Left (StoreTransitionError _) -> do
+      attempt <- readAttempt runner tid
+      pure $ case attempt of
+        Left err -> Left err
+        Right current -> Left (RunnerCancelConflict (attemptId current) (attemptState current))
+    Left err -> pure (Left (RunnerStoreFailure err))
+
+applyEvent :: Runner -> UTCTime -> TaskId -> AttemptId -> TaskEvent -> IO (Either RunnerError ())
+applyEvent runner now tid aid event = do
+  let transition store = (, tid) <$> applyTaskEventForAttempt now tid aid event store
+  result <- case runnerPersistence runner of
+    Nothing -> atomically $ do
+      store <- readTVar (runnerStore runner)
+      case transition store of
+        Left err -> pure (Left err)
+        Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
+    Just persistence -> retryMetadata 3 (withMetadata persistence (runnerStore runner) transition)
+  case result of
+    Right () -> pure (Right ())
+    Left (StoreAttemptNotCurrent _ _) -> pure (Left (RunnerAttemptMismatch tid))
     Left (StoreTransitionError _) | event == RequestCancel || event == TeardownComplete -> do
       attempt <- readAttempt runner tid
       pure $ case attempt of
@@ -591,6 +866,9 @@ appendRunnerLog runner tid now stream message = do
 
 runnerTasks :: Runner -> IO [Task]
 runnerTasks runner = getTasks <$> readTVarIO (runnerStore runner)
+
+runnerHasLiveTask :: Runner -> TaskId -> IO Bool
+runnerHasLiveTask runner tid = atomically $ Map.member tid <$> readTVar (runnerCancels runner)
 
 cancelAllTasks :: Runner -> IO ()
 cancelAllTasks runner = do

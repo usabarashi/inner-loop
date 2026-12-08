@@ -15,6 +15,7 @@ module InnerLoop.Persistence
   , discardPersistedTask
   , recoverJournal
   , reconcileStartup
+  , reconcilePendingResumes
   , deletePersistedTask
   , setBeforePublishFailure
   , setAfterCommitFailure
@@ -39,7 +40,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (UTCTime, defaultTimeLocale, formatTime, getCurrentTime, parseTimeM)
-import InnerLoop.StateMachine (TaskEvent (HostRestart))
+import InnerLoop.StateMachine (TaskEvent (Fail, HostRestart))
 import InnerLoop.Store
 import InnerLoop.Types
 import qualified Database.SQLite.Simple as SQLite
@@ -279,6 +280,7 @@ decodeTask attemptsByTask row = do
                 , taskRepository = rowRepository row
                 , taskModel = rowModel row
                 , taskResources = resources
+                , taskSessionFile = Nothing
                 }
           , taskClient = clientValue
           , taskCreatedAt = createdAt
@@ -842,6 +844,26 @@ reconcileStartup persistence storeVar = do
     go _ reconciled [] = pure (Right (reverse reconciled))
     go now reconciled (tid : rest) = do
       result <- withMetadata persistence storeVar $ \store -> (, tid) <$> applyTaskEvent now tid HostRestart store
+      case result of
+        Left err -> pure (Left (tid, err))
+        Right () -> go now (tid : reconciled) rest
+
+reconcilePendingResumes :: Persistence -> TVar Store -> IO (Either (TaskId, StoreError) [TaskId])
+reconcilePendingResumes persistence storeVar = do
+  now <- getCurrentTime
+  tasks <- getTasks <$> readTVarIO storeVar
+  let pending =
+        [ taskId task
+        | task <- tasks
+        , let attempt = currentAttempt task
+        , attemptState attempt == Queued
+        , attemptStep attempt == Just resumeLaunchStep
+        ]
+  go now [] pending
+  where
+    go _ reconciled [] = pure (Right (reverse reconciled))
+    go now reconciled (tid : rest) = do
+      result <- withMetadata persistence storeVar $ \store -> (, tid) <$> applyTaskEvent now tid (Fail StartupError) store
       case result of
         Left err -> pure (Left (tid, err))
         Right () -> go now (tid : reconciled) rest

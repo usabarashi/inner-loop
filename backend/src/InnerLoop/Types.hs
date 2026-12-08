@@ -216,6 +216,7 @@ data TaskSpec = TaskSpec
   , taskRepository :: Maybe Text
   , taskModel :: Maybe Text
   , taskResources :: Maybe Resources
+  , taskSessionFile :: Maybe FilePath
   }
   deriving stock (Eq, Show)
 
@@ -235,6 +236,7 @@ instance FromJSON TaskSpec where
       <*> objectValue .:? "repository"
       <*> objectValue .:? "model"
       <*> objectValue .:? "resources"
+      <*> pure Nothing
 
 data LogStream
   = AgentStream

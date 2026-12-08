@@ -14,6 +14,7 @@ module InnerLoop.API
   , StartTaskRequest (..)
   , StartTaskResponse (..)
   , CancelTaskResponse (..)
+  , ResumeTaskResponse (..)
   , LogsResponse (..)
   , SessionsResponse (..)
   , Health (..)
@@ -27,7 +28,7 @@ import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, registerDelay, retry, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
-import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject, (.:), (.:?), (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', encode, object, withObject, (.:), (.:?), (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
@@ -49,10 +50,16 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
-import System.Directory (removeDirectoryRecursive)
-import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status404, status409, status413, status500, status503, statusCode, statusMessage)
+import System.Directory (canonicalizePath, doesDirectoryExist, listDirectory, removeDirectoryRecursive)
+import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status404, status409, status413, status500, status501, status503, statusCode, statusMessage)
 import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, responseLBS, setRequestBodyChunks)
 import Servant
+import System.FilePath ((</>), takeExtension)
+import System.IO (Handle, hClose)
+import System.Posix.Files (FileStatus, getFdStatus, isRegularFile)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, fdToHandle, openFd)
+import System.Posix.Types (Fd)
+import System.Posix.User (getEffectiveUserID)
 import Text.Read (readMaybe)
 
 maxRequestBodyBytes :: Int
@@ -80,6 +87,7 @@ type API =
     :<|> "v1" :> "tasks" :> ReqBody '[JSON] StartTaskRequest :> Header "X-Inner-Loop-Client" Text :> Verb 'POST 202 '[JSON] StartTaskResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> Get '[JSON] TaskStatus
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "cancel" :> UVerb 'POST '[JSON] CancelResponses
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "resume" :> Header "X-Inner-Loop-Client" Text :> Verb 'POST 202 '[JSON] ResumeTaskResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "logs" :> QueryParam "since" Text :> QueryParam "limit" Int :> Get '[JSON] LogsResponse
     :<|> "v1" :> "sessions" :> QueryParam "limit" Int :> QueryParam "cursor" Text :> Get '[JSON] SessionsResponse
     :<|> "v1" :> "sessions" :> Capture "session_id" Text :> Get '[JSON] SessionDetail
@@ -128,6 +136,42 @@ instance ToJSON CancelTaskResponse where
       , "attempt_id" .= cancelledAttemptId response
       , "state" .= cancelledState response
       ]
+
+data PiSessionHeader = PiSessionHeader
+  { piSessionHeaderType :: Text
+  , piSessionHeaderId :: Text
+  , piSessionHeaderCwd :: FilePath
+  }
+  deriving stock (Eq, Show)
+
+instance FromJSON PiSessionHeader where
+  parseJSON = withObject "PiSessionHeader" $ \objectValue ->
+    PiSessionHeader
+      <$> objectValue .: "type"
+      <*> objectValue .: "id"
+      <*> objectValue .: "cwd"
+
+data ResumeTaskResponse = ResumeTaskResponse
+  { resumedTaskId :: TaskId
+  , resumedAttemptId :: AttemptId
+  , resumedState :: TaskState
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON ResumeTaskResponse where
+  toJSON response =
+    object
+      [ "task_id" .= resumedTaskId response
+      , "attempt_id" .= resumedAttemptId response
+      , "state" .= resumedState response
+      ]
+
+instance FromJSON ResumeTaskResponse where
+  parseJSON = withObject "ResumeTaskResponse" $ \objectValue ->
+    ResumeTaskResponse
+      <$> objectValue .: "task_id"
+      <*> objectValue .: "attempt_id"
+      <*> objectValue .: "state"
 
 data LogsResponse = LogsResponse
   { logsEntries :: [LogEntry]
@@ -216,7 +260,7 @@ data AppEnv = AppEnv
   , envAccepting :: TVar Bool
   , envIdCounter :: IORef Int
   , envRepositorySlots :: TVar Bool
-  , envCheckouts :: TVar (Map TaskId (ThreadId, MVar ()))
+  , envCheckouts :: TVar (Map (TaskId, Int) (ThreadId, MVar ()))
   , envBeforeLaunch :: TaskId -> IO ()
   }
 
@@ -308,6 +352,7 @@ apiServer env =
     :<|> startHandler env
     :<|> statusHandler env
     :<|> cancelHandler env
+    :<|> resumeHandler env
     :<|> logsHandler env
     :<|> sessionsHandler env
     :<|> sessionHandler env
@@ -337,17 +382,18 @@ withCheckout :: AppEnv -> TaskId -> IO a -> IO (Maybe a)
 withCheckout env tid action = mask $ \restore -> do
   done <- newEmptyMVar
   worker <- myThreadId
+  requestKey <- (,) tid <$> atomicModifyIORef' (envIdCounter env) (\value -> (value + 1, value + 1))
   accepted <- atomically $ do
     accepting <- readTVar (envAccepting env)
     if accepting
       then do
-        modifyTVar' (envCheckouts env) (Map.insert tid (worker, done))
+        modifyTVar' (envCheckouts env) (Map.insert requestKey (worker, done))
         pure True
       else pure False
   if not accepted
     then pure Nothing
     else Just <$> restore action `finally` do
-      atomically $ modifyTVar' (envCheckouts env) (Map.delete tid)
+      atomically $ modifyTVar' (envCheckouts env) (Map.delete requestKey)
       putMVar done ()
 
 
@@ -409,7 +455,7 @@ startPrepared env request client now tid aid = mask $ \restore -> do
               void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
           failTask = do
             failedAt <- getCurrentTime
-            let transition store = (, tid) <$> applyTaskEvent failedAt tid (Fail StartupError) store
+            let transition store = (, tid) <$> applyTaskEventForAttempt failedAt tid aid (Fail StartupError) store
             result <- case envPersistence env of
               Nothing -> do
                 atomically $ modifyTVar' (envStore env) (\store -> case transition store of { Left _ -> store; Right (updated, _) -> updated })
@@ -426,6 +472,7 @@ startPrepared env request client now tid aid = mask $ \restore -> do
               , taskRepository = startRepository request
               , taskModel = startModel request
               , taskResources = startResources request
+              , taskSessionFile = Nothing
               }
           task = newTask tid aid client now spec
           run = do
@@ -465,10 +512,7 @@ startPrepared env request client now tid aid = mask $ \restore -> do
 
 startHandler :: AppEnv -> StartTaskRequest -> Maybe Text -> Handler StartTaskResponse
 startHandler env request clientHeader = do
-  client <-
-    case mkClientLabel (maybe "unknown" id clientHeader) of
-      Left _ -> throwApiError status400 "invalid_request" "invalid client label"
-      Right label -> pure label
+  client <- parseClientHeader clientHeader
   when (T.null (T.strip (startPrompt request))) $
     throwApiError status400 "invalid_request" "prompt must not be empty"
   when (BS.length (TE.encodeUtf8 (startPrompt request)) > maxPromptBytes) $
@@ -495,6 +539,189 @@ startHandler env request clientHeader = do
     Nothing -> throwApiError status503 "unavailable" "server is shutting down"
     Just (Left (status, code, message)) -> throwApiError status code message
     Just (Right response) -> pure response
+
+parseClientHeader :: Maybe Text -> Handler ClientLabel
+parseClientHeader clientHeader =
+  case mkClientLabel (maybe "unknown" id clientHeader) of
+    Left _ -> throwApiError status400 "invalid_request" "invalid client label"
+    Right label -> pure label
+
+resumePromptText :: Text
+resumePromptText = "Continue the previous task from where it stopped."
+
+resumeHandler :: AppEnv -> Text -> Maybe Text -> Handler ResumeTaskResponse
+resumeHandler env rawTaskId clientHeader = do
+  tid <- parseTaskId rawTaskId
+  client <- parseClientHeader clientHeader
+  unless (runnerResumeSupported (runnerConfig (envRunner env))) $
+    throwApiError status501 "resume_unavailable" "resume is not supported by this runner"
+  now <- liftIO getCurrentTime
+  aid <- liftIO (newAttemptId env)
+  result <- liftIO $ withCheckout env tid (resumePrepared env tid aid client now)
+  case result of
+    Nothing -> throwApiError status503 "unavailable" "server is shutting down"
+    Just (Left (status, code, message)) -> throwApiError status code message
+    Just (Right response) -> pure response
+
+resumePrepared :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePrepared env tid aid client now = do
+  store <- readTVarIO (envStore env)
+  case getTask tid store of
+    Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
+    Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+    Right task -> do
+      unprivileged <- (/= 0) <$> getEffectiveUserID
+      let current = currentAttempt task
+      if not unprivileged
+        then pure (Left (status409, "resume_requires_unprivileged_runner", "resume requires a runner that cannot bypass session permissions"))
+        else if attemptState current == Interrupted
+        then pure (Left (status409, "resume_interrupted_unverified", "interrupted task requires verified cleanup before resume"))
+        else if not (isTerminal (attemptState current))
+        then pure (Left (status409, "task_not_resumable", "task is not resumable"))
+        else do
+          live <- runnerHasLiveTask (envRunner env) tid
+          if live
+            then pure (Left (status409, "task_not_resumable", "task is not resumable"))
+            else do
+              let cwd = resumeWorkspace env task
+              workspaceExists <- doesDirectoryExist cwd
+              if not workspaceExists
+                then pure (Left (status409, "resume_workspace_missing", "task workspace is missing"))
+                else do
+                  sessionFile <- resumeSessionFile env tid cwd
+                  case sessionFile of
+                    Nothing -> pure (Left (status409, "resume_session_missing", "task session is missing"))
+                    Just selectedSession -> mask $ \restore -> do
+                      owned <- newIORef False
+                      let cleanup = do
+                            isOwned <- readIORef owned
+                            unless isOwned (failResumedAttemptBestEffort env tid aid)
+                      appended <- restore (applyResumeTransition env now tid (attemptId current) aid) `onException` cleanup
+                      case appended of
+                        Left (StoreResumeNotTerminal _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
+                        Left (StoreResumeNotCurrent _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
+                        Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
+                        Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+                        Right () -> do
+                          logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
+                          case logged of
+                            Left _ -> do
+                              cleanup
+                              pure (Left (status500, "internal_error", "internal server error"))
+                            Right () -> do
+                              restore (envBeforeLaunch env tid) `onException` cleanup
+                              launched <- launchTask (envRunner env) tid aid cwd (resumeSpec task selectedSession) `onException` cleanup
+                              case launched of
+                                Right () -> do
+                                  writeIORef owned True
+                                  pure (Right (ResumeTaskResponse tid aid Queued))
+                                Left _ -> do
+                                  cleanup
+                                  pure (Left (status500, "internal_error", "internal server error"))
+
+resumeSpec :: Task -> FilePath -> TaskSpec
+resumeSpec task sessionFile = (taskSpec task) { taskPrompt = resumePromptText, taskSessionFile = Just sessionFile }
+
+resumeWorkspace :: AppEnv -> Task -> FilePath
+resumeWorkspace env task =
+  case taskRepository (taskSpec task) of
+    Nothing -> envWorkspaceRoot env
+    Just _ -> envWorkspaceRoot env </> T.unpack (taskIdText (taskId task))
+
+resumeSessionFile :: AppEnv -> TaskId -> FilePath -> IO (Maybe FilePath)
+resumeSessionFile env tid cwd =
+  case runnerSessionRoot (runnerConfig (envRunner env)) of
+    Nothing -> pure Nothing
+    Just root -> do
+      let directory = root </> T.unpack (taskIdText tid)
+      exists <- doesDirectoryExist directory
+      if not exists
+        then pure Nothing
+        else do
+          canonical <- try (canonicalizePath cwd) :: IO (Either IOException FilePath)
+          case canonical of
+            Left _ -> pure Nothing
+            Right expectedCwd -> do
+              listed <- try (listDirectory directory) :: IO (Either IOException [FilePath])
+              case listed of
+                Left _ -> pure Nothing
+                Right files -> firstMatching directory expectedCwd (filter ((== ".jsonl") . takeExtension) files)
+  where
+    firstMatching _ _ [] = pure Nothing
+    firstMatching directory expectedCwd (file : rest) = do
+      header <- readPiSessionHeader (directory </> file)
+      case header of
+        Just value | matches expectedCwd value -> pure (Just (directory </> file))
+        _ -> firstMatching directory expectedCwd rest
+
+    matches expectedCwd header =
+      piSessionHeaderType header == "session"
+        && piSessionHeaderId header == taskIdText tid
+        && piSessionHeaderCwd header == expectedCwd
+
+maxPiSessionHeaderBytes :: Int
+maxPiSessionHeaderBytes = 4096
+
+readPiSessionHeader :: FilePath -> IO (Maybe PiSessionHeader)
+readPiSessionHeader path = mask $ \restore -> do
+  opened <- try (openFd path ReadOnly defaultFileFlags { nonBlock = True, nofollow = True, cloexec = True }) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> pure Nothing
+    Right fd -> do
+      status <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case status of
+        Left _ -> closeFd fd >> pure Nothing
+        Right value
+          | not (isRegularFile value) -> closeFd fd >> pure Nothing
+          | otherwise -> do
+              converted <- try (fdToHandle fd) :: IO (Either IOException Handle)
+              case converted of
+                Left _ -> closeFd fd >> pure Nothing
+                Right handle -> do
+                  result <- try (restore (BS.hGet handle maxPiSessionHeaderBytes) `finally` hClose handle) :: IO (Either IOException BS.ByteString)
+                  pure $ case result of
+                    Left _ -> Nothing
+                    Right bytes ->
+                      let (line, rest) = BS.break (== 10) bytes
+                       in if BS.null rest then Nothing else either (const Nothing) Just (eitherDecodeStrict' line)
+
+
+applyResumeTransition :: AppEnv -> UTCTime -> TaskId -> AttemptId -> AttemptId -> IO (Either StoreError ())
+applyResumeTransition env now tid predecessor aid =
+  let transition store = (, tid) <$> resumeTaskExpectedPending now tid predecessor aid store
+   in case envPersistence env of
+        Nothing -> atomically $ do
+          store <- readTVar (envStore env)
+          case transition store of
+            Left err -> pure (Left err)
+            Right (updated, _) -> writeTVar (envStore env) updated >> pure (Right ())
+        Just persistence -> withMetadata persistence (envStore env) transition
+
+failResumedAttemptBestEffort :: AppEnv -> TaskId -> AttemptId -> IO ()
+failResumedAttemptBestEffort env tid aid =
+  mask $ \_ -> retry 5
+  where
+    retry 0 = do
+      now <- getCurrentTime
+      void $ appendRunnerLog (envRunner env) tid now RunnerStream "pending resume cleanup deferred to startup reconciliation"
+    retry remaining = do
+      result <- try (failResumedAttempt env tid aid) :: IO (Either IOException (Either StoreError ()))
+      case result of
+        Right (Right ()) -> pure ()
+        Right (Left (StorePersistenceError _)) -> threadDelay 1000000 >> retry (remaining - 1)
+        Right (Left _) -> pure ()
+        Left _ -> threadDelay 1000000 >> retry (remaining - 1)
+failResumedAttempt :: AppEnv -> TaskId -> AttemptId -> IO (Either StoreError ())
+failResumedAttempt env tid aid = do
+  now <- getCurrentTime
+  let transition store = (, tid) <$> applyTaskEventForAttempt now tid aid (Fail StartupError) store
+  case envPersistence env of
+    Nothing -> atomically $ do
+      store <- readTVar (envStore env)
+      case transition store of
+        Left err -> pure (Left err)
+        Right (updated, _) -> writeTVar (envStore env) updated >> pure (Right ())
+    Just persistence -> withMetadata persistence (envStore env) transition
 
 repositoryErrorStatus :: RepositoryError -> Status
 repositoryErrorStatus RepositoryNotAllowed = status400
@@ -534,6 +761,8 @@ cancelHandler env rawTaskId = do
       throwApiErrorWithDetails status409 "task_not_cancellable" "task is not cancellable" (cancelConflictDetails tid attempt state)
     Left (RunnerCancelConflict attempt state) ->
       throwApiErrorWithDetails status409 "task_not_cancellable" "task is not cancellable" (cancelConflictDetails tid attempt state)
+    Left (RunnerAttemptMismatch _) ->
+      throwApiError status409 "attempt_not_current" "attempt is no longer current"
     Left _ -> throwApiError status500 "internal_error" "internal server error"
     Right () -> do
       task <- liftIO $ atomically $ getTask tid <$> readTVar (envStore env)
@@ -632,6 +861,15 @@ cancelConflictDetails tid attempt state =
     , "attempt_id" .= attempt
     , "state" .= state
     ]
+
+newAttemptId :: AppEnv -> IO AttemptId
+newAttemptId env = do
+  counter <- atomicModifyIORef' (envIdCounter env) $ \value -> (value + 1, value + 1)
+  timestamp <- floor . (* 1000000) <$> getPOSIXTime :: IO Integer
+  let suffix = show timestamp <> "-" <> show counter
+  case mkAttemptId ("attempt-" <> T.pack suffix) of
+    Right aid -> pure aid
+    Left _ -> ioError (userError "generated invalid attempt identifier")
 
 newIds :: AppEnv -> IO (TaskId, AttemptId)
 newIds env = do

@@ -17,7 +17,7 @@ import Data.Int (Int32)
 import Data.Map.Strict qualified as Map
 import Data.Word (Word8)
 import DBus (toVariant)
-import Data.List (intercalate)
+import Data.List (intercalate, isInfixOf)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Text as T
@@ -30,7 +30,7 @@ import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Container.Unit
-import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask, reconcileStartup)
+import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask, reconcileStartup, setJournalSyncFailure)
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
@@ -205,6 +205,20 @@ main = hspec $ do
           case findAttempt sampleAttemptId task of
             Nothing -> expectationFailure "old attempt missing after resume"
             Just oldAttempt -> attemptState oldAttempt `shouldBe` Succeeded
+
+    it "rejects a resume whose expected predecessor is no longer current" $
+      case updateToSucceeded >>= resumeTask t2 sampleTaskId sampleAttemptId2 of
+        Left err -> expectationFailure (show err)
+        Right store ->
+          resumeTaskExpected t2 sampleTaskId sampleAttemptId (rightOrFail (mkAttemptId "attempt-3")) store
+            `shouldBe` Left (StoreResumeNotCurrent sampleTaskId sampleAttemptId)
+
+    it "rejects a late event for an attempt that is no longer current" $
+      case updateToSucceeded >>= resumeTask t2 sampleTaskId sampleAttemptId2 of
+        Left err -> expectationFailure (show err)
+        Right store ->
+          applyTaskEventForAttempt t2 sampleTaskId sampleAttemptId Dispatch store
+            `shouldBe` Left (StoreAttemptNotCurrent sampleTaskId sampleAttemptId)
 
     it "rejects resume from a non-terminal attempt" $
       case
@@ -2066,6 +2080,43 @@ main = hspec $ do
               Right expected -> response `shouldBe` Just (Just expected)
 
   describe "runner" $ do
+    it "retries terminal publication until metadata is writable" $
+      withSystemTempDirectory "inner-loop-runner-terminal-retry" $ \directory -> do
+        let databasePath = directory </> "state.db"
+            readyPath = directory </> "ready"
+            releasePath = directory </> "release"
+        fake <- writeFakePi directory $ unlines
+          [ "touch " <> shellQuote readyPath
+          , "while [ ! -f " <> shellQuote releasePath <> " ]; do sleep 0.05; done"
+          , "exit 0"
+          ]
+        opened <- openPersistence databasePath
+        persistence <- either (\err -> expectationFailure (show err) >> fail "unreachable") pure opened
+        store <- newTaskStore
+        runner <- newRunnerWithPersistence (Just persistence) (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        waitForFile readyPath
+        setJournalSyncFailure persistence True
+        writeFile releasePath ""
+        waitForLogEntry store sampleTaskId "terminal state is not persisted yet"
+        running <- currentAttemptIO store sampleTaskId
+        attemptState running `shouldBe` Running
+        setJournalSyncFailure persistence False
+        waitForTerminal store sampleTaskId `shouldReturn` Succeeded
+        waitForRunnerIdle runner sampleTaskId
+        closePersistence persistence
+        reopened <- openPersistence databasePath
+        finalPersistence <- either (\err -> expectationFailure (show err) >> fail "unreachable") pure reopened
+        loaded <- loadPersistedStore finalPersistence
+        case loaded of
+          Left err -> expectationFailure (show err)
+          Right value -> do
+            let reloadedAttempt = currentAttempt (rightOrFail (getTask sampleTaskId value))
+            attemptId reloadedAttempt `shouldBe` sampleAttemptId
+            attemptState reloadedAttempt `shouldBe` Succeeded
+        closePersistence finalPersistence
+
     it "reconciles a running task to cancelled when no live runner exists after restart" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory "exit 0"
@@ -2282,6 +2333,73 @@ main = hspec $ do
                `shouldReturn` Right ()
              waitForTerminal store sampleTaskId `shouldReturn` Succeeded
           )
+
+    it "builds per-task Pi session arguments" $
+      piArgumentsWithSession "default/model" "/sessions" sampleTaskId sampleSpec
+        `shouldBe` [ "--mode"
+                   , "json"
+                   , "--session-dir"
+                   , "/sessions/task-1"
+                   , "--session-id"
+                   , "task-1"
+                   , "--model"
+                   , "default/model"
+                   , "--"
+                   , "fix the tests"
+                   ]
+
+    it "reuses the task Pi session across a resumed attempt" $
+      withSystemTempDirectory "inner-loop-runner-session" $ \directory -> do
+        let sessionRoot = directory </> "sessions"
+            argsPath = directory </> "args"
+        fake <- writeFakePi directory $ unlines
+          [ "printf '%s\\n' \"$*\" >> " <> shellQuote argsPath
+          , "session=''"
+          , "while [ \"$#\" -gt 0 ]; do"
+          , "  case \"$1\" in"
+          , "    --session-dir) session=\"$2\"; shift 2 ;;"
+          , "    *) shift ;;"
+          , "  esac"
+          , "done"
+          , "if [ -n \"$session\" ]; then"
+          , "  mkdir -p \"$session\""
+          , "  : > \"$session/session.jsonl\""
+          , "fi"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        let config =
+              (testRunnerConfig directory fake 5)
+                { runnerSpawn = localSpawnWithSession fake sessionRoot (piArgumentsWithSession "test/model" sessionRoot)
+                , runnerSessionRoot = Just sessionRoot
+                , runnerResumeSupported = True
+                }
+        runner <- newRunner config store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        waitForTerminal store sampleTaskId `shouldReturn` Succeeded
+        waitForRunnerIdle runner sampleTaskId
+        atomically $ do
+          current <- readTVar store
+          case resumeTask t2 sampleTaskId sampleAttemptId2 current of
+            Left err -> error (show err)
+            Right updated -> writeTVar store updated
+        launchTask runner sampleTaskId sampleAttemptId2 directory (sampleSpec { taskPrompt = "Continue the previous task from where it stopped." })
+          `shouldReturn` Right ()
+        waitForTerminal store sampleTaskId `shouldReturn` Succeeded
+        args <- lines <$> readFile argsPath
+        length args `shouldBe` 2
+        case args of
+          [firstArgs, secondArgs] -> do
+            firstArgs `shouldSatisfy` isInfixOf ("--session-dir " <> sessionRoot </> "task-1")
+            firstArgs `shouldSatisfy` isInfixOf "--session-id task-1"
+            secondArgs `shouldSatisfy` isInfixOf ("--session-dir " <> sessionRoot </> "task-1")
+            secondArgs `shouldSatisfy` isInfixOf "--session-id task-1"
+            secondArgs `shouldSatisfy` isInfixOf "Continue the previous task from where it stopped."
+          _ -> expectationFailure (show args)
+        doesFileExist (sessionRoot </> "task-1" </> "session.jsonl") `shouldReturn` True
+        status <- getFileStatus (sessionRoot </> "task-1")
+        fileMode status .&. 0o777 `shouldBe` 0o700
 
     it "runs a fake Pi process to success" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
@@ -2610,7 +2728,7 @@ insertTaskIO store task =
       Right updated -> writeTVar store updated
 
 sampleSpec :: TaskSpec
-sampleSpec = TaskSpec "fix the tests" Nothing Nothing Nothing
+sampleSpec = TaskSpec "fix the tests" Nothing Nothing Nothing Nothing
 
 sampleTask :: Task
 sampleTask = newTask sampleTaskId sampleAttemptId sampleClient t0 sampleSpec
@@ -2625,6 +2743,8 @@ testRunnerConfig directory executable timeoutSeconds =
     , runnerTermGraceSeconds = 0
     , runnerLogRoot = directory </> "logs"
     , runnerWorkspaceRoot = directory
+    , runnerSessionRoot = Nothing
+    , runnerResumeSupported = False
     }
 
 newTaskStore :: IO (TVar Store)
@@ -2638,6 +2758,12 @@ appendTestLog path entry = do
   createDirectoryIfMissing True (takeDirectory path)
   BL.appendFile path (encode entry <> "\n")
 
+shellQuote :: String -> String
+shellQuote value = "'" <> concatMap escape value <> "'"
+  where
+    escape '\'' = "'\\''"
+    escape char = [char]
+
 writeFakePi :: FilePath -> String -> IO FilePath
 writeFakePi directory body = do
   let path = directory </> "fake-pi"
@@ -2647,6 +2773,31 @@ writeFakePi directory body = do
 
 waitForTerminal :: TVar Store -> TaskId -> IO TaskState
 waitForTerminal store tid = waitForState store tid isTerminal
+
+waitForLogEntry :: TVar Store -> TaskId -> T.Text -> IO ()
+waitForLogEntry store tid needle = do
+  scale <- testScale
+  go (200 * scale)
+  where
+    go 0 = expectationFailure ("log entry not observed: " <> T.unpack needle) >> error "timeout"
+    go remaining = do
+      stored <- readTVarIO store
+      let found = case logsFor tid stored of
+            Right entries -> any (T.isInfixOf needle . logMessage) entries
+            Left _ -> False
+      if found then pure () else threadDelay 10000 >> go (remaining - 1)
+
+waitForRunnerIdle :: Runner -> TaskId -> IO ()
+waitForRunnerIdle runner tid = do
+  scale <- testScale
+  go (100 * scale)
+  where
+    go 0 = expectationFailure "runner did not become idle" >> error "timeout"
+    go remaining = do
+      live <- runnerHasLiveTask runner tid
+      if live
+        then threadDelay 10000 >> go (remaining - 1)
+        else pure ()
 
 waitForRunning :: TVar Store -> TaskId -> IO TaskState
 waitForRunning store tid = waitForState store tid (== Running)
