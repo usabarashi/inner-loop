@@ -81,7 +81,7 @@ Everything below is a proposal, not a decision.
 | `queued` / `starting` / `running` / `cancelling` → `failed` | Startup failure, abnormal exit, timeout, teardown failure | Whether queue timeout is included is undecided |
 | `queued` / `starting` / `running` → `cancelling` | `cancel_task` | If already terminal, 409 (ADR-0002) |
 | `cancelling` → `cancelled` | Teardown complete | Includes reaping child processes and containers |
-| `starting` / `running` / `cancelling` → `interrupted` | Host restart detected | Detected by reconciliation at boot. No automatic resume (alternative B) |
+| `starting` / `running` / `cancelling` → `interrupted` | Startup reconciliation | Every API startup, not only host boot. No automatic resume (alternative B) |
 | Terminal → anything | None | A terminal attempt is immutable. Resume creates a new attempt |
 
 - Cancelling a `queued` attempt can go directly to `cancelled` because no environment exists. Going through `cancelling` keeps the API shape uniform. Not confirmed.
@@ -101,17 +101,18 @@ Pi's exit code alone may not prove success (model error, tool failure, truncated
 - If output is truncated, or the runner cannot observe a terminal event before the child disappears, use `failed` or `interrupted`, never `succeeded`.
 - Do not infer success from the presence of JSONL logs alone.
 
-### 5. Host restart behavior (undecided)
+### 5. Host restart behavior (option A confirmed; other details proposed)
 
 | Option | Behavior | Pros | Cons |
 | --- | --- | --- | --- |
-| A (recommended candidate) | Mark attempts that were live at boot as `interrupted`. Do not resume automatically. A user-initiated resume creates a new attempt | No duplicate side effects. Conversation and artifacts remain | The task appears stopped until the user resumes it |
-| B | Resume automatically at boot | No user action required | The same tool calls may run twice. Requires idempotency guarantees |
-| C | Treat them as `failed` and resume as a new task | Fewer states | Infrastructure interruption is mixed with task failure. `task_id` continuity is lost |
+| A (confirmed by ADR-0013) | Mark attempts that were live at startup as `interrupted`. Do not resume automatically. A user-initiated resume creates a new attempt | No duplicate side effects. Conversation and artifacts remain | The task appears stopped until the user resumes it |
+| B (rejected) | Resume automatically at start | No user action required | The same tool calls may run twice. Requires idempotency guarantees |
+| C (rejected) | Treat them as `failed` and resume as a new task | Fewer states | Infrastructure interruption is mixed with task failure. `task_id` continuity is lost |
 
-- A is the recommended candidate, not a decision.
-- Detection candidate: at host boot, reconcile only attempts in states that expect a live environment (`starting`, `running`, `cancelling`). For each, check whether the attempt's runner is alive, either as a host process or inside its container (for example by an exec or health probe). Container status alone is not sufficient unless its lifecycle is guaranteed to match the runner's. Do not mark `queued` attempts as interrupted merely because no environment exists, and do not treat a stopped or retained container/rootfs as live. Mark the attempt `interrupted` only if the runner is confirmed absent or exited. If the probe is inconclusive (timeout or transient error), leave the attempt unchanged and retry reconciliation. Do not infer liveness from a heartbeat or last-updated timestamp alone.
-- Queued attempts at boot are outside the interruption rule. Whether to leave them queued, re-dispatch them, or fail them is undecided. Cleanup of stopped or retained containers is a separate policy.
+- ADR-0013 accepts option A for every API startup, not only host boot.
+- **Superseded by ADR-0013.** The liveness-probe rule below is retained as historical proposal text. Startup currently marks live attempts `interrupted` without probing or stopping an old environment; it is not a cleanup guarantee.
+- Historical detection candidate: at host boot, reconcile only attempts in states that expect a live environment (`starting`, `running`, `cancelling`). For each, check whether the attempt's runner is alive, either as a host process or inside its container (for example by an exec or health probe). Container status alone is not sufficient unless its lifecycle is guaranteed to match the runner's. Do not mark `queued` attempts as interrupted merely because no environment exists, and do not treat a stopped or retained container/rootfs as live. Mark the attempt `interrupted` only if the runner is confirmed absent or exited. If the probe is inconclusive (timeout or transient error), leave the attempt unchanged and retry reconciliation. Do not infer liveness from a heartbeat or last-updated timestamp alone.
+- Queued attempts remain queued and are not dispatched after restart (ADR-0013). Automatic recovery remains an open policy. Cleanup of stopped or retained containers is a separate policy.
 - Resume follows the settled direction: start a new container with the same `task_id` and load the branch and conversation history. Record it as a new attempt.
 - A crash of only the runner or Pi process, without a host restart, is proposed as `failed`. Whether to distinguish it from a host restart is undecided.
 
@@ -168,13 +169,13 @@ The model is design-level. It does not prove that the Haskell store or runner co
 ## Consequences
 
 - Under this proposal, `get_status` reports the current attempt's state. Whether to include `attempt_id` in the response is an ADR-0002 question.
-- If automatic resume is not adopted, users need an explicit resume path in the web UI and MCP. That is M5/M6 work.
+- An explicit resume path in the web UI and MCP remains M5/M6 work.
 - State names become part of the API. Confirm them while this ADR is still `Proposed`.
 
 ## Open questions
 
 1. Are these eight state names right? Should `interrupted` be separate, or folded into `failed` plus `reason`?
-2. Which restart option (A, B, or C)? If automatic resume is allowed, how is side-effect idempotency guaranteed?
+2. Resolved by ADR-0013: option A. If automatic resume is revisited, how is side-effect idempotency guaranteed?
 3. Is "exit code plus final message" the right success rule? Which Pi events are authoritative? (Pending M1-0.)
 4. Should timeout be `failed` plus `reason`, or a separate state?
 5. Should attempts be adopted? If so, should the API expose the relationship between `task_id` and `attempt_id`?
