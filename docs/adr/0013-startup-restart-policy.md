@@ -32,6 +32,8 @@ Use option A: mark attempts that were live at startup as `interrupted`, never re
 - An old environment that survived the API restart may still be running. Marking its attempt interrupted is a metadata transition, not proof that the process or workspace is gone. Do not resume or reuse the workspace until the operator verifies cleanup.
 - The local runner uses a shared workspace for tasks without a repository. Reconciliation does not quarantine it, so a new local task can reuse that directory while an old process might still survive. Do not submit new local-runner work until the operator verifies the old process is gone.
 - Queued tasks survive as queued records but do not make progress after restart. They must be cancelled or handled explicitly; cancelling a reloaded queued attempt works without a live runner.
+- If startup reconciliation fails after some attempts have already become `interrupted`, the process exits without logging warnings for those completed transitions. The persisted state is correct, and the next startup does not list them because they are no longer live, so that operational log is lost. This affects diagnostics only.
+- A task that was `cancelling` when the process stopped becomes `interrupted`, not `cancelled`. Clients that had just requested cancellation may therefore observe `interrupted` after restart.
 - Explicit resume is still deferred. When implemented, it creates a new attempt under the same task.
 - The policy applies to every API start: host reboot, service restart, crash, and deploy restart are treated the same.
 
