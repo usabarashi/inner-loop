@@ -493,7 +493,7 @@ applyEvent runner now tid event = do
       case transition store of
         Left err -> pure (Left err)
         Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
-    Just persistence -> withMetadata persistence (runnerStore runner) transition
+    Just persistence -> retryMetadata 3 (withMetadata persistence (runnerStore runner) transition)
   case result of
     Right () -> pure (Right ())
     Left (StoreTransitionError _) | event == RequestCancel || event == TeardownComplete -> do
