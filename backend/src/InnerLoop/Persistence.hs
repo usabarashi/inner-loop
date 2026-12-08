@@ -280,6 +280,7 @@ decodeTask attemptsByTask row = do
                 , taskRepository = rowRepository row
                 , taskModel = rowModel row
                 , taskResources = resources
+                , taskSessionFile = Nothing
                 }
           , taskClient = clientValue
           , taskCreatedAt = createdAt

@@ -2086,8 +2086,8 @@ main = hspec $ do
             readyPath = directory </> "ready"
             releasePath = directory </> "release"
         fake <- writeFakePi directory $ unlines
-          [ "touch " <> readyPath
-          , "while [ ! -f " <> releasePath <> " ]; do sleep 0.05; done"
+          [ "touch " <> shellQuote readyPath
+          , "while [ ! -f " <> shellQuote releasePath <> " ]; do sleep 0.05; done"
           , "exit 0"
           ]
         opened <- openPersistence databasePath
@@ -2353,7 +2353,7 @@ main = hspec $ do
         let sessionRoot = directory </> "sessions"
             argsPath = directory </> "args"
         fake <- writeFakePi directory $ unlines
-          [ "printf '%s\\n' \"$*\" >> " <> argsPath
+          [ "printf '%s\\n' \"$*\" >> " <> shellQuote argsPath
           , "session=''"
           , "while [ \"$#\" -gt 0 ]; do"
           , "  case \"$1\" in"
@@ -2728,7 +2728,7 @@ insertTaskIO store task =
       Right updated -> writeTVar store updated
 
 sampleSpec :: TaskSpec
-sampleSpec = TaskSpec "fix the tests" Nothing Nothing Nothing
+sampleSpec = TaskSpec "fix the tests" Nothing Nothing Nothing Nothing
 
 sampleTask :: Task
 sampleTask = newTask sampleTaskId sampleAttemptId sampleClient t0 sampleSpec
@@ -2758,6 +2758,12 @@ appendTestLog path entry = do
   createDirectoryIfMissing True (takeDirectory path)
   BL.appendFile path (encode entry <> "\n")
 
+shellQuote :: String -> String
+shellQuote value = "'" <> concatMap escape value <> "'"
+  where
+    escape '\'' = "'\\''"
+    escape char = [char]
+
 writeFakePi :: FilePath -> String -> IO FilePath
 writeFakePi directory body = do
   let path = directory </> "fake-pi"
@@ -2769,7 +2775,9 @@ waitForTerminal :: TVar Store -> TaskId -> IO TaskState
 waitForTerminal store tid = waitForState store tid isTerminal
 
 waitForLogEntry :: TVar Store -> TaskId -> T.Text -> IO ()
-waitForLogEntry store tid needle = go (200 :: Int)
+waitForLogEntry store tid needle = do
+  scale <- testScale
+  go (200 * scale)
   where
     go 0 = expectationFailure ("log entry not observed: " <> T.unpack needle) >> error "timeout"
     go remaining = do
@@ -2780,7 +2788,9 @@ waitForLogEntry store tid needle = go (200 :: Int)
       if found then pure () else threadDelay 10000 >> go (remaining - 1)
 
 waitForRunnerIdle :: Runner -> TaskId -> IO ()
-waitForRunnerIdle runner tid = go (100 :: Int)
+waitForRunnerIdle runner tid = do
+  scale <- testScale
+  go (100 * scale)
   where
     go 0 = expectationFailure "runner did not become idle" >> error "timeout"
     go remaining = do

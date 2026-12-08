@@ -598,6 +598,7 @@ queuedTask =
       , taskRepository = Just "demo"
       , taskModel = Just "example/model"
       , taskResources = Just (Resources (Just 2) (Just 512) (Just 60))
+      , taskSessionFile = Nothing
       }
 
 terminalTask :: Task

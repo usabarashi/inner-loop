@@ -246,10 +246,9 @@ spec = describe "HTTP API" $ do
       Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 2
     args <- lines <$> readFile argsPath
     length args `shouldSatisfy` (>= 2)
-    let expectedSession = "--session-dir " <> sessionRoot </> T.unpack (taskIdText tid)
+    let expectedSession = "--session " <> sessionRoot </> T.unpack (taskIdText tid) </> "session.jsonl"
         secondArgs = last args
     secondArgs `shouldSatisfy` isInfixOf expectedSession
-    secondArgs `shouldSatisfy` isInfixOf ("--session-id " <> T.unpack (taskIdText tid))
     secondArgs `shouldSatisfy` isInfixOf "Continue the previous task from where it stopped."
     doesFileExist (sessionRoot </> T.unpack (taskIdText tid) </> "session.jsonl") `shouldReturn` True
 

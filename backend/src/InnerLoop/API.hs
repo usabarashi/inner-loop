@@ -259,7 +259,7 @@ data AppEnv = AppEnv
   , envAccepting :: TVar Bool
   , envIdCounter :: IORef Int
   , envRepositorySlots :: TVar Bool
-  , envCheckouts :: TVar (Map TaskId (ThreadId, MVar ()))
+  , envCheckouts :: TVar (Map (TaskId, Int) (ThreadId, MVar ()))
   , envBeforeLaunch :: TaskId -> IO ()
   }
 
@@ -381,17 +381,18 @@ withCheckout :: AppEnv -> TaskId -> IO a -> IO (Maybe a)
 withCheckout env tid action = mask $ \restore -> do
   done <- newEmptyMVar
   worker <- myThreadId
+  requestKey <- (,) tid <$> atomicModifyIORef' (envIdCounter env) (\value -> (value + 1, value + 1))
   accepted <- atomically $ do
     accepting <- readTVar (envAccepting env)
     if accepting
       then do
-        modifyTVar' (envCheckouts env) (Map.insert tid (worker, done))
+        modifyTVar' (envCheckouts env) (Map.insert requestKey (worker, done))
         pure True
       else pure False
   if not accepted
     then pure Nothing
     else Just <$> restore action `finally` do
-      atomically $ modifyTVar' (envCheckouts env) (Map.delete tid)
+      atomically $ modifyTVar' (envCheckouts env) (Map.delete requestKey)
       putMVar done ()
 
 
@@ -470,6 +471,7 @@ startPrepared env request client now tid aid = mask $ \restore -> do
               , taskRepository = startRepository request
               , taskModel = startModel request
               , taskResources = startResources request
+              , taskSessionFile = Nothing
               }
           task = newTask tid aid client now spec
           run = do
@@ -582,10 +584,10 @@ resumePrepared env tid aid client now = do
               if not workspaceExists
                 then pure (Left (status409, "resume_workspace_missing", "task workspace is missing"))
                 else do
-                  sessionExists <- resumeSessionAvailable env tid cwd
-                  if not sessionExists
-                    then pure (Left (status409, "resume_session_missing", "task session is missing"))
-                    else mask $ \restore -> do
+                  sessionFile <- resumeSessionFile env tid cwd
+                  case sessionFile of
+                    Nothing -> pure (Left (status409, "resume_session_missing", "task session is missing"))
+                    Just selectedSession -> mask $ \restore -> do
                       owned <- newIORef False
                       let cleanup = do
                             isOwned <- readIORef owned
@@ -604,7 +606,7 @@ resumePrepared env tid aid client now = do
                               pure (Left (status500, "internal_error", "internal server error"))
                             Right () -> do
                               restore (envBeforeLaunch env tid) `onException` cleanup
-                              launched <- launchTask (envRunner env) tid aid cwd (resumeSpec task) `onException` cleanup
+                              launched <- launchTask (envRunner env) tid aid cwd (resumeSpec task selectedSession) `onException` cleanup
                               case launched of
                                 Right () -> do
                                   writeIORef owned True
@@ -613,8 +615,8 @@ resumePrepared env tid aid client now = do
                                   cleanup
                                   pure (Left (status500, "internal_error", "internal server error"))
 
-resumeSpec :: Task -> TaskSpec
-resumeSpec task = (taskSpec task) { taskPrompt = resumePromptText }
+resumeSpec :: Task -> FilePath -> TaskSpec
+resumeSpec task sessionFile = (taskSpec task) { taskPrompt = resumePromptText, taskSessionFile = Just sessionFile }
 
 resumeWorkspace :: AppEnv -> Task -> FilePath
 resumeWorkspace env task =
@@ -622,30 +624,30 @@ resumeWorkspace env task =
     Nothing -> envWorkspaceRoot env
     Just _ -> envWorkspaceRoot env </> T.unpack (taskIdText (taskId task))
 
-resumeSessionAvailable :: AppEnv -> TaskId -> FilePath -> IO Bool
-resumeSessionAvailable env tid cwd =
+resumeSessionFile :: AppEnv -> TaskId -> FilePath -> IO (Maybe FilePath)
+resumeSessionFile env tid cwd =
   case runnerSessionRoot (runnerConfig (envRunner env)) of
-    Nothing -> pure False
+    Nothing -> pure Nothing
     Just root -> do
       let directory = root </> T.unpack (taskIdText tid)
       exists <- doesDirectoryExist directory
       if not exists
-        then pure False
+        then pure Nothing
         else do
           canonical <- try (canonicalizePath cwd) :: IO (Either IOException FilePath)
           case canonical of
-            Left _ -> pure False
+            Left _ -> pure Nothing
             Right expectedCwd -> do
               listed <- try (listDirectory directory) :: IO (Either IOException [FilePath])
               case listed of
-                Left _ -> pure False
+                Left _ -> pure Nothing
                 Right files -> firstMatching directory expectedCwd (filter ((== ".jsonl") . takeExtension) files)
   where
-    firstMatching _ _ [] = pure False
+    firstMatching _ _ [] = pure Nothing
     firstMatching directory expectedCwd (file : rest) = do
       header <- readPiSessionHeader (directory </> file)
       case header of
-        Just value | matches expectedCwd value -> pure True
+        Just value | matches expectedCwd value -> pure (Just (directory </> file))
         _ -> firstMatching directory expectedCwd rest
 
     matches expectedCwd header =
