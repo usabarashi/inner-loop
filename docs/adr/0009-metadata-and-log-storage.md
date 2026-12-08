@@ -62,7 +62,7 @@ attempts
 - Publishing a task must not overwrite concurrent log-cache updates.
 - A database failure must not publish an uncommitted metadata change.
 - Log appends remain on the existing JSONL path and do not require a metadata write.
-- Each task has one journal path. An intent carries its ID, kind, and expected predecessor attempt state/identifiers. It is written with a temporary file, fsynced, renamed, and the directory is fsynced before the SQLite mutation, so a kind change atomically replaces the previous intent.
+- Each task has one journal path. An intent carries its ID, kind, and expected predecessor attempt state/identifiers. It is written with a temporary file, fsynced, renamed, and the directory is fsynced before the SQLite mutation, so a kind change atomically replaces the previous intent. Once the rename succeeds, the intent is authoritative even if the directory fsync reports an error: the caller sees the failure, but restart replay may apply the intent if its predecessor matches.
 - A delete intent replaces the pending or recovery intent for the same task. A commit failure leaves the latest intent in place.
 
 ### 4. Startup and recovery

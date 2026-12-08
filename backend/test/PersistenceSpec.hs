@@ -301,6 +301,22 @@ spec = describe "metadata persistence" $ do
       Right value -> getTask (taskId queuedTask) value `shouldSatisfy` isLeft
     closePersistence persistence
 
+  it "rejects an immediate delete whose expected task no longer matches" $ withDatabasePath $ \persistence databasePath -> do
+    let intentPath = journalPathFor databasePath
+    persisted <- persistTask persistence queuedTask
+    persisted `shouldBe` Right ()
+    let newer = queuedTask {taskCreatedAt = t1}
+    replaced <- persistTask persistence newer
+    replaced `shouldBe` Right ()
+    store <- newTVarIO (either (error . show) id (insertTask queuedTask emptyStore))
+    result <- deletePersistedTask persistence store (taskId queuedTask)
+    result `shouldSatisfy` isLeft
+    doesFileExist intentPath `shouldReturn` False
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right value -> getTask (taskId queuedTask) value `shouldBe` Right newer
+
   it "does not replay a delete tombstone over a newer task" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
     let path = directory </> "state.db"
     opened <- openPersistence path

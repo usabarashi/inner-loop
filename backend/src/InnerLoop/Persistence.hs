@@ -169,6 +169,20 @@ loadStoreUnlocked persistence = do
         Right updated -> updated
         Left _ -> store
 
+loadPersistedTaskUnlocked :: Persistence -> TaskId -> IO (Either PersistenceError (Maybe Task))
+loadPersistedTaskUnlocked persistence tid = do
+  result <- trySync $ do
+    taskRows <- SQLite.query (persistenceConnection persistence) selectTaskById (SQLite.Only (taskIdText tid))
+    attemptRows <- SQLite.query (persistenceConnection persistence) selectAttemptsByTask (SQLite.Only (taskIdText tid))
+    case taskRows of
+      [] -> pure (Right Nothing)
+      [taskRow] ->
+        pure (Just <$> decodeTask (Map.singleton (taskIdText tid) attemptRows) taskRow)
+      _ -> pure (Left (PersistenceDecodeError ("duplicate task row: " <> T.unpack (taskIdText tid))))
+  pure $ case result of
+    Left exception -> Left (PersistenceQueryError (show exception))
+    Right value -> value
+
 selectTasks :: SQLite.Query
 selectTasks =
   "SELECT task_id, prompt, repository_id, model, resources_json, client_label, created_at \
@@ -179,6 +193,17 @@ selectAttempts =
   "SELECT task_id, attempt_id, ordinal, state, step, created_at, updated_at, \
   \started_at, finished_at, reason, exit_code, changed_files_json \
   \FROM attempts ORDER BY task_id, ordinal"
+
+selectTaskById :: SQLite.Query
+selectTaskById =
+  "SELECT task_id, prompt, repository_id, model, resources_json, client_label, created_at \
+  \FROM tasks WHERE task_id = ?"
+
+selectAttemptsByTask :: SQLite.Query
+selectAttemptsByTask =
+  "SELECT task_id, attempt_id, ordinal, state, step, created_at, updated_at, \
+  \started_at, finished_at, reason, exit_code, changed_files_json \
+  \FROM attempts WHERE task_id = ? ORDER BY ordinal"
 
 data TaskRow = TaskRow
   { rowTaskId :: Text
@@ -572,13 +597,15 @@ deleteTaskRow persistence tid = do
     Left exception -> Left (PersistenceQueryError (show exception))
     Right () -> Right ()
 
-expectedMatches :: JournalEntry -> Task -> Bool
-expectedMatches entry current =
-  let expectation = journalExpectation entry
-      stateMatches = maybe True (== attemptState (currentAttempt current)) (journalExpectedState expectation)
+expectationMatches :: JournalExpectation -> Task -> Bool
+expectationMatches expectation current =
+  let stateMatches = maybe True (== attemptState (currentAttempt current)) (journalExpectedState expectation)
       attemptMatches = maybe True (== attemptId (currentAttempt current)) (journalExpectedAttemptId expectation)
       createdMatches = maybe True (== taskCreatedAt current) (journalExpectedCreatedAt expectation)
    in stateMatches && attemptMatches && createdMatches
+
+expectedMatches :: JournalEntry -> Task -> Bool
+expectedMatches entry = expectationMatches (journalExpectation entry)
 
 persistTask :: Persistence -> Task -> IO (Either PersistenceError ())
 persistTask persistence task =
@@ -754,13 +781,11 @@ withMetadataJournal mode persistence storeVar transition =
 confirmPendingInsert :: Persistence -> TaskId -> IO ()
 confirmPendingInsert persistence tid =
   withMVar (persistenceLock persistence) $ \_ -> do
-    loaded <- loadStoreUnlocked persistence
+    loaded <- loadPersistedTaskUnlocked persistence tid
     case loaded of
-      Right store ->
-        case getTask tid store of
-          Right task
-            | attemptState (currentAttempt task) == Queued -> pure ()
-          _ -> removeJournalIfKind persistence tid PendingInsertJournal
+      Right (Just task)
+        | attemptState (currentAttempt task) == Queued -> pure ()
+      Right _ -> removeJournalIfKind persistence tid PendingInsertJournal
       Left _ -> pure ()
 
 discardPersistedTask :: Persistence -> TVar Store -> Task -> IO (Either StoreError ())
@@ -782,17 +807,28 @@ deletePersistedTask persistence storeVar tid = do
 deletePersistedTaskWithExpectation :: Persistence -> TVar Store -> TaskId -> JournalExpectation -> IO (Either StoreError ())
 deletePersistedTaskWithExpectation persistence storeVar tid expectation =
   withMVar (persistenceLock persistence) $ \_ -> do
-    journal <- writeJournalIntent persistence expectation (JournalDelete tid)
-    case journal of
+    loaded <- loadPersistedTaskUnlocked persistence tid
+    case loaded of
       Left err -> pure (Left (StorePersistenceError (persistenceErrorText err)))
-      Right (intentId, path) -> do
-        deleted <- deleteTaskRow persistence tid
-        case deleted of
-          Left err -> pure (Left (StorePersistenceError (persistenceErrorText err)))
-          Right () -> do
-            atomically $ modifyTVar' storeVar (\store -> either (const store) id (deleteTask tid store))
-            removeJournalIntent persistence intentId path
-            pure (Right ())
+      Right Nothing -> do
+        atomically $ modifyTVar' storeVar (\store -> either (const store) id (deleteTask tid store))
+        removeJournalForTask persistence tid
+        pure (Right ())
+      Right (Just task)
+        | not (expectationMatches expectation task) ->
+            pure (Left (StorePersistenceError ("delete expectation mismatch for task " <> taskIdText tid)))
+        | otherwise -> do
+            journal <- writeJournalIntent persistence expectation (JournalDelete tid)
+            case journal of
+              Left err -> pure (Left (StorePersistenceError (persistenceErrorText err)))
+              Right (intentId, path) -> do
+                deleted <- deleteTaskRow persistence tid
+                case deleted of
+                  Left err -> pure (Left (StorePersistenceError (persistenceErrorText err)))
+                  Right () -> do
+                    atomically $ modifyTVar' storeVar (\store -> either (const store) id (deleteTask tid store))
+                    removeJournalIntent persistence intentId path
+                    pure (Right ())
 
 startupBlockers :: Store -> [(TaskId, AttemptId, TaskState)]
 startupBlockers store =
