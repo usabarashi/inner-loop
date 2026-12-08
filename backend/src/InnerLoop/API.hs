@@ -693,15 +693,18 @@ applyResumeTransition env now tid predecessor aid =
 
 failResumedAttemptBestEffort :: AppEnv -> TaskId -> AttemptId -> IO ()
 failResumedAttemptBestEffort env tid aid =
-  mask $ \_ -> retry
+  mask $ \_ -> retry 5
   where
-    retry = do
+    retry 0 = do
+      now <- getCurrentTime
+      void $ appendRunnerLog (envRunner env) tid now RunnerStream "pending resume cleanup deferred to startup reconciliation"
+    retry remaining = do
       result <- try (failResumedAttempt env tid aid) :: IO (Either IOException (Either StoreError ()))
       case result of
         Right (Right ()) -> pure ()
-        Right (Left (StorePersistenceError _)) -> threadDelay 1000000 >> retry
+        Right (Left (StorePersistenceError _)) -> threadDelay 1000000 >> retry (remaining - 1)
         Right (Left _) -> pure ()
-        Left _ -> threadDelay 1000000 >> retry
+        Left _ -> threadDelay 1000000 >> retry (remaining - 1)
 failResumedAttempt :: AppEnv -> TaskId -> AttemptId -> IO (Either StoreError ())
 failResumedAttempt env tid aid = do
   now <- getCurrentTime

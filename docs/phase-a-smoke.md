@@ -59,6 +59,8 @@ Expected: the adapter listens on `127.0.0.1:8090/mcp`, and `GET /healthz` return
 
 Expected states: `queued`, `starting`, `running`, then `succeeded`, `failed`, `cancelled`, or `interrupted`. On success, `changed_files` should be empty for this read-only prompt. The `recent_logs`, `exit`, and `reason` fields should reflect the run. JSONL logs are written under `INNER_LOOP_LOG_ROOT`.
 
+Resume the terminal task and confirm the new attempt starts with the same Pi session. This is the real-Pi check for the added `--session-dir` and `--session-id` arguments. A task created before session persistence should instead return `409 resume_session_missing`.
+
 ## Direct HTTP check
 
 The same flow without MCP:
