@@ -39,6 +39,9 @@ A session is exactly one task across all of its attempts.
 - `get_session` returns the task specification, summarized attempts, changed files from the current attempt, and a log cursor. It references the log endpoint rather than embedding an unbounded log stream.
 - Resume behavior remains open. When implemented, it starts a new attempt under the same task and session.
 - If a future use case requires cross-task sessions, that is a new decision and a new identifier. Existing `session_id == task_id` clients must not be silently reinterpreted.
+- `list_sessions` currently sorts all tasks in memory per request. This is acceptable at the current history size, but retention and larger histories will need a database-backed index.
+- `prompt_excerpt` is a plain 200-character truncation without a marker. A prompt of exactly 200 characters is indistinguishable from a truncated one; this is a provisional field detail.
+- The log cursor is derived from the API's loaded log cache. A task whose JSONL load failed at startup reports `0`, so clients re-read from the beginning.
 
 ## Open questions
 
