@@ -134,6 +134,46 @@ spec = describe "metadata persistence" $ do
     forM_ [first, second] $ \task ->
       attemptState (currentAttempt (rightOrFail (getTask (taskId task) updated))) `shouldBe` Interrupted
 
+  it "resumes reconciliation after reopening and replaying the database" $
+    withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+      let databasePath = directory </> "state.db"
+          done = transitionedTask (taskWithIds "task-a-done" "attempt-a-done") [Dispatch, HostRestart]
+          pending = transitionedTask (taskWithIds "task-b-pending" "attempt-b-pending") [Dispatch, AgentReady]
+      firstRun <- openOrFail databasePath
+      persistTask firstRun done `shouldReturn` Right ()
+      persistTask firstRun pending `shouldReturn` Right ()
+      loaded <- loadPersistedStore firstRun
+      store <- case loaded of
+        Left err -> expectationFailure (show err) >> fail "unreachable"
+        Right value -> newTVarIO value
+      setJournalSyncFailure firstRun True
+      failed <- reconcileStartup firstRun store
+      case failed of
+        Left (tid, _) -> tid `shouldBe` taskId pending
+        Right _ -> expectationFailure "reconciliation should fail on the remaining live attempt"
+      afterFailure <- readTVarIO store
+      attemptState (currentAttempt (rightOrFail (getTask (taskId done) afterFailure))) `shouldBe` Interrupted
+      attemptState (currentAttempt (rightOrFail (getTask (taskId pending) afterFailure))) `shouldBe` Running
+      closePersistence firstRun
+
+      secondRun <- openOrFail databasePath
+      recoverJournal secondRun `shouldReturn` Right ()
+      replayed <- loadPersistedStore secondRun
+      replayStore <- case replayed of
+        Left err -> expectationFailure (show err) >> fail "unreachable"
+        Right value -> newTVarIO value
+      afterReplay <- readTVarIO replayStore
+      forM_ [done, pending] $ \task ->
+        attemptState (currentAttempt (rightOrFail (getTask (taskId task) afterReplay))) `shouldBe` Interrupted
+      reconcileStartup secondRun replayStore `shouldReturn` Right []
+      closePersistence secondRun
+
+      finalRun <- openOrFail databasePath
+      finalLoaded <- loadPersistedStore finalRun
+      forM_ [done, pending] $ \task ->
+        attemptState (currentAttempt (rightOrFail (getTask (taskId task) (rightOrFail finalLoaded)))) `shouldBe` Interrupted
+      closePersistence finalRun
+
   it "reports queued attempts after startup reconciliation" $ withDatabase $ \persistence -> do
     persisted <- persistTask persistence queuedTask
     persisted `shouldBe` Right ()
@@ -466,6 +506,11 @@ transitionedTask task events =
 
 rightOrFail :: Show e => Either e a -> a
 rightOrFail = either (error . show) id
+
+openOrFail :: FilePath -> IO Persistence
+openOrFail path = do
+  opened <- openPersistence path
+  either (\err -> expectationFailure (show err) >> fail "unreachable") pure opened
 
 queuedTask :: Task
 queuedTask =
