@@ -13,7 +13,7 @@ import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveInt
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawn, localStop, newRunnerWithPersistence, piArguments)
 import InnerLoop.Container.Runner (nspawnSpawn, nspawnStop)
-import InnerLoop.Persistence (Persistence, loadPersistedStore, openPersistence, persistenceErrorText, startupBlockers)
+import InnerLoop.Persistence (Persistence, loadPersistedStore, openPersistence, persistenceErrorText, recoverJournal, startupBlockers)
 import InnerLoop.Store (Store, emptyStore, getTasks, loadTaskLogsInto, newLogWriter, storeErrorText)
 import InnerLoop.Types (attemptIdText, stateToText, taskId, taskIdText)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
@@ -45,6 +45,7 @@ main = do
   store <- case persistence of
     Nothing -> newTVarIO emptyStore
     Just handle -> do
+      either (ioError . userError . T.unpack . persistenceErrorText) pure =<< recoverJournal handle
       loaded <- either (ioError . userError . T.unpack . persistenceErrorText) pure =<< loadPersistedStore handle
       case startupBlockers loaded of
         [] -> pure ()
