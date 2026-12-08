@@ -393,7 +393,7 @@ runStarted runner tid cwd spec cancelVar = do
                       finishTime <- getCurrentTime
                       case readers of
                         Right () -> finishSuccess runner tid finishTime 0
-                        Left _ -> void $ applyEvent runner finishTime tid (Fail InternalError)
+                        Left _ -> void $ applyEventWithExit runner finishTime tid 0 (Fail InternalError)
                     Just (ProcessExited (ExitFailure code)) -> do
                       runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
                       _ <- waitReaders outThread errThread outHandle errHandle outDone errDone
@@ -432,7 +432,7 @@ finishSuccess runner tid now exitCode = do
     Right () -> pure ()
     Left _ -> do
       fallbackTime <- getCurrentTime
-      void $ applyEvent runner fallbackTime tid TeardownComplete
+      void $ applyEventWithExit runner fallbackTime tid exitCode TeardownComplete
 
 finishFailure :: Runner -> TaskId -> UTCTime -> Int -> IO ()
 finishFailure runner tid now exitCode = do
@@ -441,7 +441,7 @@ finishFailure runner tid now exitCode = do
     Right () -> pure ()
     Left _ -> do
       fallbackTime <- getCurrentTime
-      void $ applyEvent runner fallbackTime tid TeardownComplete
+      void $ applyEventWithExit runner fallbackTime tid exitCode TeardownComplete
 
 cancelLocally :: Runner -> TaskId -> IO (Either RunnerError ())
 cancelLocally runner tid = do

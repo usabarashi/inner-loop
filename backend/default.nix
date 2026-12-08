@@ -19,8 +19,8 @@ mkDerivation {
   ];
   testHaskellDepends = [
     aeson base bytestring containers dbus directory filepath hspec
-    http-types network process stm temporary text time unix wai
-    wai-extra
+    http-types network process sqlite-simple stm temporary text time
+    unix wai wai-extra
   ];
   description = "HTTP API core for inner-loop";
   license = "unknown";

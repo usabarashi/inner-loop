@@ -91,7 +91,7 @@ in
     databasePath = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = "${cfg.home}/state.db";
-      description = "SQLite metadata database path. Set to null to keep task metadata in memory. The parent directory is provisioned and made writable. Startup refuses to run while a persisted attempt is non-terminal.";
+      description = "SQLite metadata database path. Set to null to keep task metadata in memory. The parent directory must exist and be writable; the default home is managed. Startup refuses to run while a persisted attempt is non-terminal.";
     };
 
     writeRepositories = lib.mkOption {
@@ -295,18 +295,24 @@ in
               normalize = value: "/" + lib.concatStringsSep "/" (parts value);
               isNormal = value: lib.hasPrefix "/" (toString value) && !(builtins.any (part: part == "..") (parts value));
               path = normalize cfg.containerHelper.workspaceRoot;
-              userPaths = map normalize [
+              userPaths = map normalize (
+                [
+                  cfg.home
+                  cfg.workspaceRoot
+                  cfg.logRoot
+                ]
+                ++ lib.optional (databaseDirectory != null) databaseDirectory
+              );
+            in
+            isNormal cfg.containerHelper.workspaceRoot
+            && builtins.all (userPath: isNormal userPath) (
+              [
                 cfg.home
                 cfg.workspaceRoot
                 cfg.logRoot
-              ];
-            in
-            isNormal cfg.containerHelper.workspaceRoot
-            && builtins.all (userPath: isNormal userPath) [
-              cfg.home
-              cfg.workspaceRoot
-              cfg.logRoot
-            ]
+              ]
+              ++ lib.optional (databaseDirectory != null) databaseDirectory
+            )
             && builtins.all
               (userPath:
                 path != userPath
@@ -347,8 +353,7 @@ in
       "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
     ]
     ++ lib.optional cfg.containerHelper.enable "d /run/inner-loop 0750 root ${cfg.group} -"
-    ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -"
-    ++ lib.optional (databaseDirectory != null) "d ${databaseDirectory} 0700 ${cfg.user} ${cfg.group} -";
+    ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -";
 
     systemd.sockets.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
       description = "inner-loop container helper socket";

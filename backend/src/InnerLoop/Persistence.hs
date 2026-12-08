@@ -79,7 +79,7 @@ closePersistence = SQLite.close . persistenceConnection
 
 ensureSchema :: SQLite.Connection -> IO ()
 ensureSchema connection =
-  SQLite.withTransaction connection $ do
+  withTransactionSafe connection $ do
     SQLite.execute_
       connection
       "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -294,7 +294,7 @@ persistTask persistence task =
 persistTaskUnlocked :: Persistence -> Task -> IO (Either PersistenceError ())
 persistTaskUnlocked persistence task = do
   result <- trySync $
-    SQLite.withTransaction (persistenceConnection persistence) $ do
+    withTransactionSafe (persistenceConnection persistence) $ do
       SQLite.execute
         (persistenceConnection persistence)
         "INSERT INTO tasks(task_id, prompt, repository_id, model, resources_json, client_label, created_at) \
@@ -436,7 +436,7 @@ deletePersistedTask persistence storeVar tid =
           Right _ -> do
             result <-
               trySync $
-                SQLite.withTransaction (persistenceConnection persistence) $
+                withTransactionSafe (persistenceConnection persistence) $
                   SQLite.execute
                     (persistenceConnection persistence)
                     "DELETE FROM tasks WHERE task_id = ?"
@@ -454,6 +454,21 @@ startupBlockers store =
   , let attempt = currentAttempt task
   , not (isTerminal (attemptState attempt))
   ]
+
+withTransactionSafe :: SQLite.Connection -> IO a -> IO a
+withTransactionSafe connection action =
+  mask $ \restore -> do
+    SQLite.execute_ connection "BEGIN IMMEDIATE"
+    result <- restore action `onException` rollback
+    committed <- try (SQLite.execute_ connection "COMMIT") :: IO (Either SomeException ())
+    case committed of
+      Right () -> pure result
+      Left exception -> do
+        rollback
+        throwIO exception
+  where
+    rollback =
+      void (try (SQLite.execute_ connection "ROLLBACK") :: IO (Either SomeException ()))
 
 trySync :: IO a -> IO (Either SomeException a)
 trySync action = do

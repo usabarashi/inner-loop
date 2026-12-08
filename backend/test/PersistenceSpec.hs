@@ -4,7 +4,8 @@ module PersistenceSpec (spec) where
 
 import Control.Concurrent.STM (newTVarIO, readTVarIO)
 import Control.Exception (IOException, bracket, try)
-import Data.Either (isLeft)
+import qualified Database.SQLite.Simple as SQLite
+import Data.Either (isLeft, isRight)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
@@ -30,6 +31,25 @@ spec = describe "metadata persistence" $ do
       Right store -> do
         getTask (taskId task) store `shouldBe` Right task
         startupBlockers store `shouldBe` []
+
+  it "rolls back a write when COMMIT cannot acquire the lock" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+    let path = directory </> "state.db"
+    opened <- openPersistence path
+    persistence <- case opened of
+      Left err -> expectationFailure (show err) >> fail "unreachable"
+      Right value -> pure value
+    reader <- SQLite.open path
+    SQLite.execute_ reader "BEGIN"
+    _ <- SQLite.query_ reader "SELECT task_id FROM tasks" :: IO [SQLite.Only String]
+    first <- persistTask persistence queuedTask
+    first `shouldSatisfy` isLeft
+    SQLite.execute_ reader "ROLLBACK"
+    second <- persistTask persistence queuedTask
+    second `shouldBe` Right ()
+    loaded <- loadPersistedStore persistence
+    loaded `shouldSatisfy` isRight
+    SQLite.close reader
+    closePersistence persistence
 
   it "removes a persisted task before handoff" $ withDatabase $ \persistence -> do
     persisted <- persistTask persistence queuedTask
