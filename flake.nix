@@ -95,6 +95,8 @@
             cabal-install
             cabal2nix
             curl
+            elmPackages.elm
+            elmPackages.elm-test
             ghc
             git
             jq

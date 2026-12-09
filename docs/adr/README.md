@@ -31,6 +31,7 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0011](./0011-repository-access-boundary.md) | Repository access boundary | Proposed | Repository preparation |
 | [0012](./0012-session-identity.md) | Session identity and read boundary | Accepted | (e) |
 | [0013](./0013-startup-restart-policy.md) | Startup restart policy | Accepted | (e) |
+| [0014](./0014-web-ui-first-slice.md) | Web UI first slice | Proposed | (f) |
 
 Add later ADRs when a phase needs them.
 

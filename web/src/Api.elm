@@ -1,0 +1,188 @@
+module Api exposing
+    ( Attempt
+    , Client
+    , Error(..)
+    , SessionDetail
+    , SessionInfo
+    , currentAttempt
+    , decodeSessionDetail
+    , errorForStatus
+    , errorMessage
+    , fetchSession
+    , handleResponse
+    , isValidTaskId
+    )
+
+import Http
+import Json.Decode as Decode exposing (Decoder)
+
+
+type alias Client =
+    { label : String }
+
+
+type alias SessionInfo =
+    { taskId : String
+    , createdAt : String
+    , updatedAt : String
+    , state : String
+    , prompt : String
+    , repository : Maybe String
+    , client : Client
+    }
+
+
+type alias Attempt =
+    { attemptId : String
+    , state : String
+    , startedAt : Maybe String
+    , finishedAt : Maybe String
+    }
+
+
+type alias SessionDetail =
+    { session : SessionInfo
+    , attempts : List Attempt
+    , changedFiles : List String
+    , logCursor : String
+    }
+
+
+type Error
+    = TaskNotFound
+    | InvalidTaskId
+    | BackendError Int
+    | BackendUnavailable
+    | InvalidResponse
+
+
+fetchSession : String -> (Result Error SessionDetail -> msg) -> Cmd msg
+fetchSession taskId toMsg =
+    Http.get
+        { url = "/api/v1/sessions/" ++ taskId
+        , expect = Http.expectStringResponse toMsg handleResponse
+        }
+
+
+handleResponse : Http.Response String -> Result Error SessionDetail
+handleResponse response =
+    case response of
+        Http.BadUrl_ _ ->
+            Err InvalidResponse
+
+        Http.Timeout_ ->
+            Err BackendUnavailable
+
+        Http.NetworkError_ ->
+            Err BackendUnavailable
+
+        Http.BadStatus_ metadata _ ->
+            Err (errorForStatus metadata.statusCode)
+
+        Http.GoodStatus_ _ body ->
+            Decode.decodeString decodeSessionDetail body
+                |> Result.mapError (always InvalidResponse)
+
+decodeSessionDetail : Decoder SessionDetail
+decodeSessionDetail =
+    Decode.map4 SessionDetail
+        (Decode.field "session" decodeSessionInfo)
+        (Decode.field "attempts" (Decode.list decodeAttempt))
+        (Decode.field "changed_files" (Decode.list Decode.string))
+        (Decode.field "log_cursor" Decode.string)
+
+
+decodeSessionInfo : Decoder SessionInfo
+decodeSessionInfo =
+    Decode.map7 SessionInfo
+        (Decode.field "task_id" Decode.string)
+        (Decode.field "created_at" Decode.string)
+        (Decode.field "updated_at" Decode.string)
+        (Decode.field "state" Decode.string)
+        (Decode.field "prompt" Decode.string)
+        (Decode.maybe (Decode.field "repository" Decode.string))
+        (Decode.field "client" decodeClient)
+
+
+decodeClient : Decoder Client
+decodeClient =
+    Decode.map Client (Decode.field "label" Decode.string)
+
+
+decodeAttempt : Decoder Attempt
+decodeAttempt =
+    Decode.map4 Attempt
+        (Decode.field "attempt_id" Decode.string)
+        (Decode.field "state" Decode.string)
+        (Decode.maybe (Decode.field "started_at" Decode.string))
+        (Decode.maybe (Decode.field "finished_at" Decode.string))
+
+
+currentAttempt : SessionDetail -> Maybe Attempt
+currentAttempt detail =
+    List.head (List.reverse detail.attempts)
+
+
+isValidTaskId : String -> Bool
+isValidTaskId taskId =
+    let
+        length =
+            String.length taskId
+
+        first =
+            String.uncons taskId
+
+        validCharacter character =
+            isAsciiAlphaNumeric character || character == '-' || character == '_' || character == '.'
+
+        isAsciiAlphaNumeric character =
+            (character >= 'a' && character <= 'z')
+                || (character >= 'A' && character <= 'Z')
+                || (character >= '0' && character <= '9')
+    in
+    length > 0
+        && length <= 128
+        && taskId /= "."
+        && taskId /= ".."
+        && (case first of
+                Just ( firstCharacter, _ ) ->
+                    isAsciiAlphaNumeric firstCharacter || firstCharacter == '_'
+
+                Nothing ->
+                    False
+           )
+        && String.all validCharacter taskId
+
+
+errorForStatus : Int -> Error
+errorForStatus status =
+    if status == 404 then
+        TaskNotFound
+
+    else if status == 400 then
+        InvalidTaskId
+
+    else if status == 502 || status == 503 then
+        BackendUnavailable
+
+    else
+        BackendError status
+
+
+errorMessage : Error -> String
+errorMessage error =
+    case error of
+        TaskNotFound ->
+            "Task not found. Check the task ID."
+
+        InvalidTaskId ->
+            "Invalid task ID. Use letters, digits, dot, dash, or underscore."
+
+        BackendError status ->
+            "The API returned HTTP " ++ String.fromInt status ++ "."
+
+        BackendUnavailable ->
+            "The API is unavailable."
+
+        InvalidResponse ->
+            "The API returned an unexpected response."

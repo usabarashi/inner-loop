@@ -1,0 +1,39 @@
+# inner-loop task inspector
+
+Development-only, read-only Elm client for one persisted task. It calls
+`GET /v1/sessions/{task_id}` and shows the current state, attempt history,
+changed files, and log cursor. It never creates, cancels, or resumes a task.
+
+The page is deliberately not a production listener. It has no authentication,
+task list, creation form, log streaming, or additional-instruction control.
+Those remain M6 work. Run it on loopback while the API is running:
+
+```sh
+nix develop
+cd web
+./build.sh
+node dev-server.mjs
+```
+
+Open `http://127.0.0.1:8081/` and paste a task ID. The dev server proxies only
+`GET /api/v1/sessions/<task-id>` to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and
+serves the static files; it refuses other methods. Configure it with:
+
+- `INNER_LOOP_API_URL`
+- `INNER_LOOP_WEB_HOST` (default `127.0.0.1`; only a loopback host is accepted)
+- `INNER_LOOP_WEB_PORT` (default `8081`)
+
+Run the decoder and validation tests with:
+
+```sh
+cd web
+elm-test
+node --test dev-server.test.mjs
+```
+
+The proxy accepts only `GET /api/v1/sessions/<task-id>`. Other API paths and
+methods are rejected before any upstream request. Requests whose Host authority
+is not `127.0.0.1`, `localhost`, or `[::1]` on the listener port are rejected.
+
+The API must allow the Host header used by the proxy. With the default API
+settings, the proxy sends `Host: 127.0.0.1:8080` and works on loopback.

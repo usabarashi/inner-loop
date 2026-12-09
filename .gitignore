@@ -15,6 +15,7 @@ mcp-adapter/dist/
 elm-stuff/
 
 var/
+web/dist/
 *.log
 
 /pr-description.md
