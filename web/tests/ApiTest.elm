@@ -112,7 +112,13 @@ sessionsFixture =
 sessionsSuite : Test
 sessionsSuite =
     describe "session list decoding"
-        [ test "decodes summaries and the cursor" <|
+        [ test "builds the first-page URL without a cursor" <|
+            \_ ->
+                Expect.equal "/api/v1/sessions?limit=50" (Api.sessionsUrl Nothing)
+        , test "percent-encodes a cursor" <|
+            \_ ->
+                Expect.equal "/api/v1/sessions?limit=50&cursor=task%2Fone" (Api.sessionsUrl (Just "task/one"))
+        , test "decodes summaries and the cursor" <|
             \_ ->
                 Decode.decodeString Api.decodeSessionsPage sessionsFixture
                     |> Result.map

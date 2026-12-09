@@ -15,11 +15,13 @@ module Api exposing
     , fetchSessions
     , handleResponse
     , handleSessionsResponse
+    , sessionsUrl
     , isValidTaskId
     )
 
 import Http
 import Json.Decode as Decode exposing (Decoder)
+import Url.Builder
 
 
 type alias Client =
@@ -88,19 +90,23 @@ fetchSession taskId toMsg =
 
 fetchSessions : Maybe String -> (Result Error SessionsPage -> msg) -> Cmd msg
 fetchSessions cursor toMsg =
-    let
-        cursorQuery =
-            case cursor of
-                Nothing ->
-                    ""
-
-                Just value ->
-                    "&cursor=" ++ value
-    in
     Http.get
-        { url = "/api/v1/sessions?limit=50" ++ cursorQuery
+        { url = sessionsUrl cursor
         , expect = Http.expectStringResponse toMsg handleSessionsResponse
         }
+
+
+sessionsUrl : Maybe String -> String
+sessionsUrl cursor =
+    Url.Builder.absolute [ "api", "v1", "sessions" ] <|
+        Url.Builder.int "limit" 50
+            :: (case cursor of
+                    Nothing ->
+                        []
+
+                    Just value ->
+                        [ Url.Builder.string "cursor" value ]
+               )
 
 
 handleResponse : Http.Response String -> Result Error SessionDetail
