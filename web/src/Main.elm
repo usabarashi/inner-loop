@@ -1,4 +1,4 @@
-module Main exposing (LogsStatus(..), Model, Msg(..), SessionsStatus(..), Status(..), init, main, update, view)
+module Main exposing (LogsStatus(..), Model, Msg(..), SessionsStatus(..), Status(..), init, main, nextLogsRequest, update, view)
 
 import Api
 import Browser
@@ -176,11 +176,11 @@ update msg model =
                     ( model, Cmd.none )
 
         LoadNewerLogs ->
-            case ( model.logsTaskId, model.logsStatus ) of
-                ( Just taskId, LogsReady ) ->
-                    loadLogs model taskId (Just model.logCursor) True
+            case nextLogsRequest model of
+                Just ( taskId, since ) ->
+                    loadLogs model taskId since True
 
-                _ ->
+                Nothing ->
                     ( model, Cmd.none )
 
         GotLogs requestId taskId append result ->
@@ -228,6 +228,16 @@ loadSession model taskId =
       }
     , Api.fetchSession taskId (GotSession requestId taskId)
     )
+
+
+nextLogsRequest : Model -> Maybe ( String, Maybe String )
+nextLogsRequest model =
+    case ( model.logsTaskId, model.logsStatus ) of
+        ( Just taskId, LogsReady ) ->
+            Just ( taskId, Just model.logCursor )
+
+        _ ->
+            Nothing
 
 
 loadLogs : Model -> String -> Maybe String -> Bool -> ( Model, Cmd Msg )

@@ -7,8 +7,8 @@ from `GET /v1/sessions/{task_id}`. Logs are loaded on demand from
 `GET /v1/tasks/{task_id}/logs`; the page never creates, cancels, or resumes a task.
 
 The page is deliberately not a production listener. It has no authentication,
-task list, creation form, log streaming, or additional-instruction control.
-Those remain M6 work. Run it on loopback while the API is running:
+creation form, log streaming, or additional-instruction control. Those remain
+M6 work. Run it on loopback while the API is running:
 
 ```sh
 nix develop
@@ -17,9 +17,10 @@ cd web
 node dev-server.mjs
 ```
 
-Open `http://127.0.0.1:8081/` and paste a task ID. The dev server proxies only
-`GET /api/v1/sessions/<task-id>` to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and
-serves the static files; it refuses other methods. Configure it with:
+Open `http://127.0.0.1:8081/` and select a session or paste a task ID. The dev
+server serves the static files and proxies the validated GET routes listed
+below to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`); it refuses
+other methods. Configure it with:
 
 - `INNER_LOOP_API_URL`
 - `INNER_LOOP_WEB_HOST` (default `127.0.0.1`; only a loopback host is accepted)

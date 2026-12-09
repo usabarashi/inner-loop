@@ -25,7 +25,7 @@ Logs can contain sensitive data. Loading them eagerly for every listed task woul
 Add an on-demand read-only log view to the existing detail screen.
 
 - Show a `Load logs` control; do not fetch logs for the session list or for unselected tasks.
-- Load the newest bounded page with `limit=100`, then load newer entries with the returned cursor and append them.
+- Load the first bounded page from the beginning with `limit=100`, then load newer entries with the returned cursor and append them.
 - Render the sequence number, timestamp, stream, level, and message as text. The page does not claim to redact secrets.
 - If the log cursor expires, tell the operator to reload the logs. A stale log response must not appear after the selected task changes.
 - Extend the development proxy only for validated `GET /v1/tasks/<task-id>/logs` queries. Other paths, methods, query keys, and duplicate query keys remain rejected before upstream.
