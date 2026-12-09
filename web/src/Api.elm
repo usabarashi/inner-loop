@@ -4,17 +4,24 @@ module Api exposing
     , Error(..)
     , SessionDetail
     , SessionInfo
+    , SessionSummary
+    , SessionsPage
     , currentAttempt
     , decodeSessionDetail
+    , decodeSessionsPage
     , errorForStatus
     , errorMessage
     , fetchSession
+    , fetchSessions
     , handleResponse
+    , handleSessionsResponse
+    , sessionsUrl
     , isValidTaskId
     )
 
 import Http
 import Json.Decode as Decode exposing (Decoder)
+import Url.Builder
 
 
 type alias Client =
@@ -48,12 +55,30 @@ type alias SessionDetail =
     }
 
 
+type alias SessionSummary =
+    { taskId : String
+    , createdAt : String
+    , updatedAt : String
+    , state : String
+    , promptExcerpt : String
+    , repository : Maybe String
+    , client : Client
+    }
+
+
+type alias SessionsPage =
+    { items : List SessionSummary
+    , nextCursor : Maybe String
+    }
+
+
 type Error
     = TaskNotFound
     | InvalidTaskId
     | BackendError Int
     | BackendUnavailable
     | InvalidResponse
+    | CursorExpired
 
 
 fetchSession : String -> (Result Error SessionDetail -> msg) -> Cmd msg
@@ -64,8 +89,39 @@ fetchSession taskId toMsg =
         }
 
 
+fetchSessions : Maybe String -> (Result Error SessionsPage -> msg) -> Cmd msg
+fetchSessions cursor toMsg =
+    Http.get
+        { url = sessionsUrl cursor
+        , expect = Http.expectStringResponse toMsg handleSessionsResponse
+        }
+
+
+sessionsUrl : Maybe String -> String
+sessionsUrl cursor =
+    Url.Builder.absolute [ "api", "v1", "sessions" ] <|
+        Url.Builder.int "limit" 50
+            :: (case cursor of
+                    Nothing ->
+                        []
+
+                    Just value ->
+                        [ Url.Builder.string "cursor" value ]
+               )
+
+
 handleResponse : Http.Response String -> Result Error SessionDetail
-handleResponse response =
+handleResponse =
+    responseResult errorForStatus decodeSessionDetail
+
+
+handleSessionsResponse : Http.Response String -> Result Error SessionsPage
+handleSessionsResponse =
+    responseResult errorForSessionsStatus decodeSessionsPage
+
+
+responseResult : (Int -> Error) -> Decoder a -> Http.Response String -> Result Error a
+responseResult statusError decoder response =
     case response of
         Http.BadUrl_ _ ->
             Err InvalidResponse
@@ -77,11 +133,20 @@ handleResponse response =
             Err BackendUnavailable
 
         Http.BadStatus_ metadata _ ->
-            Err (errorForStatus metadata.statusCode)
+            Err (statusError metadata.statusCode)
 
         Http.GoodStatus_ _ body ->
-            Decode.decodeString decodeSessionDetail body
+            Decode.decodeString decoder body
                 |> Result.mapError (always InvalidResponse)
+
+
+errorForSessionsStatus : Int -> Error
+errorForSessionsStatus status =
+    if status == 400 then
+        CursorExpired
+
+    else
+        errorForStatus status
 
 decodeSessionDetail : Decoder SessionDetail
 decodeSessionDetail =
@@ -90,6 +155,25 @@ decodeSessionDetail =
         (Decode.field "attempts" (Decode.list decodeAttempt))
         (Decode.field "changed_files" (Decode.list Decode.string))
         (Decode.field "log_cursor" Decode.string)
+
+
+decodeSessionsPage : Decoder SessionsPage
+decodeSessionsPage =
+    Decode.map2 SessionsPage
+        (Decode.field "items" (Decode.list decodeSessionSummary))
+        (Decode.field "next_cursor" (Decode.maybe Decode.string))
+
+
+decodeSessionSummary : Decoder SessionSummary
+decodeSessionSummary =
+    Decode.map7 SessionSummary
+        (Decode.field "task_id" Decode.string)
+        (Decode.field "created_at" Decode.string)
+        (Decode.field "updated_at" Decode.string)
+        (Decode.field "state" Decode.string)
+        (Decode.field "prompt_excerpt" Decode.string)
+        (Decode.maybe (Decode.field "repository" Decode.string))
+        (Decode.field "client" decodeClient)
 
 
 decodeSessionInfo : Decoder SessionInfo
@@ -186,3 +270,6 @@ errorMessage error =
 
         InvalidResponse ->
             "The API returned an unexpected response."
+
+        CursorExpired ->
+            "The session page cursor is no longer valid. Refresh the list."

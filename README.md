@@ -105,7 +105,7 @@ A session is one task across all of its attempts, so `session_id` equals `task_i
 
 ## Web UI (development)
 
-The first web slice is a read-only task inspector under `web/`. Enter one task ID to view its current state, attempt history, changed files, and log cursor from `GET /v1/sessions/{task_id}`. It does not list tasks, create tasks, cancel, resume, or stream logs, and it never sends a mutating request.
+The first web slices are a read-only session list and task inspector under `web/`. The page loads recent sessions from `GET /v1/sessions`, can load the next page, and selecting a summary shows its current state, attempt history, changed files, and log cursor from `GET /v1/sessions/{task_id}`. It does not create tasks, cancel, resume, or stream logs, and it never sends a mutating request.
 
 ```sh
 nix develop
@@ -114,7 +114,7 @@ cd web
 node dev-server.mjs
 ```
 
-Open `http://127.0.0.1:8081/`. The development server proxies only `GET /api/v1/sessions/{task_id}` to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and serves the Elm bundle. It accepts only a loopback bind, rejects non-loopback Host authorities, and has no authentication; do not expose it through ingress. Production hosting and the remaining screens are deferred (ADR-0014). Tests run with `cd web && elm-test && node --test dev-server.test.mjs`.
+Open `http://127.0.0.1:8081/`. The development server proxies only validated `GET /api/v1/sessions` list queries and `GET /api/v1/sessions/{task_id}` to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and serves the Elm bundle. It accepts only a loopback bind, rejects non-loopback Host authorities, and has no authentication; do not expose it through ingress. Production hosting and the remaining screens are deferred (ADR-0014). Tests run with `cd web && elm-test && node --test dev-server.test.mjs`.
 
 ## MCP adapter
 

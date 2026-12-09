@@ -1,11 +1,11 @@
-module Main exposing (Model, Msg(..), Status(..), init, main, update, view)
+module Main exposing (Model, Msg(..), SessionsStatus(..), Status(..), init, main, update, view)
 
 import Api
 import Browser
-import Platform.Sub as Sub
 import Html exposing (Html, button, div, h1, h2, h3, input, label, li, main_, p, section, span, strong, text, ul)
 import Html.Attributes exposing (autocomplete, class, disabled, for, id, placeholder, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
+import Platform.Sub as Sub
 
 
 type Status
@@ -15,10 +15,20 @@ type Status
     | Failed Api.Error
 
 
+type SessionsStatus
+    = SessionsLoading Bool
+    | SessionsReady
+    | SessionsFailed Api.Error
+
+
 type alias Model =
     { input : String
     , status : Status
     , nextRequest : Int
+    , sessions : List Api.SessionSummary
+    , nextCursor : Maybe String
+    , sessionsStatus : SessionsStatus
+    , sessionsRequest : Int
     }
 
 
@@ -26,6 +36,10 @@ type Msg
     = InputChanged String
     | Load
     | GotSession Int String (Result Api.Error Api.SessionDetail)
+    | RefreshSessions
+    | LoadMoreSessions
+    | GotSessions Int Bool (Result Api.Error Api.SessionsPage)
+    | SelectSession String
 
 
 init : () -> ( Model, Cmd Msg )
@@ -33,8 +47,12 @@ init _ =
     ( { input = ""
       , status = Idle
       , nextRequest = 0
+      , sessions = []
+      , nextCursor = Nothing
+      , sessionsStatus = SessionsLoading False
+      , sessionsRequest = 1
       }
-    , Cmd.none
+    , Api.fetchSessions Nothing (GotSessions 1 False)
     )
 
 
@@ -53,16 +71,7 @@ update msg model =
                 ( { model | status = Failed Api.InvalidTaskId }, Cmd.none )
 
             else
-                let
-                    requestId =
-                        model.nextRequest + 1
-                in
-                ( { model
-                    | status = Loading taskId requestId
-                    , nextRequest = requestId
-                  }
-                , Api.fetchSession taskId (GotSession requestId taskId)
-                )
+                loadSession model taskId
 
         GotSession requestId taskId result ->
             case model.status of
@@ -86,13 +95,94 @@ update msg model =
                 _ ->
                     ( model, Cmd.none )
 
+        RefreshSessions ->
+            let
+                requestId =
+                    model.sessionsRequest + 1
+            in
+            ( { model
+                | sessionsStatus = SessionsLoading False
+                , sessionsRequest = requestId
+              }
+            , Api.fetchSessions Nothing (GotSessions requestId False)
+            )
+
+        LoadMoreSessions ->
+            case model.nextCursor of
+                Nothing ->
+                    ( model, Cmd.none )
+
+                Just cursor ->
+                    let
+                        requestId =
+                            model.sessionsRequest + 1
+                    in
+                    ( { model
+                        | sessionsStatus = SessionsLoading True
+                        , sessionsRequest = requestId
+                      }
+                    , Api.fetchSessions (Just cursor) (GotSessions requestId True)
+                    )
+
+        GotSessions requestId append result ->
+            if requestId /= model.sessionsRequest then
+                ( model, Cmd.none )
+
+            else
+                case result of
+                    Ok page ->
+                        ( { model
+                            | sessions =
+                                if append then
+                                    model.sessions ++ page.items
+
+                                else
+                                    page.items
+                            , nextCursor = page.nextCursor
+                            , sessionsStatus = SessionsReady
+                          }
+                        , Cmd.none
+                        )
+
+                    Err error ->
+                        ( { model | sessionsStatus = SessionsFailed error }, Cmd.none )
+
+        SelectSession taskId ->
+            loadSession { model | input = taskId } taskId
+
+
+loadSession : Model -> String -> ( Model, Cmd Msg )
+loadSession model taskId =
+    let
+        requestId =
+            model.nextRequest + 1
+    in
+    ( { model
+        | input = taskId
+        , status = Loading taskId requestId
+        , nextRequest = requestId
+      }
+    , Api.fetchSession taskId (GotSession requestId taskId)
+    )
+
+
+sessionsLoading : SessionsStatus -> Bool
+sessionsLoading status =
+    case status of
+        SessionsLoading _ ->
+            True
+
+        _ ->
+            False
+
 
 view : Model -> Html Msg
 view model =
     main_ [ class "page" ]
         [ h1 [] [ text "inner-loop task inspector" ]
         , p [ class "lede" ]
-            [ text "Read-only view of one persisted task. This page never creates, cancels, or resumes a task." ]
+            [ text "Read-only view of persisted tasks. This page never creates, cancels, or resumes a task." ]
+        , viewSessions model
         , section [ class "lookup" ]
             [ label [ for "task-id" ] [ text "Task ID" ]
             , div [ class "lookup-row" ]
@@ -114,6 +204,87 @@ view model =
                 ]
             ]
         , viewStatus model.status
+        ]
+
+
+viewSessions : Model -> Html Msg
+viewSessions model =
+    section [ class "sessions" ]
+        [ div [ class "section-heading" ]
+            [ h2 [] [ text "Recent sessions" ]
+            , button
+                [ class "secondary"
+                , onClick RefreshSessions
+                , disabled (sessionsLoading model.sessionsStatus)
+                ]
+                [ text "Refresh" ]
+            ]
+        , case model.sessionsStatus of
+            SessionsFailed error ->
+                div [ class "error", attributeRole "alert" ]
+                    [ strong [] [ text "Cannot load sessions" ]
+                    , p [] [ text (Api.errorMessage error) ]
+                    ]
+
+            _ ->
+                text ""
+        , if List.isEmpty model.sessions then
+            viewEmptySessions model.sessionsStatus
+
+          else
+            ul [ class "session-list" ] (List.map viewSessionSummary model.sessions)
+        , case model.nextCursor of
+            Just _ ->
+                button
+                    [ class "secondary"
+                    , onClick LoadMoreSessions
+                    , disabled (sessionsLoading model.sessionsStatus)
+                    ]
+                    [ text "Load more" ]
+
+            Nothing ->
+                text ""
+        ]
+
+
+viewEmptySessions : SessionsStatus -> Html Msg
+viewEmptySessions status =
+    case status of
+        SessionsLoading _ ->
+            p [ class "hint" ] [ text "Loading sessions..." ]
+
+        SessionsFailed _ ->
+            p [ class "hint" ] [ text "No sessions available." ]
+
+        SessionsReady ->
+            p [ class "hint" ] [ text "No sessions recorded." ]
+
+
+viewSessionSummary : Api.SessionSummary -> Html Msg
+viewSessionSummary summary =
+    li []
+        [ button
+            [ class "session-link"
+            , type_ "button"
+            , onClick (SelectSession summary.taskId)
+            ]
+            [ span [ class "session-id" ] [ text summary.taskId ]
+            , span [ class "state" ] [ text summary.state ]
+            , span [ class "session-prompt" ] [ text summary.promptExcerpt ]
+            , span [ class "session-meta" ]
+                [ text
+                    (summary.client.label
+                        ++ (case summary.repository of
+                                Just repository ->
+                                    " / " ++ repository
+
+                                Nothing ->
+                                    ""
+                           )
+                        ++ " / " ++ summary.updatedAt
+                    )
+                ]
+            ]
         ]
 
 

@@ -1,4 +1,4 @@
-module ApiTest exposing (errorSuite, suite, taskIdSuite)
+module ApiTest exposing (errorSuite, sessionsSuite, suite, taskIdSuite)
 
 import Api
 import Dict
@@ -80,6 +80,66 @@ suite =
         ]
 
 
+sessionsFixture : String
+sessionsFixture =
+    """
+    {
+      "items": [
+        {
+          "task_id": "task-one",
+          "created_at": "2026-01-01T00:00:00Z",
+          "updated_at": "2026-01-01T00:01:00Z",
+          "state": "succeeded",
+          "prompt_excerpt": "first task",
+          "repository": "demo",
+          "client": { "label": "test-client" }
+        },
+        {
+          "task_id": "task-two",
+          "created_at": "2026-01-01T00:02:00Z",
+          "updated_at": "2026-01-01T00:03:00Z",
+          "state": "running",
+          "prompt_excerpt": "second task",
+          "repository": null,
+          "client": { "label": "other-client" }
+        }
+      ],
+      "next_cursor": "task-two"
+    }
+    """
+
+
+sessionsSuite : Test
+sessionsSuite =
+    describe "session list decoding"
+        [ test "builds the first-page URL without a cursor" <|
+            \_ ->
+                Expect.equal "/api/v1/sessions?limit=50" (Api.sessionsUrl Nothing)
+        , test "percent-encodes a cursor" <|
+            \_ ->
+                Expect.equal "/api/v1/sessions?limit=50&cursor=task%2Fone" (Api.sessionsUrl (Just "task/one"))
+        , test "decodes summaries and the cursor" <|
+            \_ ->
+                Decode.decodeString Api.decodeSessionsPage sessionsFixture
+                    |> Result.map
+                        (\page ->
+                            { taskIds = List.map .taskId page.items
+                            , states = List.map .state page.items
+                            , repositories = List.map .repository page.items
+                            , nextCursor = page.nextCursor
+                            }
+                        )
+                    |> Expect.equal
+                        (Ok
+                            { taskIds = [ "task-one", "task-two" ]
+                            , states = [ "succeeded", "running" ]
+                            , repositories = [ Just "demo", Nothing ]
+                            , nextCursor = Just "task-two"
+                            }
+                        )
+        ]
+
+
 taskIdSuite : Test
 taskIdSuite =
     describe "task ID validation"
@@ -141,6 +201,26 @@ isInvalidResponse result =
             False
 
 
+isInvalidTaskId : Result Api.Error a -> Bool
+isInvalidTaskId result =
+    case result of
+        Err Api.InvalidTaskId ->
+            True
+
+        _ ->
+            False
+
+
+isCursorExpired : Result Api.Error a -> Bool
+isCursorExpired result =
+    case result of
+        Err Api.CursorExpired ->
+            True
+
+        _ ->
+            False
+
+
 errorSuite : Test
 errorSuite =
     describe "error messages"
@@ -170,6 +250,16 @@ errorSuite =
             \_ ->
                 Api.handleResponse Http.NetworkError_
                     |> isBackendUnavailable
+                    |> Expect.equal True
+        , test "keeps the detail 400 as an invalid task ID" <|
+            \_ ->
+                Api.handleResponse (Http.BadStatus_ (metadata 400) "{}")
+                    |> isInvalidTaskId
+                    |> Expect.equal True
+        , test "maps a list 400 to an expired cursor" <|
+            \_ ->
+                Api.handleSessionsResponse (Http.BadStatus_ (metadata 400) "{}")
+                    |> isCursorExpired
                     |> Expect.equal True
         , test "maps malformed success JSON to invalid response" <|
             \_ ->

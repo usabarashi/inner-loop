@@ -1,8 +1,9 @@
 # inner-loop task inspector
 
-Development-only, read-only Elm client for one persisted task. It calls
-`GET /v1/sessions/{task_id}` and shows the current state, attempt history,
-changed files, and log cursor. It never creates, cancels, or resumes a task.
+Development-only, read-only Elm client for persisted tasks. It lists recent
+sessions from `GET /v1/sessions`, loads more with the API cursor, and shows a
+selected task's current state, attempt history, changed files, and log cursor
+from `GET /v1/sessions/{task_id}`. It never creates, cancels, or resumes a task.
 
 The page is deliberately not a production listener. It has no authentication,
 task list, creation form, log streaming, or additional-instruction control.
@@ -31,8 +32,9 @@ elm-test
 node --test dev-server.test.mjs
 ```
 
-The proxy accepts only `GET /api/v1/sessions/<task-id>`. Other API paths and
-methods are rejected before any upstream request. Requests whose Host authority
+The proxy accepts only validated `GET /api/v1/sessions` list queries and
+`GET /api/v1/sessions/<task-id>`. Other API paths and methods are rejected
+before any upstream request. Requests whose Host authority
 is not `127.0.0.1`, `localhost`, or `[::1]` on the listener port are rejected.
 
 The API must allow the Host header used by the proxy. With the default API
