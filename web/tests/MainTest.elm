@@ -226,6 +226,28 @@ suite =
                         , \_ -> Expect.equal Main.LogsReady loadedMore.logsStatus
                         ]
                         ()
+            , test "keeps newer-log loading available after an empty page" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( loading, _ ) =
+                            Main.update Main.LoadLogs base
+
+                        ( emptyPage, _ ) =
+                            Main.update (Main.GotLogs 1 "task-example" False (Ok (sampleLogsPage [] "0"))) loading
+
+                        ( loadingMore, _ ) =
+                            Main.update Main.LoadNewerLogs emptyPage
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal "0" emptyPage.logCursor
+                        , \_ -> Query.fromHtml (Main.view emptyPage) |> Query.has [ Selector.text "Load newer logs" ]
+                        , \_ -> Expect.equal (Just ( "task-example", Just "0" )) (Main.nextLogsRequest emptyPage)
+                        , \_ -> Expect.equal (Main.LogsLoading True) loadingMore.logsStatus
+                        ]
+                        ()
             , test "uses the log page cursor instead of the detail cursor" <|
                 \_ ->
                     let

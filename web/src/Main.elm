@@ -473,11 +473,7 @@ viewLogs model taskId =
 
                       else
                         viewLogEntries model.logs
-                    , if not (List.isEmpty model.logs) && model.logCursor /= "0" then
-                        button [ class "secondary", onClick LoadNewerLogs ] [ text "Load newer logs" ]
-
-                      else
-                        text ""
+                    , button [ class "secondary", onClick LoadNewerLogs ] [ text "Load newer logs" ]
                     ]
 
 

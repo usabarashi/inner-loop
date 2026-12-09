@@ -122,6 +122,11 @@ test("forwards a validated log page", async () => {
   assert.equal(response.status, 200);
   assert.equal(upstreamRequests.length, before + 1);
   assert.equal(upstreamRequests[before].url, "/v1/tasks/task-ok/logs?limit=100&since=7");
+
+  const emptyBefore = upstreamRequests.length;
+  const empty = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/logs?limit=100&since=0`);
+  assert.equal(empty.status, 200);
+  assert.equal(upstreamRequests[emptyBefore].url, "/v1/tasks/task-ok/logs?limit=100&since=0");
 });
 
 test("rejects invalid log queries and paths without contacting upstream", async () => {
