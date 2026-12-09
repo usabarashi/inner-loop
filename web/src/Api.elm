@@ -4,12 +4,17 @@ module Api exposing
     , Error(..)
     , SessionDetail
     , SessionInfo
+    , SessionSummary
+    , SessionsPage
     , currentAttempt
     , decodeSessionDetail
+    , decodeSessionsPage
     , errorForStatus
     , errorMessage
     , fetchSession
+    , fetchSessions
     , handleResponse
+    , handleSessionsResponse
     , isValidTaskId
     )
 
@@ -48,6 +53,23 @@ type alias SessionDetail =
     }
 
 
+type alias SessionSummary =
+    { taskId : String
+    , createdAt : String
+    , updatedAt : String
+    , state : String
+    , promptExcerpt : String
+    , repository : Maybe String
+    , client : Client
+    }
+
+
+type alias SessionsPage =
+    { items : List SessionSummary
+    , nextCursor : Maybe String
+    }
+
+
 type Error
     = TaskNotFound
     | InvalidTaskId
@@ -64,8 +86,35 @@ fetchSession taskId toMsg =
         }
 
 
+fetchSessions : Maybe String -> (Result Error SessionsPage -> msg) -> Cmd msg
+fetchSessions cursor toMsg =
+    let
+        cursorQuery =
+            case cursor of
+                Nothing ->
+                    ""
+
+                Just value ->
+                    "&cursor=" ++ value
+    in
+    Http.get
+        { url = "/api/v1/sessions?limit=50" ++ cursorQuery
+        , expect = Http.expectStringResponse toMsg handleSessionsResponse
+        }
+
+
 handleResponse : Http.Response String -> Result Error SessionDetail
-handleResponse response =
+handleResponse =
+    responseResult decodeSessionDetail
+
+
+handleSessionsResponse : Http.Response String -> Result Error SessionsPage
+handleSessionsResponse =
+    responseResult decodeSessionsPage
+
+
+responseResult : Decoder a -> Http.Response String -> Result Error a
+responseResult decoder response =
     case response of
         Http.BadUrl_ _ ->
             Err InvalidResponse
@@ -80,7 +129,7 @@ handleResponse response =
             Err (errorForStatus metadata.statusCode)
 
         Http.GoodStatus_ _ body ->
-            Decode.decodeString decodeSessionDetail body
+            Decode.decodeString decoder body
                 |> Result.mapError (always InvalidResponse)
 
 decodeSessionDetail : Decoder SessionDetail
@@ -90,6 +139,25 @@ decodeSessionDetail =
         (Decode.field "attempts" (Decode.list decodeAttempt))
         (Decode.field "changed_files" (Decode.list Decode.string))
         (Decode.field "log_cursor" Decode.string)
+
+
+decodeSessionsPage : Decoder SessionsPage
+decodeSessionsPage =
+    Decode.map2 SessionsPage
+        (Decode.field "items" (Decode.list decodeSessionSummary))
+        (Decode.field "next_cursor" (Decode.maybe Decode.string))
+
+
+decodeSessionSummary : Decoder SessionSummary
+decodeSessionSummary =
+    Decode.map7 SessionSummary
+        (Decode.field "task_id" Decode.string)
+        (Decode.field "created_at" Decode.string)
+        (Decode.field "updated_at" Decode.string)
+        (Decode.field "state" Decode.string)
+        (Decode.field "prompt_excerpt" Decode.string)
+        (Decode.maybe (Decode.field "repository" Decode.string))
+        (Decode.field "client" decodeClient)
 
 
 decodeSessionInfo : Decoder SessionInfo

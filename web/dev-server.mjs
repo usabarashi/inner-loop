@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const webRoot = resolve(fileURLToPath(new URL(".", import.meta.url)));
 
+const taskIdPattern = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 const sessionRoute = /^\/api\/v1\/sessions\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})$/;
 
 const mimeTypes = new Map([
@@ -85,11 +86,13 @@ function proxyApi(request, response, apiBase) {
     return;
   }
 
-  const match = sessionRoute.exec(request.url);
-  if (match === null) {
-    sendJson(response, 404, { error: { code: "not_found", message: "only session detail reads are proxied" } });
+  const detailMatch = sessionRoute.exec(request.url);
+  const listPath = detailMatch === null ? sessionListPath(request.url) : null;
+  if (detailMatch === null && listPath === null) {
+    sendJson(response, 404, { error: { code: "not_found", message: "only session reads are proxied" } });
     return;
   }
+  const upstreamPath = detailMatch === null ? listPath : `/v1/sessions/${detailMatch[1]}`;
 
   const upstream = http.request(
     {
@@ -97,7 +100,7 @@ function proxyApi(request, response, apiBase) {
       hostname: apiConnectionHostname(apiBase),
       port: apiBase.port,
       method: "GET",
-      path: `/v1/sessions/${match[1]}`,
+      path: upstreamPath,
       headers: {
         accept: "application/json",
         host: apiBase.host,
@@ -123,6 +126,31 @@ function proxyApi(request, response, apiBase) {
   });
 
   request.pipe(upstream);
+}
+
+function sessionListPath(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl, "http://localhost");
+  } catch {
+    return null;
+  }
+  if (parsed.pathname !== "/api/v1/sessions") return null;
+
+  const params = parsed.searchParams;
+  for (const key of params.keys()) {
+    if (key !== "limit" && key !== "cursor") return null;
+  }
+
+  const limit = params.get("limit");
+  if (limit !== null && !/^(?:[1-9][0-9]?|100)$/.test(limit)) return null;
+  const cursor = params.get("cursor");
+  if (cursor !== null && !taskIdPattern.test(cursor)) return null;
+
+  const query = new URLSearchParams();
+  if (limit !== null) query.set("limit", limit);
+  if (cursor !== null) query.set("cursor", cursor);
+  return "/v1/sessions" + (query.toString() === "" ? "" : `?${query.toString()}`);
 }
 
 function sendText(response, statusCode, body) {

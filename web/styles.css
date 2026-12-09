@@ -194,3 +194,87 @@ dd {
     border-color: #b45454;
   }
 }
+
+.sessions {
+  margin: 2rem 0;
+}
+
+.section-heading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.section-heading h2 {
+  margin-bottom: 0.5rem;
+}
+
+.secondary {
+  background: transparent;
+  color: inherit;
+  border-color: #aaa79f;
+}
+
+.session-list {
+  list-style: none;
+  padding: 0;
+  margin: 1rem 0;
+}
+
+.session-link {
+  display: grid;
+  grid-template-columns: minmax(10rem, auto) auto 1fr;
+  gap: 0.35rem 0.75rem;
+  width: 100%;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid #d3d0c8;
+  border-radius: 0.3rem;
+  background: #fff;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-link:hover,
+.session-link:focus-visible {
+  border-color: #1c1c1a;
+}
+
+.session-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.session-prompt {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+
+.session-meta {
+  grid-column: 1 / -1;
+  color: #5c5c57;
+  font-size: 0.9rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  .secondary {
+    border-color: #514d45;
+  }
+
+  .session-link {
+    background: #22221f;
+    border-color: #514d45;
+  }
+
+  .session-link:hover,
+  .session-link:focus-visible {
+    border-color: #f0eee8;
+  }
+
+  .session-meta {
+    color: #b7b3a9;
+  }
+}

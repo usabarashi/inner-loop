@@ -1,4 +1,4 @@
-module ApiTest exposing (errorSuite, suite, taskIdSuite)
+module ApiTest exposing (errorSuite, sessionsSuite, suite, taskIdSuite)
 
 import Api
 import Dict
@@ -77,6 +77,60 @@ suite =
                     |> Maybe.map .session
                     |> Maybe.map .prompt
                     |> Expect.equal (Just "<b>do not render as HTML</b>")
+        ]
+
+
+sessionsFixture : String
+sessionsFixture =
+    """
+    {
+      "items": [
+        {
+          "task_id": "task-one",
+          "created_at": "2026-01-01T00:00:00Z",
+          "updated_at": "2026-01-01T00:01:00Z",
+          "state": "succeeded",
+          "prompt_excerpt": "first task",
+          "repository": "demo",
+          "client": { "label": "test-client" }
+        },
+        {
+          "task_id": "task-two",
+          "created_at": "2026-01-01T00:02:00Z",
+          "updated_at": "2026-01-01T00:03:00Z",
+          "state": "running",
+          "prompt_excerpt": "second task",
+          "repository": null,
+          "client": { "label": "other-client" }
+        }
+      ],
+      "next_cursor": "task-two"
+    }
+    """
+
+
+sessionsSuite : Test
+sessionsSuite =
+    describe "session list decoding"
+        [ test "decodes summaries and the cursor" <|
+            \_ ->
+                Decode.decodeString Api.decodeSessionsPage sessionsFixture
+                    |> Result.map
+                        (\page ->
+                            { taskIds = List.map .taskId page.items
+                            , states = List.map .state page.items
+                            , repositories = List.map .repository page.items
+                            , nextCursor = page.nextCursor
+                            }
+                        )
+                    |> Expect.equal
+                        (Ok
+                            { taskIds = [ "task-one", "task-two" ]
+                            , states = [ "succeeded", "running" ]
+                            , repositories = [ Just "demo", Nothing ]
+                            , nextCursor = Just "task-two"
+                            }
+                        )
         ]
 
 

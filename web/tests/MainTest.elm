@@ -43,6 +43,22 @@ modelWith detail =
     { input = detail.session.taskId
     , status = Main.Loaded detail
     , nextRequest = 0
+    , sessions = []
+    , nextCursor = Nothing
+    , sessionsStatus = Main.SessionsReady
+    , sessionsRequest = 0
+    }
+
+
+sampleSummary : Api.SessionSummary
+sampleSummary =
+    { taskId = "task-summary"
+    , createdAt = "2026-01-01T00:00:00Z"
+    , updatedAt = "2026-01-01T00:01:00Z"
+    , state = "succeeded"
+    , promptExcerpt = "summary prompt"
+    , repository = Just "demo"
+    , client = { label = "test-client" }
     }
 
 
@@ -155,6 +171,45 @@ suite =
                     Query.fromHtml (Main.view (modelWith sampleDetail))
                         |> Query.findAll [ Selector.class "attempt" ]
                         |> Query.count (Expect.equal 2)
+            ]
+        , describe "session list"
+            [ test "renders a session summary and links it to the inspector" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base | sessions = [ sampleSummary ] }
+
+                        list =
+                            Query.fromHtml (Main.view model)
+                                |> Query.find [ Selector.class "session-list" ]
+                    in
+                    Expect.all
+                        [ \_ -> list |> Query.has [ Selector.text "task-summary" ]
+                        , \_ -> list |> Query.has [ Selector.text "summary prompt" ]
+                        , \_ -> list |> Query.has [ Selector.text "succeeded" ]
+                        ]
+                        ()
+            , test "selecting a summary starts loading that task" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base | sessions = [ sampleSummary ] }
+
+                        ( updated, _ ) =
+                            Main.update (Main.SelectSession "task-summary") model
+                    in
+                    case updated.status of
+                        Main.Loading taskId _ ->
+                            Expect.equal "task-summary" taskId
+
+                        _ ->
+                            Expect.fail "selecting a summary did not start a load"
             ]
         , describe "text rendering"
             [ test "renders a markup-like prompt literally" <|

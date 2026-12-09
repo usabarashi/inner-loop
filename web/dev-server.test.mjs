@@ -73,6 +73,30 @@ test("forwards one validated session detail read", async () => {
   ]);
 });
 
+test("forwards a validated session list read", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/sessions?limit=50&cursor=task-ok`);
+
+  assert.equal(response.status, 200);
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.equal(upstreamRequests[before].url, "/v1/sessions?limit=50&cursor=task-ok");
+});
+
+test("rejects invalid session list queries without contacting upstream", async () => {
+  const before = upstreamRequests.length;
+  for (const path of [
+    "/api/v1/sessions?limit=0",
+    "/api/v1/sessions?limit=101",
+    "/api/v1/sessions?limit=abc",
+    "/api/v1/sessions?cursor=..",
+    "/api/v1/sessions?limit=50&extra=1",
+  ]) {
+    const response = await fetch(`${inspectorBase}${path}`);
+    assert.equal(response.status, 404);
+  }
+  assert.equal(upstreamRequests.length, before);
+});
+
 test("rejects unrelated API paths without contacting upstream", async () => {
   const before = upstreamRequests.length;
   const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok`);
