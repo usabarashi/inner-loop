@@ -114,7 +114,7 @@ cd web
 node dev-server.mjs
 ```
 
-Open `http://127.0.0.1:8081/`. The development server proxies only `GET /api/v1/sessions/{task_id}` to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and serves the Elm bundle. It accepts only a loopback bind and has no authentication; do not expose it through ingress. Production hosting and the remaining screens are deferred (ADR-0014). Tests run with `cd web && elm-test && node --test dev-server.test.mjs`.
+Open `http://127.0.0.1:8081/`. The development server proxies only `GET /api/v1/sessions/{task_id}` to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and serves the Elm bundle. It accepts only a loopback bind, rejects non-loopback Host authorities, and has no authentication; do not expose it through ingress. Production hosting and the remaining screens are deferred (ADR-0014). Tests run with `cd web && elm-test && node --test dev-server.test.mjs`.
 
 ## MCP adapter
 

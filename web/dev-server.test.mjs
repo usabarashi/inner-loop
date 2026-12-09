@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { after, before, test } from "node:test";
-import { createInspectorServer, readConfig } from "./dev-server.mjs";
+import { apiConnectionHostname, createInspectorServer, readConfig } from "./dev-server.mjs";
 
 let upstream;
 let upstreamBase;
@@ -11,9 +11,9 @@ let inspector;
 let inspectorBase;
 const upstreamRequests = [];
 
-function rawRequest(port, path) {
+function rawRequest(port, path, headers = {}) {
   return new Promise((resolve, reject) => {
-    const request = http.request({ host: "127.0.0.1", port, path, method: "GET" }, (response) => {
+    const request = http.request({ host: "127.0.0.1", port, path, method: "GET", headers }, (response) => {
       response.resume();
       response.on("end", () => resolve(response.statusCode));
     });
@@ -114,6 +114,47 @@ test("returns 502 when the upstream drops the connection", async () => {
   } finally {
     await new Promise((resolve) => isolated.close(resolve));
     await new Promise((resolve) => dropping.close(resolve));
+  }
+});
+
+test("rejects a non-loopback Host authority before dispatch", async () => {
+  const before = upstreamRequests.length;
+  const status = await rawRequest(inspector.address().port, "/api/v1/sessions/task-ok", {
+    host: "attacker.example:8081",
+  });
+
+  assert.equal(status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("unbrackets IPv6 API connection hostnames", () => {
+  assert.equal(apiConnectionHostname(new URL("http://[::1]:8080")), "::1");
+  assert.equal(apiConnectionHostname(new URL("http://127.0.0.1:8080")), "127.0.0.1");
+});
+
+test("aborts the downstream response when the upstream body is incomplete", async () => {
+  const incomplete = http.createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.write('{"session":');
+    setTimeout(() => response.destroy(), 20);
+  });
+  await new Promise((resolve) => incomplete.listen(0, "127.0.0.1", resolve));
+  const isolated = createInspectorServer({ apiBase: new URL(`http://127.0.0.1:${incomplete.address().port}`) });
+  await new Promise((resolve) => isolated.listen(0, "127.0.0.1", resolve));
+  try {
+    let outcome = "completed";
+    try {
+      const response = await fetch(`http://127.0.0.1:${isolated.address().port}/api/v1/sessions/task-ok`, {
+        signal: AbortSignal.timeout(1000),
+      });
+      await response.text();
+    } catch (error) {
+      outcome = error.name === "AbortError" ? "timeout" : "failed";
+    }
+    assert.equal(outcome, "failed");
+  } finally {
+    await new Promise((resolve) => isolated.close(resolve));
+    await new Promise((resolve) => incomplete.close(resolve));
   }
 });
 

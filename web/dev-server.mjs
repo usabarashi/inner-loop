@@ -16,12 +16,26 @@ const mimeTypes = new Map([
 
 export function createInspectorServer({ apiBase, root = webRoot }) {
   return http.createServer((request, response) => {
+    if (!isLoopbackAuthority(request.headers.host, request.socket.localPort)) {
+      sendJson(response, 400, { error: { code: "invalid_host", message: "invalid Host header" } });
+      return;
+    }
     if (request.url?.startsWith("/api/")) {
       proxyApi(request, response, apiBase);
     } else {
       serveStatic(request, response, root);
     }
   });
+}
+
+function isLoopbackAuthority(host, port) {
+  if (typeof host !== "string") return false;
+  const normalized = host.toLowerCase();
+  return [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`].includes(normalized);
+}
+
+export function apiConnectionHostname(apiBase) {
+  return apiBase.hostname.replace(/^\[(.*)\]$/, "$1");
 }
 
 function serveStatic(request, response, root) {
@@ -80,7 +94,7 @@ function proxyApi(request, response, apiBase) {
   const upstream = http.request(
     {
       protocol: apiBase.protocol,
-      hostname: apiBase.hostname,
+      hostname: apiConnectionHostname(apiBase),
       port: apiBase.port,
       method: "GET",
       path: `/v1/sessions/${match[1]}`,
@@ -95,6 +109,9 @@ function proxyApi(request, response, apiBase) {
         "cache-control": "no-store",
       });
       upstreamResponse.pipe(response);
+      upstreamResponse.on("close", () => {
+        if (!upstreamResponse.complete) response.destroy();
+      });
     },
   );
 

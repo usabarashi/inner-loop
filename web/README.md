@@ -32,7 +32,8 @@ node --test dev-server.test.mjs
 ```
 
 The proxy accepts only `GET /api/v1/sessions/<task-id>`. Other API paths and
-methods are rejected before any upstream request.
+methods are rejected before any upstream request. Requests whose Host authority
+is not `127.0.0.1`, `localhost`, or `[::1]` on the listener port are rejected.
 
 The API must allow the Host header used by the proxy. With the default API
 settings, the proxy sends `Host: 127.0.0.1:8080` and works on loopback.

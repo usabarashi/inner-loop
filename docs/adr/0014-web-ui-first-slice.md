@@ -28,7 +28,7 @@ Build the first slice as a read-only task inspector for one task ID.
 - The page calls only `GET /v1/sessions/{task_id}`. It shows the task ID, current state, prompt, client label, created/updated times, changed files, log cursor, and the attempt history. The last attempt is marked current; earlier attempts remain visible.
 - Values from the API are rendered as text, not HTML.
 - The page sends no mutating request. A development-only Node proxy accepts only `GET /api/v1/sessions/<task_id>` and forwards it to `INNER_LOOP_API_URL`; it rejects other methods with `405` and other API paths with `404`.
-- The development server accepts only a loopback bind and has no authentication. It is not a production listener and must not be placed behind ingress.
+- The development server accepts only a loopback bind and has no authentication. It validates the incoming Host authority against loopback names before dispatch and is not a production listener; it must not be placed behind ingress.
 - The Elm response decoders are hand-written for this single response shape. The plan's `servant-elm` generation remains the target when the web API surface grows; duplicating a large contract is not proposed here.
 - The first slice omits task listing, task creation, cancellation, resume, additional instructions, log streaming, and automatic refresh. The operator reloads explicitly.
 
@@ -46,6 +46,7 @@ Build the first slice as a read-only task inspector for one task ID.
 - The first screen is useful against the already-persisted session data without a runner or retention change.
 - The development proxy is another local component; it is deliberately outside the production service and module.
 - Hand-written decoders can drift from the Haskell response. Tests decode a fixture, but they do not prove the Haskell encoder and Elm decoder stay in sync. Generate the types before the response shape expands.
+- Task-ID validation exists in the Haskell API, TypeScript adapter, Elm client, and development proxy. The rules agree today; a future grammar change must update all four validators and their tests.
 - The page has no authentication and no task discovery; it is suitable only for a trusted operator on loopback.
 - Production hosting, authentication, SSE, and additional instructions remain open.
 
