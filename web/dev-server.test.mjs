@@ -32,6 +32,11 @@ before(async () => {
 
   upstream = http.createServer((request, response) => {
     upstreamRequests.push({ method: request.method, url: request.url, host: request.headers.host });
+    if (request.url.startsWith("/v1/sessions?")) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ items: [], next_cursor: "task-next" }));
+      return;
+    }
     if (request.url === "/v1/sessions/task-missing") {
       response.writeHead(404, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: { code: "session_not_found", message: "session not found" } }));
@@ -90,6 +95,8 @@ test("rejects invalid session list queries without contacting upstream", async (
     "/api/v1/sessions?limit=abc",
     "/api/v1/sessions?cursor=..",
     "/api/v1/sessions?limit=50&extra=1",
+    "/api/v1/sessions?limit=50&limit=1",
+    "/api/v1/sessions?cursor=task-ok&cursor=task-next",
   ]) {
     const response = await fetch(`${inspectorBase}${path}`);
     assert.equal(response.status, 404);
@@ -204,6 +211,21 @@ test("does not follow upstream redirects", async () => {
   assert.equal(response.status, 302);
   assert.equal(response.headers.get("location"), null);
   assert.equal(redirectRequests, 0);
+});
+
+test("forwards the next session page with its cursor", async () => {
+  const firstBefore = upstreamRequests.length;
+  const first = await fetch(`${inspectorBase}/api/v1/sessions?limit=50`);
+  assert.equal(first.status, 200);
+  const cursor = (await first.json()).next_cursor;
+  assert.equal(cursor, "task-next");
+
+  const secondBefore = upstreamRequests.length;
+  const second = await fetch(`${inspectorBase}/api/v1/sessions?limit=50&cursor=${encodeURIComponent(cursor)}`);
+  assert.equal(second.status, 200);
+  assert.equal(upstreamRequests.length, firstBefore + 2);
+  assert.equal(upstreamRequests[firstBefore].url, "/v1/sessions?limit=50");
+  assert.equal(upstreamRequests[secondBefore].url, `/v1/sessions?limit=50&cursor=${cursor}`);
 });
 
 test("rejects non-GET requests without contacting upstream", async () => {

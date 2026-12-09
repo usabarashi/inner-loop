@@ -29,6 +29,13 @@ sampleAttempt attemptId =
     }
 
 
+samplePage : List Api.SessionSummary -> Maybe String -> Api.SessionsPage
+samplePage items nextCursor =
+    { items = items
+    , nextCursor = nextCursor
+    }
+
+
 sampleDetail : Api.SessionDetail
 sampleDetail =
     { session = sampleSession
@@ -173,7 +180,86 @@ suite =
                         |> Query.count (Expect.equal 2)
             ]
         , describe "session list"
-            [ test "renders a session summary and links it to the inspector" <|
+            [ test "appends the next page and updates the cursor" <|
+                \_ ->
+                    let
+                        model =
+                            modelWith sampleDetail
+
+                        base =
+                            { model
+                                | sessions = [ sampleSummary ]
+                                , nextCursor = Just "task-next"
+                                , sessionsStatus = Main.SessionsReady
+                                , sessionsRequest = 1
+                            }
+
+                        ( loadingMore, _ ) =
+                            Main.update Main.LoadMoreSessions base
+
+                        secondSummary =
+                            { sampleSummary | taskId = "task-second" }
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotSessions 2 True (Ok (samplePage [ secondSummary ] Nothing))) loadingMore
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [ sampleSummary, secondSummary ] loaded.sessions
+                        , \_ -> Expect.equal Nothing loaded.nextCursor
+                        , \_ -> Expect.equal Main.SessionsReady loaded.sessionsStatus
+                        ]
+                        ()
+            , test "ignores a stale next-page response after refresh" <|
+                \_ ->
+                    let
+                        model =
+                            modelWith sampleDetail
+
+                        base =
+                            { model
+                                | sessions = [ sampleSummary ]
+                                , nextCursor = Just "task-next"
+                                , sessionsStatus = Main.SessionsReady
+                                , sessionsRequest = 1
+                            }
+
+                        ( loadingMore, _ ) =
+                            Main.update Main.LoadMoreSessions base
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSessions loadingMore
+
+                        stalePage =
+                            samplePage [ sampleSummary ] (Just "stale-cursor")
+
+                        ( afterStale, _ ) =
+                            Main.update (Main.GotSessions 2 True (Ok stalePage)) refreshing
+
+                        freshSummary =
+                            { sampleSummary | taskId = "task-fresh" }
+
+                        freshPage =
+                            samplePage [ freshSummary ] Nothing
+
+                        ( afterFresh, _ ) =
+                            Main.update (Main.GotSessions 3 False (Ok freshPage)) afterStale
+                    in
+                    Expect.all
+                        [ \_ ->
+                            case afterStale.sessionsStatus of
+                                Main.SessionsLoading False ->
+                                    Expect.pass
+
+                                _ ->
+                                    Expect.fail "a stale page changed the refresh state"
+                        , \_ -> Expect.equal [ sampleSummary ] afterStale.sessions
+                        , \_ -> Expect.equal refreshing.nextCursor afterStale.nextCursor
+                        , \_ -> Expect.equal [ freshSummary ] afterFresh.sessions
+                        , \_ -> Expect.equal Nothing afterFresh.nextCursor
+                        , \_ -> Expect.equal Main.SessionsReady afterFresh.sessionsStatus
+                        ]
+                        ()
+            , test "renders a session summary and links it to the inspector" <|
                 \_ ->
                     let
                         base =

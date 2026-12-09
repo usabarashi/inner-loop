@@ -138,8 +138,10 @@ function sessionListPath(rawUrl) {
   if (parsed.pathname !== "/api/v1/sessions") return null;
 
   const params = parsed.searchParams;
+  const seen = new Set();
   for (const key of params.keys()) {
-    if (key !== "limit" && key !== "cursor") return null;
+    if ((key !== "limit" && key !== "cursor") || seen.has(key)) return null;
+    seen.add(key);
   }
 
   const limit = params.get("limit");
