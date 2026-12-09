@@ -201,6 +201,26 @@ isInvalidResponse result =
             False
 
 
+isInvalidTaskId : Result Api.Error a -> Bool
+isInvalidTaskId result =
+    case result of
+        Err Api.InvalidTaskId ->
+            True
+
+        _ ->
+            False
+
+
+isCursorExpired : Result Api.Error a -> Bool
+isCursorExpired result =
+    case result of
+        Err Api.CursorExpired ->
+            True
+
+        _ ->
+            False
+
+
 errorSuite : Test
 errorSuite =
     describe "error messages"
@@ -230,6 +250,16 @@ errorSuite =
             \_ ->
                 Api.handleResponse Http.NetworkError_
                     |> isBackendUnavailable
+                    |> Expect.equal True
+        , test "keeps the detail 400 as an invalid task ID" <|
+            \_ ->
+                Api.handleResponse (Http.BadStatus_ (metadata 400) "{}")
+                    |> isInvalidTaskId
+                    |> Expect.equal True
+        , test "maps a list 400 to an expired cursor" <|
+            \_ ->
+                Api.handleSessionsResponse (Http.BadStatus_ (metadata 400) "{}")
+                    |> isCursorExpired
                     |> Expect.equal True
         , test "maps malformed success JSON to invalid response" <|
             \_ ->

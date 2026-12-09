@@ -87,6 +87,17 @@ test("forwards a validated session list read", async () => {
   assert.equal(upstreamRequests[before].url, "/v1/sessions?limit=50&cursor=task-ok");
 });
 
+test("rejects a normalized traversal path without contacting upstream", async () => {
+  const before = upstreamRequests.length;
+  const status = await rawRequest(
+    inspector.address().port,
+    "/api/not-allowed/../v1/sessions?limit=50",
+  );
+
+  assert.equal(status, 404);
+  assert.equal(upstreamRequests.length, before);
+});
+
 test("rejects invalid session list queries without contacting upstream", async () => {
   const before = upstreamRequests.length;
   for (const path of [

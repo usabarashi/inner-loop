@@ -129,6 +129,10 @@ function proxyApi(request, response, apiBase) {
 }
 
 function sessionListPath(rawUrl) {
+  const queryIndex = rawUrl.indexOf("?");
+  const rawPath = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
+  if (rawPath !== "/api/v1/sessions") return null;
+
   let parsed;
   try {
     parsed = new URL(rawUrl, "http://localhost");

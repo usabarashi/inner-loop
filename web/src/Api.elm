@@ -78,6 +78,7 @@ type Error
     | BackendError Int
     | BackendUnavailable
     | InvalidResponse
+    | CursorExpired
 
 
 fetchSession : String -> (Result Error SessionDetail -> msg) -> Cmd msg
@@ -111,16 +112,16 @@ sessionsUrl cursor =
 
 handleResponse : Http.Response String -> Result Error SessionDetail
 handleResponse =
-    responseResult decodeSessionDetail
+    responseResult errorForStatus decodeSessionDetail
 
 
 handleSessionsResponse : Http.Response String -> Result Error SessionsPage
 handleSessionsResponse =
-    responseResult decodeSessionsPage
+    responseResult errorForSessionsStatus decodeSessionsPage
 
 
-responseResult : Decoder a -> Http.Response String -> Result Error a
-responseResult decoder response =
+responseResult : (Int -> Error) -> Decoder a -> Http.Response String -> Result Error a
+responseResult statusError decoder response =
     case response of
         Http.BadUrl_ _ ->
             Err InvalidResponse
@@ -132,11 +133,20 @@ responseResult decoder response =
             Err BackendUnavailable
 
         Http.BadStatus_ metadata _ ->
-            Err (errorForStatus metadata.statusCode)
+            Err (statusError metadata.statusCode)
 
         Http.GoodStatus_ _ body ->
             Decode.decodeString decoder body
                 |> Result.mapError (always InvalidResponse)
+
+
+errorForSessionsStatus : Int -> Error
+errorForSessionsStatus status =
+    if status == 400 then
+        CursorExpired
+
+    else
+        errorForStatus status
 
 decodeSessionDetail : Decoder SessionDetail
 decodeSessionDetail =
@@ -260,3 +270,6 @@ errorMessage error =
 
         InvalidResponse ->
             "The API returned an unexpected response."
+
+        CursorExpired ->
+            "The session page cursor is no longer valid. Refresh the list."
