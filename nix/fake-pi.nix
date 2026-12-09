@@ -16,12 +16,20 @@
   if [ "$1" != "--mode" ] || [ "$2" != "json" ]; then
     exit 1
   fi
+  model=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --) break ;;
+      --model) model="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
   ${
     if expectedModel == null then
       ""
     else
       ''
-        if [ "$3" != "--model" ] || [ "$4" != "${expectedModel}" ]; then
+        if [ "$model" != "${expectedModel}" ]; then
           exit 1
         fi
       ''
