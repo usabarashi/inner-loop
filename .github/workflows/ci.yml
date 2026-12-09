@@ -44,7 +44,7 @@ jobs:
           export CABAL_DIR="$HOME/.cache/inner-loop-cabal"
           mkdir -p "$CABAL_DIR"
           printf 'repository hackage.haskell.org\n  url: https://hackage.haskell.org/\n' > "$CABAL_DIR/config"
-          nix develop .#default --command bash -c 'cabal update && cabal build all && cabal test all && bash scripts/check-helper-env.sh && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-repository-startup-tla.sh && bash scripts/check-repository-startup-mutations.sh && bash scripts/check-tla-mutations.sh'
+          nix develop .#default --command bash -c 'cabal update && cabal build all && cabal test all && bash scripts/check-helper-env.sh && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-repository-startup-tla.sh && bash scripts/check-repository-startup-mutations.sh && bash scripts/check-tla-mutations.sh && cd web && ./build.sh && elm-test && node --test dev-server.test.mjs'
           nix flake check
           nix develop .#default --command bash scripts/check-e2e.sh
 

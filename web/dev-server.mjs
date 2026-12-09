@@ -1,0 +1,148 @@
+#!/usr/bin/env node
+import { createReadStream, statSync } from "node:fs";
+import http from "node:http";
+import { extname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const webRoot = resolve(fileURLToPath(new URL(".", import.meta.url)));
+
+const sessionRoute = /^\/api\/v1\/sessions\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})$/;
+
+const mimeTypes = new Map([
+  [".css", "text/css; charset=utf-8"],
+  [".html", "text/html; charset=utf-8"],
+  [".js", "text/javascript; charset=utf-8"],
+]);
+
+export function createInspectorServer({ apiBase, root = webRoot }) {
+  return http.createServer((request, response) => {
+    if (request.url?.startsWith("/api/")) {
+      proxyApi(request, response, apiBase);
+    } else {
+      serveStatic(request, response, root);
+    }
+  });
+}
+
+function serveStatic(request, response, root) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    sendText(response, 405, "method not allowed\n");
+    return;
+  }
+
+  const requestPath = new URL(request.url, "http://localhost").pathname;
+  const relative = requestPath === "/" ? "index.html" : requestPath.slice(1);
+  const filePath = resolve(root, relative);
+  if (!filePath.startsWith(root + "/")) {
+    sendText(response, 404, "not found\n");
+    return;
+  }
+
+  try {
+    const stat = statSync(filePath);
+    if (!stat.isFile()) throw new Error("not a file");
+    response.writeHead(200, {
+      "content-type": mimeTypes.get(extname(filePath)) ?? "application/octet-stream",
+      "cache-control": "no-store",
+    });
+    if (request.method === "HEAD") {
+      response.end();
+    } else {
+      createReadStream(filePath).pipe(response);
+    }
+  } catch {
+    sendText(response, 404, "not found\n");
+  }
+}
+
+function proxyApi(request, response, apiBase) {
+  if (request.method !== "GET") {
+    response.writeHead(405, {
+      "content-type": "application/json; charset=utf-8",
+      "allow": "GET",
+    });
+    response.end(JSON.stringify({ error: { code: "read_only", message: "the inspector proxy only allows GET" } }));
+    return;
+  }
+
+  const match = sessionRoute.exec(request.url);
+  if (match === null) {
+    sendJson(response, 404, { error: { code: "not_found", message: "only session detail reads are proxied" } });
+    return;
+  }
+
+  const upstream = http.request(
+    {
+      protocol: apiBase.protocol,
+      hostname: apiBase.hostname,
+      port: apiBase.port,
+      method: "GET",
+      path: `/v1/sessions/${match[1]}`,
+      headers: {
+        accept: "application/json",
+        host: apiBase.host,
+      },
+    },
+    (upstreamResponse) => {
+      response.writeHead(upstreamResponse.statusCode ?? 502, {
+        "content-type": upstreamResponse.headers["content-type"] ?? "application/json",
+        "cache-control": "no-store",
+      });
+      upstreamResponse.pipe(response);
+    },
+  );
+
+  upstream.on("error", () => {
+    if (!response.headersSent) {
+      response.writeHead(502, { "content-type": "application/json; charset=utf-8" });
+    }
+    response.end(JSON.stringify({ error: { code: "backend_unavailable", message: "the API is unavailable" } }));
+  });
+
+  request.pipe(upstream);
+}
+
+function sendText(response, statusCode, body) {
+  response.writeHead(statusCode, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+  response.end(body);
+}
+
+function sendJson(response, statusCode, body) {
+  response.writeHead(statusCode, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  response.end(JSON.stringify(body));
+}
+
+function readConfig(env) {
+  const host = env.INNER_LOOP_WEB_HOST ?? "127.0.0.1";
+  const port = Number(env.INNER_LOOP_WEB_PORT ?? "8081");
+  const apiBase = new URL(env.INNER_LOOP_API_URL ?? "http://127.0.0.1:8080");
+
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("INNER_LOOP_WEB_PORT must be a TCP port number");
+  }
+  if (apiBase.protocol !== "http:") {
+    throw new Error("INNER_LOOP_API_URL must use http:");
+  }
+  if (!["127.0.0.1", "localhost", "::1"].includes(host)) {
+    console.warn("warning: the read-only inspector has no authentication; bind it to loopback");
+  }
+
+  return { host, port, apiBase };
+}
+
+const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  let config;
+  try {
+    config = readConfig(process.env);
+  } catch (error) {
+    console.error(error.message);
+    process.exit(1);
+  }
+
+  const server = createInspectorServer({ apiBase: config.apiBase });
+  server.listen(config.port, config.host, () => {
+    console.log(`inner-loop inspector: http://${config.host}:${config.port}/ (API ${config.apiBase.href})`);
+  });
+}
