@@ -12,5 +12,6 @@ suite =
         , ApiTest.taskIdSuite
         , ApiTest.errorSuite
         , ApiTest.sessionsSuite
+        , ApiTest.logsSuite
         , MainTest.suite
         ]

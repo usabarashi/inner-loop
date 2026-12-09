@@ -1,4 +1,4 @@
-module ApiTest exposing (errorSuite, sessionsSuite, suite, taskIdSuite)
+module ApiTest exposing (errorSuite, logsSuite, sessionsSuite, suite, taskIdSuite)
 
 import Api
 import Dict
@@ -140,6 +140,56 @@ sessionsSuite =
         ]
 
 
+logsFixture : String
+logsFixture =
+    """
+    {
+      "entries": [
+        {
+          "seq": 7,
+          "ts": "2026-01-01T00:00:07Z",
+          "stream": "runner",
+          "level": "info",
+          "message": "log line"
+        }
+      ],
+      "next_cursor": "7"
+    }
+    """
+
+
+logsSuite : Test
+logsSuite =
+    describe "log page decoding"
+        [ test "builds the first log URL" <|
+            \_ ->
+                Expect.equal "/api/v1/tasks/task-one/logs?limit=100" (Api.logsUrl "task-one" Nothing)
+        , test "encodes the since cursor" <|
+            \_ ->
+                Expect.equal "/api/v1/tasks/task-one/logs?limit=100&since=7" (Api.logsUrl "task-one" (Just "7"))
+        , test "decodes entries and the next cursor" <|
+            \_ ->
+                Decode.decodeString Api.decodeLogsPage logsFixture
+                    |> Result.map
+                        (\page ->
+                            { entries = List.map (\entry -> ( entry.seq, entry.message )) page.entries
+                            , nextCursor = page.nextCursor
+                            }
+                        )
+                    |> Expect.equal
+                        (Ok
+                            { entries = [ ( 7, "log line" ) ]
+                            , nextCursor = "7"
+                            }
+                        )
+        , test "maps a 400 to an expired log cursor" <|
+            \_ ->
+                Api.handleLogsResponse (Http.BadStatus_ (metadata 400) "{}")
+                    |> isLogCursorExpired
+                    |> Expect.equal True
+        ]
+
+
 taskIdSuite : Test
 taskIdSuite =
     describe "task ID validation"
@@ -215,6 +265,16 @@ isCursorExpired : Result Api.Error a -> Bool
 isCursorExpired result =
     case result of
         Err Api.CursorExpired ->
+            True
+
+        _ ->
+            False
+
+
+isLogCursorExpired : Result Api.Error a -> Bool
+isLogCursorExpired result =
+    case result of
+        Err Api.LogCursorExpired ->
             True
 
         _ ->

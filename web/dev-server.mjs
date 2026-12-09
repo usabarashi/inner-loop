@@ -8,6 +8,7 @@ const webRoot = resolve(fileURLToPath(new URL(".", import.meta.url)));
 
 const taskIdPattern = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 const sessionRoute = /^\/api\/v1\/sessions\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})$/;
+const taskLogsRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/logs$/;
 
 const mimeTypes = new Map([
   [".css", "text/css; charset=utf-8"],
@@ -88,11 +89,15 @@ function proxyApi(request, response, apiBase) {
 
   const detailMatch = sessionRoute.exec(request.url);
   const listPath = detailMatch === null ? sessionListPath(request.url) : null;
-  if (detailMatch === null && listPath === null) {
-    sendJson(response, 404, { error: { code: "not_found", message: "only session reads are proxied" } });
+  const logsPath = detailMatch === null && listPath === null ? taskLogsPath(request.url) : null;
+  if (detailMatch === null && listPath === null && logsPath === null) {
+    sendJson(response, 404, { error: { code: "not_found", message: "only task reads are proxied" } });
     return;
   }
-  const upstreamPath = detailMatch === null ? listPath : `/v1/sessions/${detailMatch[1]}`;
+  const upstreamPath =
+    detailMatch !== null
+      ? `/v1/sessions/${detailMatch[1]}`
+      : (listPath !== null ? listPath : logsPath);
 
   const upstream = http.request(
     {
@@ -157,6 +162,36 @@ function sessionListPath(rawUrl) {
   if (limit !== null) query.set("limit", limit);
   if (cursor !== null) query.set("cursor", cursor);
   return "/v1/sessions" + (query.toString() === "" ? "" : `?${query.toString()}`);
+}
+
+function taskLogsPath(rawUrl) {
+  const queryIndex = rawUrl.indexOf("?");
+  const rawPath = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
+  const match = taskLogsRoute.exec(rawPath);
+  if (match === null) return null;
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl, "http://localhost");
+  } catch {
+    return null;
+  }
+  const params = parsed.searchParams;
+  const seen = new Set();
+  for (const key of params.keys()) {
+    if ((key !== "limit" && key !== "since") || seen.has(key)) return null;
+    seen.add(key);
+  }
+
+  const limit = params.get("limit");
+  if (limit !== null && !/^(?:[1-9][0-9]{0,2}|1000)$/.test(limit)) return null;
+  const since = params.get("since");
+  if (since !== null && !/^(?:0|[1-9][0-9]*)$/.test(since)) return null;
+
+  const query = new URLSearchParams();
+  if (limit !== null) query.set("limit", limit);
+  if (since !== null) query.set("since", since);
+  return `/v1/tasks/${match[1]}/logs` + (query.toString() === "" ? "" : `?${query.toString()}`);
 }
 
 function sendText(response, statusCode, body) {
