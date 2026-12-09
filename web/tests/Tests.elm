@@ -1,6 +1,7 @@
 module Tests exposing (suite)
 
 import ApiTest
+import MainTest
 import Test exposing (Test, describe)
 
 
@@ -10,4 +11,5 @@ suite =
         [ ApiTest.suite
         , ApiTest.taskIdSuite
         , ApiTest.errorSuite
+        , MainTest.suite
         ]

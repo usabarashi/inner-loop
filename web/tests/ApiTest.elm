@@ -1,7 +1,9 @@
 module ApiTest exposing (errorSuite, suite, taskIdSuite)
 
 import Api
+import Dict
 import Expect
+import Http
 import Json.Decode as Decode
 import Test exposing (Test, describe, test)
 
@@ -100,6 +102,45 @@ taskIdSuite =
         ]
 
 
+metadata : Int -> Http.Metadata
+metadata statusCode =
+    { url = ""
+    , statusCode = statusCode
+    , statusText = ""
+    , headers = Dict.empty
+    }
+
+
+isTaskNotFound : Result Api.Error a -> Bool
+isTaskNotFound result =
+    case result of
+        Err Api.TaskNotFound ->
+            True
+
+        _ ->
+            False
+
+
+isBackendUnavailable : Result Api.Error a -> Bool
+isBackendUnavailable result =
+    case result of
+        Err Api.BackendUnavailable ->
+            True
+
+        _ ->
+            False
+
+
+isInvalidResponse : Result Api.Error a -> Bool
+isInvalidResponse result =
+    case result of
+        Err Api.InvalidResponse ->
+            True
+
+        _ ->
+            False
+
+
 errorSuite : Test
 errorSuite =
     describe "error messages"
@@ -120,4 +161,35 @@ errorSuite =
                     ( Api.errorMessage Api.TaskNotFound
                     , Api.errorMessage Api.BackendUnavailable
                     )
+        , test "keeps a 404 with a non-JSON body as task not found" <|
+            \_ ->
+                Api.handleResponse (Http.BadStatus_ (metadata 404) "not json")
+                    |> isTaskNotFound
+                    |> Expect.equal True
+        , test "maps a network failure to backend unavailable" <|
+            \_ ->
+                Api.handleResponse Http.NetworkError_
+                    |> isBackendUnavailable
+                    |> Expect.equal True
+        , test "maps malformed success JSON to invalid response" <|
+            \_ ->
+                Api.handleResponse (Http.GoodStatus_ (metadata 200) "{")
+                    |> isInvalidResponse
+                    |> Expect.equal True
+        , test "accepts a valid 200 body" <|
+            \_ ->
+                case Api.handleResponse (Http.GoodStatus_ (metadata 200) fixture) of
+                    Ok detail ->
+                        Expect.equal "task-example" detail.session.taskId
+
+                    Err _ ->
+                        Expect.fail "a valid 200 body was rejected"
+        , test "preserves an unlisted backend error status" <|
+            \_ ->
+                case Api.handleResponse (Http.BadStatus_ (metadata 500) "{}") of
+                    Err (Api.BackendError 500) ->
+                        Expect.pass
+
+                    _ ->
+                        Expect.fail "a 500 was not preserved"
         ]

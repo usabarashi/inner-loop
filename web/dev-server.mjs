@@ -30,7 +30,13 @@ function serveStatic(request, response, root) {
     return;
   }
 
-  const requestPath = new URL(request.url, "http://localhost").pathname;
+  let requestPath;
+  try {
+    requestPath = new URL(request.url, "http://localhost").pathname;
+  } catch {
+    sendText(response, 400, "bad request\n");
+    return;
+  }
   const relative = requestPath === "/" ? "index.html" : requestPath.slice(1);
   const filePath = resolve(root, relative);
   if (!filePath.startsWith(root + "/")) {
@@ -112,8 +118,9 @@ function sendJson(response, statusCode, body) {
   response.end(JSON.stringify(body));
 }
 
-function readConfig(env) {
-  const host = env.INNER_LOOP_WEB_HOST ?? "127.0.0.1";
+export function readConfig(env) {
+  const configuredHost = env.INNER_LOOP_WEB_HOST ?? "127.0.0.1";
+  const host = configuredHost === "localhost" ? "127.0.0.1" : configuredHost;
   const port = Number(env.INNER_LOOP_WEB_PORT ?? "8081");
   const apiBase = new URL(env.INNER_LOOP_API_URL ?? "http://127.0.0.1:8080");
 
@@ -123,8 +130,8 @@ function readConfig(env) {
   if (apiBase.protocol !== "http:") {
     throw new Error("INNER_LOOP_API_URL must use http:");
   }
-  if (!["127.0.0.1", "localhost", "::1"].includes(host)) {
-    console.warn("warning: the read-only inspector has no authentication; bind it to loopback");
+  if (!["127.0.0.1", "::1"].includes(host)) {
+    throw new Error("INNER_LOOP_WEB_HOST must be a loopback address; the inspector has no authentication");
   }
 
   return { host, port, apiBase };

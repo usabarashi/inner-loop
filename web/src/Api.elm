@@ -9,6 +9,7 @@ module Api exposing
     , errorForStatus
     , errorMessage
     , fetchSession
+    , handleResponse
     , isValidTaskId
     )
 

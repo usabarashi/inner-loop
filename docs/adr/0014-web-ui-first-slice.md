@@ -27,8 +27,8 @@ Build the first slice as a read-only task inspector for one task ID.
 
 - The page calls only `GET /v1/sessions/{task_id}`. It shows the task ID, current state, prompt, client label, created/updated times, changed files, log cursor, and the attempt history. The last attempt is marked current; earlier attempts remain visible.
 - Values from the API are rendered as text, not HTML.
-- The page sends no mutating request. A development-only Node proxy accepts only `GET` under `/api/*` and forwards to `INNER_LOOP_API_URL`; it rejects other methods with `405`.
-- The development server binds to loopback by default and has no authentication. It is not a production listener and must not be placed behind ingress.
+- The page sends no mutating request. A development-only Node proxy accepts only `GET /api/v1/sessions/<task_id>` and forwards it to `INNER_LOOP_API_URL`; it rejects other methods with `405` and other API paths with `404`.
+- The development server accepts only a loopback bind and has no authentication. It is not a production listener and must not be placed behind ingress.
 - The Elm response decoders are hand-written for this single response shape. The plan's `servant-elm` generation remains the target when the web API surface grows; duplicating a large contract is not proposed here.
 - The first slice omits task listing, task creation, cancellation, resume, additional instructions, log streaming, and automatic refresh. The operator reloads explicitly.
 

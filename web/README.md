@@ -16,11 +16,11 @@ node dev-server.mjs
 ```
 
 Open `http://127.0.0.1:8081/` and paste a task ID. The dev server proxies only
-`GET /api/*` to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and
+`GET /api/v1/sessions/<task-id>` to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and
 serves the static files; it refuses other methods. Configure it with:
 
 - `INNER_LOOP_API_URL`
-- `INNER_LOOP_WEB_HOST` (default `127.0.0.1`)
+- `INNER_LOOP_WEB_HOST` (default `127.0.0.1`; only a loopback host is accepted)
 - `INNER_LOOP_WEB_PORT` (default `8081`)
 
 Run the decoder and validation tests with:

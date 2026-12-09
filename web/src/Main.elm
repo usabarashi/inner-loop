@@ -1,4 +1,4 @@
-module Main exposing (main)
+module Main exposing (Model, Msg(..), Status(..), init, main, update, view)
 
 import Api
 import Browser
@@ -10,7 +10,7 @@ import Html.Events exposing (onClick, onInput)
 
 type Status
     = Idle
-    | Loading String
+    | Loading String Int
     | Loaded Api.SessionDetail
     | Failed Api.Error
 
@@ -18,19 +18,21 @@ type Status
 type alias Model =
     { input : String
     , status : Status
+    , nextRequest : Int
     }
 
 
 type Msg
     = InputChanged String
     | Load
-    | GotSession String (Result Api.Error Api.SessionDetail)
+    | GotSession Int String (Result Api.Error Api.SessionDetail)
 
 
 init : () -> ( Model, Cmd Msg )
 init _ =
     ( { input = ""
       , status = Idle
+      , nextRequest = 0
       }
     , Cmd.none
     )
@@ -51,14 +53,21 @@ update msg model =
                 ( { model | status = Failed Api.InvalidTaskId }, Cmd.none )
 
             else
-                ( { model | status = Loading taskId }
-                , Api.fetchSession taskId (GotSession taskId)
+                let
+                    requestId =
+                        model.nextRequest + 1
+                in
+                ( { model
+                    | status = Loading taskId requestId
+                    , nextRequest = requestId
+                  }
+                , Api.fetchSession taskId (GotSession requestId taskId)
                 )
 
-        GotSession taskId result ->
+        GotSession requestId taskId result ->
             case model.status of
-                Loading loadingId ->
-                    if loadingId == taskId then
+                Loading loadingId activeRequest ->
+                    if activeRequest == requestId && loadingId == taskId then
                         ( { model
                             | status =
                                 case result of
@@ -114,7 +123,7 @@ viewStatus status =
         Idle ->
             p [ class "hint" ] [ text "Enter a task ID to inspect its current state and attempt history." ]
 
-        Loading taskId ->
+        Loading taskId _ ->
             p [ class "hint" ] [ text ("Loading " ++ taskId ++ "...") ]
 
         Failed error ->
