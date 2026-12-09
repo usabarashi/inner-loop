@@ -1,4 +1,4 @@
-module Main exposing (Model, Msg(..), SessionsStatus(..), Status(..), init, main, update, view)
+module Main exposing (LogsStatus(..), Model, Msg(..), SessionsStatus(..), Status(..), init, main, update, view)
 
 import Api
 import Browser
@@ -21,6 +21,13 @@ type SessionsStatus
     | SessionsFailed Api.Error
 
 
+type LogsStatus
+    = LogsIdle
+    | LogsLoading Bool
+    | LogsReady
+    | LogsFailed Api.Error
+
+
 type alias Model =
     { input : String
     , status : Status
@@ -29,6 +36,11 @@ type alias Model =
     , nextCursor : Maybe String
     , sessionsStatus : SessionsStatus
     , sessionsRequest : Int
+    , logs : List Api.LogEntry
+    , logCursor : String
+    , logsStatus : LogsStatus
+    , logsRequest : Int
+    , logsTaskId : Maybe String
     }
 
 
@@ -39,6 +51,9 @@ type Msg
     | RefreshSessions
     | LoadMoreSessions
     | GotSessions Int Bool (Result Api.Error Api.SessionsPage)
+    | LoadLogs
+    | LoadNewerLogs
+    | GotLogs Int String Bool (Result Api.Error Api.LogsPage)
     | SelectSession String
 
 
@@ -51,6 +66,11 @@ init _ =
       , nextCursor = Nothing
       , sessionsStatus = SessionsLoading False
       , sessionsRequest = 1
+      , logs = []
+      , logCursor = ""
+      , logsStatus = LogsIdle
+      , logsRequest = 0
+      , logsTaskId = Nothing
       }
     , Api.fetchSessions Nothing (GotSessions 1 False)
     )
@@ -147,6 +167,45 @@ update msg model =
                     Err error ->
                         ( { model | sessionsStatus = SessionsFailed error }, Cmd.none )
 
+        LoadLogs ->
+            case model.status of
+                Loaded detail ->
+                    loadLogs model detail.session.taskId Nothing False
+
+                _ ->
+                    ( model, Cmd.none )
+
+        LoadNewerLogs ->
+            case ( model.logsTaskId, model.logsStatus ) of
+                ( Just taskId, LogsReady ) ->
+                    loadLogs model taskId (Just model.logCursor) True
+
+                _ ->
+                    ( model, Cmd.none )
+
+        GotLogs requestId taskId append result ->
+            if requestId /= model.logsRequest || model.logsTaskId /= Just taskId then
+                ( model, Cmd.none )
+
+            else
+                case result of
+                    Ok page ->
+                        ( { model
+                            | logs =
+                                if append then
+                                    model.logs ++ page.entries
+
+                                else
+                                    page.entries
+                            , logCursor = page.nextCursor
+                            , logsStatus = LogsReady
+                          }
+                        , Cmd.none
+                        )
+
+                    Err error ->
+                        ( { model | logsStatus = LogsFailed error }, Cmd.none )
+
         SelectSession taskId ->
             loadSession { model | input = taskId } taskId
 
@@ -161,8 +220,40 @@ loadSession model taskId =
         | input = taskId
         , status = Loading taskId requestId
         , nextRequest = requestId
+        , logs = []
+        , logCursor = ""
+        , logsStatus = LogsIdle
+        , logsTaskId = Nothing
+        , logsRequest = model.logsRequest + 1
       }
     , Api.fetchSession taskId (GotSession requestId taskId)
+    )
+
+
+loadLogs : Model -> String -> Maybe String -> Bool -> ( Model, Cmd Msg )
+loadLogs model taskId since append =
+    let
+        requestId =
+            model.logsRequest + 1
+    in
+    ( { model
+        | logs =
+            if append then
+                model.logs
+
+            else
+                []
+        , logCursor =
+            if append then
+                model.logCursor
+
+            else
+                ""
+        , logsStatus = LogsLoading append
+        , logsRequest = requestId
+        , logsTaskId = Just taskId
+      }
+    , Api.fetchLogs taskId since (GotLogs requestId taskId append)
     )
 
 
@@ -203,7 +294,7 @@ view model =
                     [ text "Load" ]
                 ]
             ]
-        , viewStatus model.status
+        , viewStatus model
         ]
 
 
@@ -288,9 +379,9 @@ viewSessionSummary summary =
         ]
 
 
-viewStatus : Status -> Html Msg
-viewStatus status =
-    case status of
+viewStatus : Model -> Html Msg
+viewStatus model =
+    case model.status of
         Idle ->
             p [ class "hint" ] [ text "Enter a task ID to inspect its current state and attempt history." ]
 
@@ -304,11 +395,11 @@ viewStatus status =
                 ]
 
         Loaded detail ->
-            viewSession detail
+            viewSession model detail
 
 
-viewSession : Api.SessionDetail -> Html Msg
-viewSession detail =
+viewSession : Model -> Api.SessionDetail -> Html Msg
+viewSession model detail =
     section [ class "session" ]
         [ h2 [] [ text detail.session.taskId ]
         , div [ class "state-row" ]
@@ -331,6 +422,72 @@ viewSession detail =
           else
             ul [ class "files" ] (List.map (\file -> li [] [ text file ]) detail.changedFiles)
         , p [ class "cursor" ] [ text ("Log cursor: " ++ detail.logCursor) ]
+        , h3 [] [ text "Logs" ]
+        , viewLogs model detail.session.taskId
+        ]
+
+
+viewLogs : Model -> String -> Html Msg
+viewLogs model taskId =
+    if model.logsTaskId /= Just taskId then
+        button [ class "secondary", onClick LoadLogs ] [ text "Load logs" ]
+
+    else
+        case model.logsStatus of
+            LogsLoading append ->
+                if append && not (List.isEmpty model.logs) then
+                    div [ class "logs" ]
+                        [ viewLogEntries model.logs
+                        , p [ class "hint" ] [ text "Loading newer logs..." ]
+                        ]
+
+                else
+                    p [ class "hint" ] [ text "Loading logs..." ]
+
+            LogsFailed error ->
+                div [ class "logs" ]
+                    [ div [ class "error", attributeRole "alert" ]
+                        [ strong [] [ text "Cannot load logs" ]
+                        , p [] [ text (Api.errorMessage error) ]
+                        ]
+                    , button [ class "secondary", onClick LoadLogs ] [ text "Reload logs" ]
+                    ]
+
+            LogsIdle ->
+                button [ class "secondary", onClick LoadLogs ] [ text "Load logs" ]
+
+            LogsReady ->
+                div [ class "logs" ]
+                    [ if List.isEmpty model.logs then
+                        p [ class "hint" ] [ text "No log entries." ]
+
+                      else
+                        viewLogEntries model.logs
+                    , if not (List.isEmpty model.logs) && model.logCursor /= "0" then
+                        button [ class "secondary", onClick LoadNewerLogs ] [ text "Load newer logs" ]
+
+                      else
+                        text ""
+                    ]
+
+
+viewLogEntries : List Api.LogEntry -> Html Msg
+viewLogEntries entries =
+    ul [ class "log-list" ] (List.map viewLogEntry entries)
+
+
+viewLogEntry : Api.LogEntry -> Html Msg
+viewLogEntry entry =
+    li [ class "log-entry" ]
+        [ span [ class "log-meta" ]
+            [ text
+                ("#" ++ String.fromInt entry.seq
+                    ++ " " ++ entry.ts
+                    ++ " " ++ entry.stream
+                    ++ " " ++ entry.level
+                )
+            ]
+        , span [ class "log-message" ] [ text entry.message ]
         ]
 
 

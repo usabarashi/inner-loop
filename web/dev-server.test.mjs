@@ -115,6 +115,33 @@ test("rejects invalid session list queries without contacting upstream", async (
   assert.equal(upstreamRequests.length, before);
 });
 
+test("forwards a validated log page", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/logs?limit=100&since=7`);
+
+  assert.equal(response.status, 200);
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.equal(upstreamRequests[before].url, "/v1/tasks/task-ok/logs?limit=100&since=7");
+});
+
+test("rejects invalid log queries and paths without contacting upstream", async () => {
+  const before = upstreamRequests.length;
+  for (const path of [
+    "/api/v1/tasks/task-ok/logs?limit=0",
+    "/api/v1/tasks/task-ok/logs?limit=1001",
+    "/api/v1/tasks/task-ok/logs?since=-1",
+    "/api/v1/tasks/task-ok/logs?since=abc",
+    "/api/v1/tasks/task-ok/logs?limit=100&extra=1",
+    "/api/v1/tasks/task-ok/logs?limit=100&limit=10",
+  ]) {
+    const response = await fetch(`${inspectorBase}${path}`);
+    assert.equal(response.status, 404);
+  }
+  const traversalStatus = await rawRequest(inspector.address().port, "/api/v1/tasks/task-ok/../logs");
+  assert.equal(traversalStatus, 404);
+  assert.equal(upstreamRequests.length, before);
+});
+
 test("rejects unrelated API paths without contacting upstream", async () => {
   const before = upstreamRequests.length;
   const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok`);

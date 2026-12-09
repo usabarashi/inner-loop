@@ -29,6 +29,23 @@ sampleAttempt attemptId =
     }
 
 
+sampleLog : Int -> String -> Api.LogEntry
+sampleLog seq message =
+    { seq = seq
+    , ts = "2026-01-01T00:00:00Z"
+    , stream = "runner"
+    , level = "info"
+    , message = message
+    }
+
+
+sampleLogsPage : List Api.LogEntry -> String -> Api.LogsPage
+sampleLogsPage entries nextCursor =
+    { entries = entries
+    , nextCursor = nextCursor
+    }
+
+
 samplePage : List Api.SessionSummary -> Maybe String -> Api.SessionsPage
 samplePage items nextCursor =
     { items = items
@@ -54,6 +71,11 @@ modelWith detail =
     , nextCursor = Nothing
     , sessionsStatus = Main.SessionsReady
     , sessionsRequest = 0
+    , logs = []
+    , logCursor = ""
+    , logsStatus = Main.LogsIdle
+    , logsRequest = 0
+    , logsTaskId = Nothing
     }
 
 
@@ -178,6 +200,53 @@ suite =
                     Query.fromHtml (Main.view (modelWith sampleDetail))
                         |> Query.findAll [ Selector.class "attempt" ]
                         |> Query.count (Expect.equal 2)
+            ]
+        , describe "logs"
+            [ test "loads and appends log pages" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( loading, _ ) =
+                            Main.update Main.LoadLogs base
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotLogs 1 "task-example" False (Ok (sampleLogsPage [ sampleLog 1 "first" ] "1"))) loading
+
+                        ( loadingMore, _ ) =
+                            Main.update Main.LoadNewerLogs loaded
+
+                        ( loadedMore, _ ) =
+                            Main.update (Main.GotLogs 2 "task-example" True (Ok (sampleLogsPage [ sampleLog 2 "second" ] "2"))) loadingMore
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [ 1, 2 ] (List.map .seq loadedMore.logs)
+                        , \_ -> Expect.equal "2" loadedMore.logCursor
+                        , \_ -> Expect.equal Main.LogsReady loadedMore.logsStatus
+                        ]
+                        ()
+            , test "ignores logs for a task after switching selection" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( loadingA, _ ) =
+                            Main.update Main.LoadLogs base
+
+                        ( switched, _ ) =
+                            Main.update (Main.SelectSession "task-other") loadingA
+
+                        ( afterOld, _ ) =
+                            Main.update (Main.GotLogs 1 "task-example" False (Ok (sampleLogsPage [ sampleLog 1 "stale" ] "1"))) switched
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [] afterOld.logs
+                        , \_ -> Expect.equal Nothing afterOld.logsTaskId
+                        , \_ -> Expect.equal Main.LogsIdle afterOld.logsStatus
+                        ]
+                        ()
             ]
         , describe "session list"
             [ test "appends the next page and updates the cursor" <|

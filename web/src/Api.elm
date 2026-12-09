@@ -2,19 +2,25 @@ module Api exposing
     ( Attempt
     , Client
     , Error(..)
+    , LogEntry
+    , LogsPage
     , SessionDetail
     , SessionInfo
     , SessionSummary
     , SessionsPage
     , currentAttempt
+    , decodeLogsPage
     , decodeSessionDetail
     , decodeSessionsPage
     , errorForStatus
     , errorMessage
+    , fetchLogs
     , fetchSession
     , fetchSessions
+    , handleLogsResponse
     , handleResponse
     , handleSessionsResponse
+    , logsUrl
     , sessionsUrl
     , isValidTaskId
     )
@@ -72,6 +78,21 @@ type alias SessionsPage =
     }
 
 
+type alias LogEntry =
+    { seq : Int
+    , ts : String
+    , stream : String
+    , level : String
+    , message : String
+    }
+
+
+type alias LogsPage =
+    { entries : List LogEntry
+    , nextCursor : String
+    }
+
+
 type Error
     = TaskNotFound
     | InvalidTaskId
@@ -79,6 +100,7 @@ type Error
     | BackendUnavailable
     | InvalidResponse
     | CursorExpired
+    | LogCursorExpired
 
 
 fetchSession : String -> (Result Error SessionDetail -> msg) -> Cmd msg
@@ -110,6 +132,27 @@ sessionsUrl cursor =
                )
 
 
+fetchLogs : String -> Maybe String -> (Result Error LogsPage -> msg) -> Cmd msg
+fetchLogs taskId since toMsg =
+    Http.get
+        { url = logsUrl taskId since
+        , expect = Http.expectStringResponse toMsg handleLogsResponse
+        }
+
+
+logsUrl : String -> Maybe String -> String
+logsUrl taskId since =
+    Url.Builder.absolute [ "api", "v1", "tasks", taskId, "logs" ] <|
+        Url.Builder.int "limit" 100
+            :: (case since of
+                    Nothing ->
+                        []
+
+                    Just value ->
+                        [ Url.Builder.string "since" value ]
+               )
+
+
 handleResponse : Http.Response String -> Result Error SessionDetail
 handleResponse =
     responseResult errorForStatus decodeSessionDetail
@@ -118,6 +161,11 @@ handleResponse =
 handleSessionsResponse : Http.Response String -> Result Error SessionsPage
 handleSessionsResponse =
     responseResult errorForSessionsStatus decodeSessionsPage
+
+
+handleLogsResponse : Http.Response String -> Result Error LogsPage
+handleLogsResponse =
+    responseResult errorForLogsStatus decodeLogsPage
 
 
 responseResult : (Int -> Error) -> Decoder a -> Http.Response String -> Result Error a
@@ -148,6 +196,15 @@ errorForSessionsStatus status =
     else
         errorForStatus status
 
+
+errorForLogsStatus : Int -> Error
+errorForLogsStatus status =
+    if status == 400 then
+        LogCursorExpired
+
+    else
+        errorForStatus status
+
 decodeSessionDetail : Decoder SessionDetail
 decodeSessionDetail =
     Decode.map4 SessionDetail
@@ -162,6 +219,23 @@ decodeSessionsPage =
     Decode.map2 SessionsPage
         (Decode.field "items" (Decode.list decodeSessionSummary))
         (Decode.field "next_cursor" (Decode.maybe Decode.string))
+
+
+decodeLogsPage : Decoder LogsPage
+decodeLogsPage =
+    Decode.map2 LogsPage
+        (Decode.field "entries" (Decode.list decodeLogEntry))
+        (Decode.field "next_cursor" Decode.string)
+
+
+decodeLogEntry : Decoder LogEntry
+decodeLogEntry =
+    Decode.map5 LogEntry
+        (Decode.field "seq" Decode.int)
+        (Decode.field "ts" Decode.string)
+        (Decode.field "stream" Decode.string)
+        (Decode.field "level" Decode.string)
+        (Decode.field "message" Decode.string)
 
 
 decodeSessionSummary : Decoder SessionSummary
@@ -273,3 +347,6 @@ errorMessage error =
 
         CursorExpired ->
             "The session page cursor is no longer valid. Refresh the list."
+
+        LogCursorExpired ->
+            "The log cursor is no longer valid. Reload the logs."
