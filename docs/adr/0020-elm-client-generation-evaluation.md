@@ -21,28 +21,54 @@ A local spike used `servant-elm` 0.7.3 and `elm-bridge` 0.8.6 with the API's
 representative logs endpoint and types modelled on `LogEntry` and
 `LogsResponse`.
 
-The generated module compiled after adding the `bartavelle/json-helpers` Elm
-module. It produced HTTP commands, response decoders, request encoders, and Elm
-types. The output did not match the API contract:
+A generated module for simplified record types compiled after adding the
+`bartavelle/json-helpers` package, which exposes the `Json.Helpers` module. The
+same generator was then run with types modelled on the API's `LogEntry` and
+`LogsResponse`. That output was inspected, but not compiled or decoded against
+a fixture; the findings below are from generated source inspection.
 
-- Record fields were generated from Haskell field names: `logSeq`, `logTs`,
-  `logsEntries`, and `logsNextCursor`. The API sends `seq`, `ts`, `entries`, and
-  `next_cursor`.
-- `UTCTime` became `Posix`, while the API sends an ISO-8601 string.
-- `LogStream` and `LogLevel` became sum types with constructors such as
-  `AgentStream` and `InfoLevel`. The API sends strings such as `agent` and
-  `info`.
-- The generated HTTP functions use `Http.expectJson` and expose
-  `Result Http.Error`, bypassing the client's status-specific error mapping
-  (`400`, `404`, `409`, `501`, and malformed successful responses).
-- The generated module requires `Json.Helpers` from an additional Elm package
-  and imports helper modules that are not part of the current web application.
-- Generation used `elm-bridge`'s generic representation, not the API types'
-  custom `ToJSON` and `FromJSON` instances.
+The actual logs response has this shape:
 
-The generator builds with the repository's GHC, but it is not currently part of
-the backend dependency set. Adding it to the Nix build would require a pinned
-package source and its generated-code dependencies.
+```json
+{
+  "entries": [
+    {
+      "seq": 1,
+      "ts": "2026-12-11T00:00:00Z",
+      "stream": "agent",
+      "level": "info",
+      "message": "started"
+    }
+  ],
+  "next_cursor": "1"
+}
+```
+
+The generated decoder instead expects:
+
+- `logsEntries` and `logsNextCursor` at the top level, and `logSeq`, `logTs`,
+  `logStream`, `logLevel`, and `logMessage` on each entry. These come from the
+  Haskell record field names, not the API's `ToJSON` field names.
+- A `Posix` timestamp decoded by `jsonDecPosix`; the generated module does not
+  define that decoder, and the API sends an ISO-8601 string.
+- Sum-type constructors such as `AgentStream` and `InfoLevel`, decoded with
+  `decodeSumUnaries`; the API sends `agent` and `info`.
+
+The generated HTTP functions use `Http.expectJson`. Non-success statuses are
+available as `Http.BadStatus Int`, so an adapter could apply the client's
+status mapping. Malformed successful responses are `Http.BadBody`, which the
+existing client already treats as `InvalidResponse`; that case is not a
+status-specific gap.
+
+Generation used `elm-bridge`'s generic representation, not the API types'
+custom `ToJSON` and `FromJSON` instances. The generated module also requires
+the additional `Json.Helpers` module.
+
+A local Cabal build of `servant-elm` 0.7.3 succeeded. That does not establish
+that the repository's pinned Nix build can provide it: `servant-elm` is not in
+the backend package dependencies or dev shell, so a reproducible build would
+need to add it and its transitive dependencies. The generated module also needs
+the separate `bartavelle/json-helpers` Elm package.
 
 ## Recommendation
 
@@ -53,7 +79,8 @@ these becomes available:
 - a schema-first API definition with a generated Elm contract;
 - a custom generator that applies the API's field, timestamp, enum, and error
   mappings and is integrated into the reproducible build;
-- generated decoders only, with the existing HTTP and error layer retained.
+- generated decoders that pass the existing wire-fixture tests, with the current
+  HTTP and error layer retained.
 
 ## Alternatives
 
