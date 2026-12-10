@@ -3,8 +3,8 @@ module Main exposing (CancelStatus(..), LogsStatus(..), Model, Msg(..), Sessions
 import Api
 import Browser
 import Dict
-import Html exposing (Html, button, div, h1, h2, h3, input, label, li, main_, p, section, span, strong, text, ul)
-import Html.Attributes exposing (autocomplete, class, disabled, for, id, placeholder, spellcheck, type_, value)
+import Html exposing (Html, button, div, h1, h2, h3, input, label, li, main_, p, section, span, strong, text, textarea, ul)
+import Html.Attributes exposing (autocomplete, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
 import Platform.Sub as Sub
 
@@ -775,6 +775,20 @@ viewSession model detail =
             ]
         , h3 [] [ text "Prompt" ]
         , p [ class "prompt" ] [ text detail.session.prompt ]
+        , h3 [] [ text "Additional instructions" ]
+        , label [ for "additional-instruction" ] [ text "Instruction" ]
+        , div [ class "additional-instructions" ]
+            [ textarea
+                [ id "additional-instruction"
+                , rows 3
+                , disabled True
+                , placeholder "Unavailable"
+                ]
+                []
+            , button [ type_ "button", disabled True ] [ text "Send instruction" ]
+            ]
+        , p [ class "hint" ]
+            [ text "This interface cannot send additional instructions: ADR-0002 does not define an endpoint." ]
         , h3 [] [ text "Attempts" ]
         , viewAttempts detail.attempts
         , h3 [] [ text "Changed files" ]

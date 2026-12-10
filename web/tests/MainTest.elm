@@ -260,6 +260,31 @@ suite =
                         |> Query.findAll [ Selector.class "attempt" ]
                         |> Query.count (Expect.equal 2)
             ]
+        , describe "additional instructions"
+            [ test "shows a disabled control and explains the missing API" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                    in
+                    Expect.all
+                        [ \_ ->
+                            page
+                                |> Query.find [ Selector.id "additional-instruction" ]
+                                |> Query.has [ Selector.disabled True ]
+                        , \_ ->
+                            page
+                                |> Query.find [ Selector.class "additional-instructions", Selector.tag "button" ]
+                                |> Query.has [ Selector.disabled True ]
+                        , \_ ->
+                            page
+                                |> Query.has
+                                    [ Selector.text
+                                        "This interface cannot send additional instructions: ADR-0002 does not define an endpoint."
+                                    ]
+                        ]
+                        ()
+            ]
         , describe "cancellation"
             [ test "requires confirmation before sending a cancel request" <|
                 \_ ->

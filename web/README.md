@@ -8,8 +8,9 @@ current state, attempt history, changed files, and log cursor from
 cancelled after a separate confirmation; cancellation is the only write.
 
 The page is deliberately not a production listener. It has no authentication,
-creation form, resume action, log streaming, or additional-instruction control.
-Those remain M6 work. Run it on loopback while the API is running:
+creation form, resume action, or log streaming. The additional-instruction
+control is shown disabled because ADR-0002 does not define an endpoint for it.
+Creation, resume, log streaming, and production hosting remain M6 work. Run it on loopback while the API is running:
 
 ```sh
 nix develop

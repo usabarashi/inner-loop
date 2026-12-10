@@ -102,6 +102,24 @@ dd {
   overflow-wrap: anywhere;
 }
 
+.additional-instructions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: flex-start;
+}
+
+.additional-instructions textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid #aaa79f;
+  border-radius: 0.3rem;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+}
+
 .prompt {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -186,6 +204,7 @@ dd {
   }
 
   input,
+  .additional-instructions textarea,
   .prompt,
   .attempt {
     background: #22221f;
