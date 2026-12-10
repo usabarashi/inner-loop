@@ -85,7 +85,12 @@ resumedAttempt : Api.SessionDetail
 resumedAttempt =
     { runningDetail
         | attempts =
-            [ { attemptId = "attempt-two"
+            [ { attemptId = "attempt-one"
+              , state = "cancelled"
+              , startedAt = Just "2026-01-01T00:00:00Z"
+              , finishedAt = Just "2026-01-01T00:01:00Z"
+              }
+            , { attemptId = "attempt-two"
               , state = "running"
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
