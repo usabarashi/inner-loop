@@ -5,12 +5,15 @@ Development-only Elm client for persisted tasks. It lists recent sessions from
 current state, attempt history, changed files, and log cursor from
 `GET /v1/sessions/{task_id}`. Logs are loaded on demand from
 `GET /v1/tasks/{task_id}/logs`. A queued, starting, or running task can be
-cancelled after a separate confirmation; cancellation is the only write.
+cancelled, and a terminal non-interrupted task can be resumed, each after a
+separate confirmation. Cancellation and resume are the only writes; resume works
+only with the local runner, and nspawn returns `501`.
 
 The page is deliberately not a production listener. It has no authentication,
-creation form, resume action, or log streaming. The additional-instruction
-control is shown disabled because ADR-0002 does not define an endpoint for it.
-Creation, resume, log streaming, and production hosting remain M6 work. Run it on loopback while the API is running:
+creation form, or log streaming. The additional-instruction control is shown
+disabled because ADR-0002 does not define an endpoint for it. Creation, log
+streaming, and production hosting remain M6 work. Run it on loopback while the
+API is running:
 
 ```sh
 nix develop
@@ -37,11 +40,14 @@ node --test dev-server.test.mjs
 
 The proxy accepts only validated `GET /api/v1/sessions` list queries,
 `GET /api/v1/sessions/<task-id>`, and `GET /api/v1/tasks/<task-id>/logs`, plus
-`POST /api/v1/tasks/<task-id>/cancel` with no query string and no request body.
-The cancel request must carry an `Origin` exactly matching the validated
-loopback Host. Other API paths, methods, and query strings are rejected before
-any upstream request. Requests whose Host authority is not `127.0.0.1`,
-`localhost`, or `[::1]` on the listener port are rejected.
+`POST /api/v1/tasks/<task-id>/cancel` and
+`POST /api/v1/tasks/<task-id>/resume`, both with no query string and no request
+body. Each POST must carry an `Origin` exactly matching the validated loopback
+Host. The proxy does not forward `Origin` or a body; resume adds the
+self-declared `X-Inner-Loop-Client: web-dev` label. Other API paths, methods,
+and query strings are rejected before any upstream request. Requests whose Host
+authority is not `127.0.0.1`, `localhost`, or `[::1]` on the listener port are
+rejected.
 
 The API must allow the Host header used by the proxy. With the default API
 settings, the proxy sends `Host: 127.0.0.1:8080` and works on loopback.

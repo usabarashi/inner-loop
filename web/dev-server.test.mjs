@@ -38,10 +38,22 @@ before(async () => {
       ...(request.url.endsWith("/cancel")
         ? { contentLength: request.headers["content-length"], origin: request.headers.origin }
         : {}),
+      ...(request.url.endsWith("/resume")
+        ? {
+            contentLength: request.headers["content-length"],
+            client: request.headers["x-inner-loop-client"],
+            origin: request.headers.origin,
+          }
+        : {}),
     });
     if (request.url === "/v1/tasks/task-ok/cancel" && request.method === "POST") {
       response.writeHead(202, { "content-type": "application/json" });
       response.end(JSON.stringify({ task_id: "task-ok", attempt_id: "attempt-one", state: "cancelling" }));
+      return;
+    }
+    if (request.url === "/v1/tasks/task-ok/resume" && request.method === "POST") {
+      response.writeHead(202, { "content-type": "application/json" });
+      response.end(JSON.stringify({ task_id: "task-ok", attempt_id: "attempt-two", state: "queued" }));
       return;
     }
     if (request.url.startsWith("/v1/sessions?")) {
@@ -379,6 +391,106 @@ test("rejects cancellation paths with queries or other methods", async () => {
   assert.equal(queried.status, 405);
   const getCancel = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/cancel`);
   assert.equal(getCancel.status, 404);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("forwards only a same-origin resume request with the development label", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/resume`, {
+    method: "POST",
+    headers: { origin: inspectorBase },
+  });
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), {
+    task_id: "task-ok",
+    attempt_id: "attempt-two",
+    state: "queued",
+  });
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.deepEqual(upstreamRequests[before], {
+    method: "POST",
+    url: "/v1/tasks/task-ok/resume",
+    host: `127.0.0.1:${upstream.address().port}`,
+    contentLength: "0",
+    client: "web-dev",
+    origin: undefined,
+  });
+});
+
+test("rejects resume without a matching loopback Origin", async () => {
+  const before = upstreamRequests.length;
+  for (const headers of [
+    {},
+    { origin: "http://attacker.example" },
+    { origin: `http://localhost:${inspector.address().port}` },
+    { origin: `http://127.0.0.1:${inspector.address().port + 1}` },
+  ]) {
+    const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/resume`, { method: "POST", headers });
+    assert.equal(response.status, 403);
+  }
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects resume requests with a fixed-length body", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/resume`, {
+    method: "POST",
+    headers: { origin: inspectorBase, "content-type": "text/plain" },
+    body: "unexpected",
+  });
+
+  assert.equal(response.status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects resume requests with a chunked body", async () => {
+  const before = upstreamRequests.length;
+  const status = await new Promise((resolve, reject) => {
+    const request = http.request(
+      {
+        host: "127.0.0.1",
+        port: inspector.address().port,
+        path: "/api/v1/tasks/task-ok/resume",
+        method: "POST",
+        headers: { origin: inspectorBase, "transfer-encoding": "chunked" },
+      },
+      (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode));
+      },
+    );
+    request.on("error", reject);
+    request.write("unexpected");
+    request.end();
+  });
+
+  assert.equal(status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects resume with a non-loopback Host", async () => {
+  const before = upstreamRequests.length;
+  const status = await rawRequest(
+    inspector.address().port,
+    "/api/v1/tasks/task-ok/resume",
+    { host: "attacker.example:8081", origin: "http://attacker.example:8081" },
+    "POST",
+  );
+
+  assert.equal(status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects resume paths with queries or other methods", async () => {
+  const before = upstreamRequests.length;
+  const queried = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/resume?attempt=two`, {
+    method: "POST",
+    headers: { origin: inspectorBase },
+  });
+  assert.equal(queried.status, 405);
+  const getResume = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/resume`);
+  assert.equal(getResume.status, 404);
   assert.equal(upstreamRequests.length, before);
 });
 

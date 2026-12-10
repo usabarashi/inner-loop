@@ -105,7 +105,7 @@ A session is one task across all of its attempts, so `session_id` equals `task_i
 
 ## Web UI (development)
 
-The web UI under `web/` is a development-only session list and task inspector. The page loads recent sessions from `GET /v1/sessions`, can load the next page, and selecting a summary shows its current state, attempt history, changed files, and log cursor from `GET /v1/sessions/{task_id}`. The detail view can load logs on demand from `GET /v1/tasks/{task_id}/logs`; log updates are manual. It can also cancel a queued, starting, or running task after a separate confirmation; this is the only mutating request. It does not create or resume tasks or stream logs.
+The web UI under `web/` is a development-only session list and task inspector. The page loads recent sessions from `GET /v1/sessions`, can load the next page, and selecting a summary shows its current state, attempt history, changed files, and log cursor from `GET /v1/sessions/{task_id}`. The detail view can load logs on demand from `GET /v1/tasks/{task_id}/logs`; log updates are manual. It can cancel a queued, starting, or running task after a separate confirmation, and resume a terminal non-interrupted task after a separate confirmation. Cancellation and resume are the only mutating requests; resume remains local-runner-only and the nspawn runner returns `501`. The page does not create tasks or stream logs.
 
 ```sh
 nix develop

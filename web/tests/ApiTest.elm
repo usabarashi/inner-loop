@@ -1,4 +1,4 @@
-module ApiTest exposing (cancelSuite, errorSuite, logsSuite, sessionsSuite, suite, taskIdSuite)
+module ApiTest exposing (cancelSuite, errorSuite, logsSuite, resumeSuite, sessionsSuite, suite, taskIdSuite)
 
 import Api
 import Dict
@@ -225,6 +225,46 @@ cancelSuite =
         ]
 
 
+resumeFixture : String
+resumeFixture =
+    """
+    {
+      "task_id": "task-example",
+      "attempt_id": "attempt-two",
+      "state": "queued"
+    }
+    """
+
+
+resumeSuite : Test
+resumeSuite =
+    describe "task resume"
+        [ test "builds the resume URL" <|
+            \_ ->
+                Expect.equal "/api/v1/tasks/task-one/resume" (Api.resumeUrl "task-one")
+        , test "decodes the resume acknowledgement" <|
+            \_ ->
+                Decode.decodeString Api.decodeResumeTask resumeFixture
+                    |> Expect.equal
+                        (Ok
+                            { taskId = "task-example"
+                            , attemptId = "attempt-two"
+                            , state = "queued"
+                            }
+                        )
+        , test "maps a 409 to a non-resumable task" <|
+            \_ ->
+                Api.handleResumeResponse (Http.BadStatus_ (metadata 409) "{}")
+                    |> isTaskNotResumable
+                    |> Expect.equal True
+        , test "maps a 501 to an unavailable runner" <|
+            \_ ->
+                Api.handleResumeResponse (Http.BadStatus_ (metadata 501) "{}")
+                    |> isResumeUnavailable
+                    |> Expect.equal True
+        ]
+
+
 taskIdSuite : Test
 taskIdSuite =
     describe "task ID validation"
@@ -270,6 +310,26 @@ isTaskNotCancellable : Result Api.Error a -> Bool
 isTaskNotCancellable result =
     case result of
         Err Api.TaskNotCancellable ->
+            True
+
+        _ ->
+            False
+
+
+isTaskNotResumable : Result Api.Error a -> Bool
+isTaskNotResumable result =
+    case result of
+        Err Api.TaskNotResumable ->
+            True
+
+        _ ->
+            False
+
+
+isResumeUnavailable : Result Api.Error a -> Bool
+isResumeUnavailable result =
+    case result of
+        Err Api.ResumeUnavailable ->
             True
 
         _ ->

@@ -1,6 +1,7 @@
 module MainTest exposing (suite)
 
 import Api
+import Dict
 import Expect
 import Html.Attributes as Attributes
 import Main
@@ -82,6 +83,44 @@ completedRunningAttempt =
     }
 
 
+cancelledAttemptDetail : Api.SessionDetail
+cancelledAttemptDetail =
+    { runningDetail
+        | session = { sampleSession | state = "cancelled" }
+        , attempts =
+            [ { attemptId = "attempt-one"
+              , state = "cancelled"
+              , startedAt = Just "2026-01-01T00:00:00Z"
+              , finishedAt = Just "2026-01-01T00:01:00Z"
+              }
+            ]
+    }
+
+
+resumeAcknowledgement : Api.ResumeTask
+resumeAcknowledgement =
+    { taskId = "task-example"
+    , attemptId = "attempt-three"
+    , state = "queued"
+    }
+
+
+resumedThree : Api.SessionDetail
+resumedThree =
+    { sampleDetail
+        | session = { sampleSession | state = "running" }
+        , attempts =
+            [ sampleAttempt "attempt-one"
+            , sampleAttempt "attempt-two"
+            , { attemptId = "attempt-three"
+              , state = "running"
+              , startedAt = Just "2026-01-01T00:02:00Z"
+              , finishedAt = Nothing
+              }
+            ]
+    }
+
+
 resumedAttempt : Api.SessionDetail
 resumedAttempt =
     { runningDetail
@@ -133,6 +172,9 @@ modelWith detail =
     , logsTaskId = Nothing
     , cancelStatus = Main.CancelIdle
     , cancelRequest = 0
+    , resumeStatuses = Dict.empty
+    , resumeRequest = 0
+    , resumeTokens = Dict.empty
     , refreshRequest = 0
     , refreshing = False
     , refreshError = Nothing
@@ -297,6 +339,524 @@ suite =
                                     [ Selector.text
                                         "This interface cannot send additional instructions: ADR-0002 does not define an endpoint."
                                     ]
+                        ]
+                        ()
+            ]
+        , describe "resume"
+            [ test "preserves newer detail when a resume acknowledgement arrives late" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-example") pending
+
+                        ( newerDetail, _ ) =
+                            Main.update (Main.GotSession 1 "task-example" (Ok resumedThree)) selected
+
+                        ( acknowledged, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Ok resumeAcknowledgement)) newerDetail
+                    in
+                    Expect.all
+                        [ \_ ->
+                            case acknowledged.status of
+                                Main.Loaded detail ->
+                                    Expect.equal ( "running", Just "attempt-three" )
+                                        ( detail.session.state, Api.currentAttempt detail |> Maybe.map .attemptId )
+
+                                _ ->
+                                    Expect.fail "the newer detail was lost"
+                        , \_ -> Expect.equal (Main.ResumeRequested "attempt-three") (Main.resumeStatusFor acknowledged "task-example")
+                        ]
+                        ()
+            , test "resets cancellation tracking when resume adds an attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirmingCancel, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( pendingCancel, _ ) =
+                            Main.update Main.ConfirmCancel confirmingCancel
+
+                        ( acknowledgedCancel, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Ok cancelAcknowledgement)) pendingCancel
+
+                        ( cancelled, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok cancelledAttemptDetail)) acknowledgedCancel
+
+                        ( confirmingResume, _ ) =
+                            Main.update Main.ResumeTask cancelled
+
+                        ( pendingResume, _ ) =
+                            Main.update Main.ConfirmResume confirmingResume
+
+                        ( acknowledgedResume, _ ) =
+                            Main.update
+                                (Main.GotResume 1 "task-example" (Ok { resumeAcknowledgement | attemptId = "attempt-two" }))
+                                pendingResume
+
+                        ( runningAgain, _ ) =
+                            Main.update (Main.GotRefresh 4 "task-example" (Ok resumedAttempt)) acknowledgedResume
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CancelRequested cancelled.cancelStatus
+                        , \_ -> Expect.equal Main.CancelIdle acknowledgedResume.cancelStatus
+                        , \_ -> Query.fromHtml (Main.view runningAgain) |> Query.has [ Selector.text "Cancel task" ]
+                        , \_ -> Query.fromHtml (Main.view runningAgain) |> Query.hasNot [ Selector.text "Cancellation accepted" ]
+                        ]
+                        ()
+            , test "does not offer resume for running or interrupted tasks" <|
+                \_ ->
+                    let
+                        running =
+                            modelWith runningDetail
+
+                        interrupted =
+                            modelWith { sampleDetail | session = { sampleSession | state = "interrupted" } }
+                    in
+                    Expect.all
+                        [ \_ -> Query.fromHtml (Main.view running) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view interrupted) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor (Tuple.first (Main.update Main.ResumeTask interrupted)) "task-example")
+                        ]
+                        ()
+            , test "requires confirmation before starting a new attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.ResumeConfirming (Main.resumeStatusFor confirming "task-example")
+                        , \_ -> Query.fromHtml (Main.view base) |> Query.has [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view confirming) |> Query.has [ Selector.text "Start attempt" ]
+                        , \_ -> Query.fromHtml (Main.view confirming) |> Query.has [ Selector.text "Keep finished" ]
+                        ]
+                        ()
+            , test "ignores duplicate resume actions while a request is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( afterStartAgain, _ ) =
+                            Main.update Main.ResumeTask pending
+
+                        ( afterDismiss, _ ) =
+                            Main.update Main.DismissResume pending
+
+                        ( afterRefresh, _ ) =
+                            Main.update Main.RefreshSession pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumePending "attempt-two") (Main.resumeStatusFor pending "task-example")
+                        , \_ -> Expect.equal (Main.ResumePending "attempt-two") (Main.resumeStatusFor afterStartAgain "task-example")
+                        , \_ -> Expect.equal (Main.ResumePending "attempt-two") (Main.resumeStatusFor afterDismiss "task-example")
+                        , \_ -> Expect.equal False afterRefresh.refreshing
+                        , \_ -> Expect.equal pending.refreshRequest afterRefresh.refreshRequest
+                        ]
+                        ()
+            , test "applies the acknowledgement, appends the attempt, and refreshes" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( acknowledged, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Ok resumeAcknowledgement)) pending
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok resumedThree)) acknowledged
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumeRequested "attempt-three") (Main.resumeStatusFor acknowledged "task-example")
+                        , \_ -> Expect.equal True acknowledged.refreshing
+                        , \_ ->
+                            case acknowledged.status of
+                                Main.Loaded detail ->
+                                    Expect.equal ( "queued", Just "attempt-three" )
+                                        ( detail.session.state, Api.currentAttempt detail |> Maybe.map .attemptId )
+
+                                _ ->
+                                    Expect.fail "the task detail was lost"
+                        , \_ -> Query.fromHtml (Main.view acknowledged) |> Query.has [ Selector.text "Resume accepted for attempt-three" ]
+                        , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor refreshed "task-example")
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Resume accepted" ]
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        ]
+                        ()
+            , test "keeps the resume guard when a refresh still shows the old attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( acknowledged, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Ok resumeAcknowledgement)) pending
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok sampleDetail)) acknowledged
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumeRequested "attempt-three") (Main.resumeStatusFor refreshed "task-example")
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.has [ Selector.text "Resume accepted for attempt-three" ]
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        ]
+                        ()
+            , test "maps a 501 to a permanent runner error without a retry" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( failed, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Err Api.ResumeUnavailable)) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumeFailed Api.ResumeUnavailable) (Main.resumeStatusFor failed "task-example")
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "Cannot resume task" ]
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "The current runner does not support resume." ]
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.hasNot [ Selector.text "Try again" ]
+                        ]
+                        ()
+            , test "maps a 409 to a visible error and refetches" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( failed, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Err Api.TaskNotResumable)) pending
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok sampleDetail)) failed
+
+                        ( retrying, _ ) =
+                            Main.update Main.ResumeTask refreshed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumeFailed Api.TaskNotResumable) (Main.resumeStatusFor failed "task-example")
+                        , \_ -> Expect.equal True failed.refreshing
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "Cannot resume task" ]
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.hasNot [ Selector.text "Try again" ]
+                        , \_ -> Expect.equal (Main.ResumeRetryable Api.TaskNotResumable) (Main.resumeStatusFor refreshed "task-example")
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.has [ Selector.text "Try again" ]
+                        , \_ -> Expect.equal Main.ResumeConfirming (Main.resumeStatusFor retrying "task-example")
+                        , \_ -> Query.fromHtml (Main.view retrying) |> Query.has [ Selector.text "Start attempt" ]
+                        ]
+                        ()
+            , test "does not re-enable retry when the conflict refetch fails" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( failed, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Err Api.TaskNotResumable)) pending
+
+                        ( refreshFailed, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Err Api.BackendUnavailable)) failed
+
+                        ( afterRetry, _ ) =
+                            Main.update Main.ResumeTask refreshFailed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumeFailed Api.TaskNotResumable) (Main.resumeStatusFor refreshFailed "task-example")
+                        , \_ -> Expect.equal False refreshFailed.refreshing
+                        , \_ -> Query.fromHtml (Main.view refreshFailed) |> Query.hasNot [ Selector.text "Try again" ]
+                        , \_ -> Expect.equal (Main.ResumeFailed Api.TaskNotResumable) (Main.resumeStatusFor afterRetry "task-example")
+                        ]
+                        ()
+            , test "keeps an unknown outcome when a refresh has no current attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( unknown, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Err Api.BackendUnavailable)) pending
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSession unknown
+
+                        ( missingAttempt, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok { sampleDetail | attempts = [] })) refreshing
+
+                        ( afterRetry, _ ) =
+                            Main.update Main.ResumeTask missingAttempt
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor missingAttempt "task-example")
+                        , \_ ->
+                            case missingAttempt.status of
+                                Main.Loaded detail ->
+                                    Expect.equal [] (List.map .attemptId detail.attempts)
+
+                                _ ->
+                                    Expect.fail "the empty-attempt refresh was ignored"
+                        , \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor afterRetry "task-example")
+                        , \_ -> Query.fromHtml (Main.view afterRetry) |> Query.has [ Selector.text "Resume outcome unknown" ]
+                        ]
+                        ()
+            , test "treats a mismatched task response as unknown" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( unknown, _ ) =
+                            Main.update
+                                (Main.GotResume 1
+                                    "task-example"
+                                    (Ok { resumeAcknowledgement | taskId = "task-other" })
+                                )
+                                pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor unknown "task-example")
+                        , \_ -> Expect.equal False unknown.refreshing
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Resume outcome unknown" ]
+                        ]
+                        ()
+            , test "turns an HTTP 500 into an unknown outcome" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( unknown, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Err (Api.BackendError 500))) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor unknown "task-example")
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Resume outcome unknown" ]
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        ]
+                        ()
+            , test "turns a lost response into an unknown outcome with only refresh" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( unknown, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Err Api.BackendUnavailable)) pending
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSession unknown
+
+                        ( stillUnknown, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok sampleDetail)) refreshing
+
+                        ( refreshingAgain, _ ) =
+                            Main.update Main.RefreshSession stillUnknown
+
+                        ( recovered, _ ) =
+                            Main.update (Main.GotRefresh 3 "task-example" (Ok resumedThree)) refreshingAgain
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor unknown "task-example")
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Resume outcome unknown" ]
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Refresh task" ]
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor stillUnknown "task-example")
+                        , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor recovered "task-example")
+                        ]
+                        ()
+            , test "retains the pending guard after A to B to A" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( switched, _ ) =
+                            Main.update (Main.SelectSession "task-other") pending
+
+                        ( returned, _ ) =
+                            Main.update (Main.SelectSession "task-example") switched
+
+                        ( afterRefresh, _ ) =
+                            Main.update Main.RefreshSession returned
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumePending "attempt-two") (Main.resumeStatusFor returned "task-example")
+                        , \_ -> Expect.equal False afterRefresh.refreshing
+                        , \_ -> Expect.equal returned.refreshRequest afterRefresh.refreshRequest
+                        ]
+                        ()
+            , test "keeps a response for an unselected task in its guard" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( switched, _ ) =
+                            Main.update (Main.SelectSession "task-other") pending
+
+                        ( afterOld, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Ok resumeAcknowledgement)) switched
+
+                        ( returned, _ ) =
+                            Main.update (Main.SelectSession "task-example") afterOld
+
+                        ( reconciled, _ ) =
+                            Main.update (Main.GotSession returned.nextRequest "task-example" (Ok resumedThree)) returned
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumeRequested "attempt-three") (Main.resumeStatusFor afterOld "task-example")
+                        , \_ ->
+                            case afterOld.status of
+                                Main.Loading "task-other" _ ->
+                                    Expect.pass
+
+                                _ ->
+                                    Expect.fail "the stale resume changed the selected task"
+                        , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor reconciled "task-example")
+                        ]
+                        ()
+            , test "does not let an older refresh re-enable resume after a newer attempt arrives" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( oldRefresh, _ ) =
+                            Main.update Main.RefreshSession base
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask oldRefresh
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( acknowledged, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Ok resumeAcknowledgement)) pending
+
+                        ( current, _ ) =
+                            Main.update (Main.GotRefresh 3 "task-example" (Ok resumedThree)) acknowledged
+
+                        ( afterOld, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok sampleDetail)) current
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor current "task-example")
+                        , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor afterOld "task-example")
+                        , \_ ->
+                            case afterOld.status of
+                                Main.Loaded detail ->
+                                    Expect.equal (Just "attempt-three") (Api.currentAttempt detail |> Maybe.map .attemptId)
+
+                                _ ->
+                                    Expect.fail "the stale refresh changed the task"
+                        , \_ -> Query.fromHtml (Main.view afterOld) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        ]
+                        ()
+            , test "does not let a pre-resume refresh hide the pending guard" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSession base
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask refreshing
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( afterOldRefresh, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok sampleDetail)) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.ResumePending "attempt-two") (Main.resumeStatusFor afterOldRefresh "task-example")
+                        , \_ -> Expect.equal False afterOldRefresh.refreshing
                         ]
                         ()
             ]
