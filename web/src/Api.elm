@@ -1,5 +1,6 @@
 module Api exposing
-    ( Attempt
+    ( AcceptedTask
+    , Attempt
     , CancelTask
     , Client
     , Error(..)
@@ -7,17 +8,20 @@ module Api exposing
     , LogsPage
     , ResumeTask
     , SessionDetail
+    , TaskRequest
     , SessionInfo
     , SessionSummary
     , SessionsPage
     , cancelTask
     , cancelUrl
     , currentAttempt
+    , decodeAcceptedTask
     , decodeCancelTask
     , decodeLogsPage
     , decodeResumeTask
     , decodeSessionDetail
     , decodeSessionsPage
+    , encodeTaskRequest
     , errorForStatus
     , errorMessage
     , fetchLogs
@@ -27,16 +31,19 @@ module Api exposing
     , handleLogsResponse
     , handleResumeResponse
     , handleResponse
+    , handleStartTaskResponse
     , handleSessionsResponse
     , logsUrl
     , sessionsUrl
     , isValidTaskId
     , resumeTask
     , resumeUrl
+    , startTask
     )
 
 import Http
 import Json.Decode as Decode exposing (Decoder)
+import Json.Encode as Encode
 import Url.Builder
 
 
@@ -117,12 +124,25 @@ type alias ResumeTask =
     }
 
 
+type alias TaskRequest =
+    { prompt : String
+    , repository : Maybe String
+    , model : Maybe String
+    }
+
+
+type alias AcceptedTask =
+    { taskId : String
+    }
+
+
 type Error
     = TaskNotFound
     | InvalidTaskId
     | TaskNotCancellable
     | TaskNotResumable
     | ResumeUnavailable
+    | InvalidTaskRequest
     | BackendError Int
     | BackendUnavailable
     | InvalidResponse
@@ -208,6 +228,39 @@ resumeUrl taskId =
     Url.Builder.absolute [ "api", "v1", "tasks", taskId, "resume" ] []
 
 
+startTask : TaskRequest -> (Result Error AcceptedTask -> msg) -> Cmd msg
+startTask request toMsg =
+    Http.post
+        { url = "/api/v1/tasks"
+        , body = Http.jsonBody (encodeTaskRequest request)
+        , expect = Http.expectStringResponse toMsg handleStartTaskResponse
+        }
+
+
+encodeTaskRequest : TaskRequest -> Encode.Value
+encodeTaskRequest request =
+    Encode.object
+        ([ ( "prompt", Encode.string request.prompt ) ]
+            ++ optionalField "repository" request.repository
+            ++ optionalField "model" request.model
+        )
+
+
+optionalField : String -> Maybe String -> List ( String, Encode.Value )
+optionalField name value =
+    case value of
+        Just textValue ->
+            [ ( name, Encode.string textValue ) ]
+
+        Nothing ->
+            []
+
+
+handleStartTaskResponse : Http.Response String -> Result Error AcceptedTask
+handleStartTaskResponse =
+    responseResult errorForStartTaskStatus decodeAcceptedTask
+
+
 handleResponse : Http.Response String -> Result Error SessionDetail
 handleResponse =
     responseResult errorForStatus decodeSessionDetail
@@ -274,6 +327,15 @@ errorForResumeStatus status =
         errorForStatus status
 
 
+errorForStartTaskStatus : Int -> Error
+errorForStartTaskStatus status =
+    if status == 400 then
+        InvalidTaskRequest
+
+    else
+        errorForStatus status
+
+
 errorForSessionsStatus : Int -> Error
 errorForSessionsStatus status =
     if status == 400 then
@@ -297,6 +359,11 @@ decodeCancelTask =
         (Decode.field "task_id" Decode.string)
         (Decode.field "attempt_id" Decode.string)
         (Decode.field "state" Decode.string)
+
+
+decodeAcceptedTask : Decoder AcceptedTask
+decodeAcceptedTask =
+    Decode.map AcceptedTask (Decode.field "task_id" Decode.string)
 
 
 decodeResumeTask : Decoder ResumeTask
@@ -446,6 +513,9 @@ errorMessage error =
 
         ResumeUnavailable ->
             "The current runner does not support resume."
+
+        InvalidTaskRequest ->
+            "The task request was rejected. Check the prompt, repository, and model."
 
         BackendError status ->
             "The API returned HTTP " ++ String.fromInt status ++ "."

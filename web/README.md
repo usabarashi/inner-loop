@@ -3,17 +3,19 @@
 Development-only Elm client for persisted tasks. It lists recent sessions from
 `GET /v1/sessions`, loads more with the API cursor, and shows a selected task's
 current state, attempt history, changed files, and log cursor from
-`GET /v1/sessions/{task_id}`. Logs are loaded on demand from
+`GET /v1/sessions/{task_id}`. A task can be created from a prompt with an
+optional repository allowlist ID and model; resource overrides are not exposed
+and the server defaults apply. Logs are loaded on demand from
 `GET /v1/tasks/{task_id}/logs`. A queued, starting, or running task can be
 cancelled, and a terminal non-interrupted task can be resumed, each after a
-separate confirmation. Cancellation and resume are the only writes; resume works
-only with the local runner, and nspawn returns `501`.
+separate confirmation. Creation, cancellation, and resume are the only writes;
+creation is development-only, resume works only with the local runner, and
+nspawn returns `501`.
 
-The page is deliberately not a production listener. It has no authentication,
-creation form, or log streaming. The additional-instruction control is shown
-disabled because ADR-0002 does not define an endpoint for it. Creation, log
-streaming, and production hosting remain M6 work. Run it on loopback while the
-API is running:
+The page is deliberately not a production listener. It has no authentication or
+log streaming. The additional-instruction control is shown disabled because
+ADR-0002 does not define an endpoint for it. Log streaming and production
+hosting remain M6 work. Run it on loopback while the API is running:
 
 ```sh
 nix develop
@@ -40,14 +42,17 @@ node --test dev-server.test.mjs
 
 The proxy accepts only validated `GET /api/v1/sessions` list queries,
 `GET /api/v1/sessions/<task-id>`, and `GET /api/v1/tasks/<task-id>/logs`, plus
+`POST /api/v1/tasks` with a JSON body, and
 `POST /api/v1/tasks/<task-id>/cancel` and
 `POST /api/v1/tasks/<task-id>/resume`, both with no query string and no request
-body. Each POST must carry an `Origin` exactly matching the validated loopback
-Host. The proxy does not forward `Origin` or a body; resume adds the
-self-declared `X-Inner-Loop-Client: web-dev` label. Other API paths, methods,
-and query strings are rejected before any upstream request. Requests whose Host
-authority is not `127.0.0.1`, `localhost`, or `[::1]` on the listener port are
-rejected.
+body. Creation requires `application/json`, a declared body of at most 256 KiB,
+and no transfer encoding; the proxy rejects an incomplete or invalid JSON body
+before contacting the API. Each POST must carry an `Origin` exactly matching the
+validated loopback Host. The proxy does not forward `Origin`; creation and
+resume add the self-declared `X-Inner-Loop-Client: web-dev` label. Other API
+paths, methods, and query strings are rejected before any upstream request.
+Requests whose Host authority is not `127.0.0.1`, `localhost`, or `[::1]` on the
+listener port are rejected.
 
 The API must allow the Host header used by the proxy. With the default API
 settings, the proxy sends `Host: 127.0.0.1:8080` and works on loopback.

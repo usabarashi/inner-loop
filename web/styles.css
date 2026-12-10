@@ -120,6 +120,38 @@ dd {
   font: inherit;
 }
 
+.create {
+  border-top: 1px solid #d3d0c8;
+  margin: 2rem 0;
+  padding-top: 1rem;
+}
+
+.create label {
+  display: block;
+  margin-top: 0.75rem;
+}
+
+.create input,
+.create textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 0.35rem;
+}
+
+.create textarea {
+  padding: 0.55rem 0.65rem;
+  border: 1px solid #aaa79f;
+  border-radius: 0.3rem;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  resize: vertical;
+}
+
+.create .actions {
+  margin-top: 0.75rem;
+}
+
 .prompt {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -205,13 +237,15 @@ dd {
 
   input,
   .additional-instructions textarea,
+  .create textarea,
   .prompt,
   .attempt {
     background: #22221f;
     border-color: #514d45;
   }
 
-  .session {
+  .session,
+  .create {
     border-top-color: #514d45;
   }
 

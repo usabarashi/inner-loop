@@ -105,7 +105,7 @@ A session is one task across all of its attempts, so `session_id` equals `task_i
 
 ## Web UI (development)
 
-The web UI under `web/` is a development-only session list and task inspector. The page loads recent sessions from `GET /v1/sessions`, can load the next page, and selecting a summary shows its current state, attempt history, changed files, and log cursor from `GET /v1/sessions/{task_id}`. The detail view can load logs on demand from `GET /v1/tasks/{task_id}/logs`; log updates are manual. It can cancel a queued, starting, or running task after a separate confirmation, and resume a terminal non-interrupted task after a separate confirmation. Cancellation and resume are the only mutating requests; resume remains local-runner-only and the nspawn runner returns `501`. The page does not create tasks or stream logs.
+The web UI under `web/` is a development-only task creator, session list, and task inspector. The page loads recent sessions from `GET /v1/sessions`, can load the next page, and selecting a summary shows its current state, attempt history, changed files, and log cursor from `GET /v1/sessions/{task_id}`. The page can create a task from a prompt with an optional repository allowlist ID and model; resource overrides are not exposed and the server defaults apply. It can load logs on demand from `GET /v1/tasks/{task_id}/logs`; log updates are manual. It can cancel a queued, starting, or running task, and resume a terminal non-interrupted task, each after a separate confirmation. Creation, cancellation, and resume are the only mutating requests; creation is development-only, resume remains local-runner-only, and the nspawn runner returns `501`. The page does not stream logs.
 
 ```sh
 nix develop
@@ -114,7 +114,7 @@ cd web
 node dev-server.mjs
 ```
 
-Open `http://127.0.0.1:8081/`. The development server proxies validated `GET /api/v1/sessions` list queries, `GET /api/v1/sessions/{task_id}`, and `GET /api/v1/tasks/{task_id}/logs`, plus an exact bodyless `POST /api/v1/tasks/{task_id}/cancel` that requires a same-origin `Origin`, to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and serves the Elm bundle. It accepts only a loopback bind, rejects non-loopback Host authorities, and has no authentication; do not expose it through ingress. Production hosting and the remaining screens are deferred (ADR-0014). Tests run with `cd web && elm-test && node --test dev-server.test.mjs`.
+Open `http://127.0.0.1:8081/`. The development server proxies validated `GET /api/v1/sessions` list queries, `GET /api/v1/sessions/{task_id}`, and `GET /api/v1/tasks/{task_id}/logs`, plus a JSON `POST /api/v1/tasks` and exact bodyless `POST /api/v1/tasks/{task_id}/cancel` and `POST /api/v1/tasks/{task_id}/resume` requests that require a same-origin `Origin`, to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and serves the Elm bundle. It accepts only a loopback bind, rejects non-loopback Host authorities, and has no authentication; do not expose it through ingress. Production hosting and the remaining screens are deferred (ADR-0014). Tests run with `cd web && elm-test && node --test dev-server.test.mjs`.
 
 ## MCP adapter
 
