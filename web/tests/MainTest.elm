@@ -83,6 +83,20 @@ completedRunningAttempt =
     }
 
 
+cancelledAttemptDetail : Api.SessionDetail
+cancelledAttemptDetail =
+    { runningDetail
+        | session = { sampleSession | state = "cancelled" }
+        , attempts =
+            [ { attemptId = "attempt-one"
+              , state = "cancelled"
+              , startedAt = Just "2026-01-01T00:00:00Z"
+              , finishedAt = Just "2026-01-01T00:01:00Z"
+              }
+            ]
+    }
+
+
 resumeAcknowledgement : Api.ResumeTask
 resumeAcknowledgement =
     { taskId = "task-example"
@@ -329,7 +343,79 @@ suite =
                         ()
             ]
         , describe "resume"
-            [ test "does not offer resume for running or interrupted tasks" <|
+            [ test "preserves newer detail when a resume acknowledgement arrives late" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.ResumeTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmResume confirming
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-example") pending
+
+                        ( newerDetail, _ ) =
+                            Main.update (Main.GotSession 1 "task-example" (Ok resumedThree)) selected
+
+                        ( acknowledged, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Ok resumeAcknowledgement)) newerDetail
+                    in
+                    Expect.all
+                        [ \_ ->
+                            case acknowledged.status of
+                                Main.Loaded detail ->
+                                    Expect.equal ( "running", Just "attempt-three" )
+                                        ( detail.session.state, Api.currentAttempt detail |> Maybe.map .attemptId )
+
+                                _ ->
+                                    Expect.fail "the newer detail was lost"
+                        , \_ -> Expect.equal (Main.ResumeRequested "attempt-three") (Main.resumeStatusFor acknowledged "task-example")
+                        ]
+                        ()
+            , test "resets cancellation tracking when resume adds an attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirmingCancel, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( pendingCancel, _ ) =
+                            Main.update Main.ConfirmCancel confirmingCancel
+
+                        ( acknowledgedCancel, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Ok cancelAcknowledgement)) pendingCancel
+
+                        ( cancelled, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok cancelledAttemptDetail)) acknowledgedCancel
+
+                        ( confirmingResume, _ ) =
+                            Main.update Main.ResumeTask cancelled
+
+                        ( pendingResume, _ ) =
+                            Main.update Main.ConfirmResume confirmingResume
+
+                        ( acknowledgedResume, _ ) =
+                            Main.update
+                                (Main.GotResume 1 "task-example" (Ok { resumeAcknowledgement | attemptId = "attempt-two" }))
+                                pendingResume
+
+                        ( runningAgain, _ ) =
+                            Main.update (Main.GotRefresh 4 "task-example" (Ok resumedAttempt)) acknowledgedResume
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CancelRequested cancelled.cancelStatus
+                        , \_ -> Expect.equal Main.CancelIdle acknowledgedResume.cancelStatus
+                        , \_ -> Query.fromHtml (Main.view runningAgain) |> Query.has [ Selector.text "Cancel task" ]
+                        , \_ -> Query.fromHtml (Main.view runningAgain) |> Query.hasNot [ Selector.text "Cancellation accepted" ]
+                        ]
+                        ()
+            , test "does not offer resume for running or interrupted tasks" <|
                 \_ ->
                     let
                         running =

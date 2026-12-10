@@ -419,13 +419,32 @@ update msg model =
                             ( Loaded detail, Ok response ) ->
                                 if detail.session.taskId == taskId && response.taskId == taskId then
                                     let
+                                        attemptChanged =
+                                            response.attemptId /= baseline
+
                                         updated =
-                                            applyResumeResponse detail response
+                                            if currentAttemptId detail == Just baseline then
+                                                applyResumeResponse detail response
+
+                                            else
+                                                detail
                                     in
                                     startRefresh
                                         { updatedModel
                                             | status = Loaded updated
                                             , sessions = syncSummary updated model.sessions
+                                            , cancelStatus =
+                                                if attemptChanged then
+                                                    CancelIdle
+
+                                                else
+                                                    model.cancelStatus
+                                            , cancelRequest =
+                                                if attemptChanged then
+                                                    model.cancelRequest + 1
+
+                                                else
+                                                    model.cancelRequest
                                         }
                                         taskId
 

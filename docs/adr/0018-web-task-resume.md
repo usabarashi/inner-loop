@@ -53,10 +53,15 @@ repository, model, and resource selection plus a production hosting decision.
   resume submission before sending the request. Keep that guard for the task if
   the operator navigates away and back.
 - Treat `202` as an acknowledgement. Show the accepted attempt, then refetch the
-  task detail for the authoritative state. Release the guard only when the
-  detail shows the acknowledged attempt as current, or a later attempt. Then
-  apply normal eligibility: a running attempt cannot be resumed, while an
-  eligible terminal attempt requires a fresh confirmation.
+  task detail for the authoritative state. Apply the provisional queued state
+  only when the detail still shows the recorded predecessor; if it already shows
+  the acknowledged or a later attempt, preserve that newer detail. Release the
+  guard only when the detail shows the acknowledged attempt as current, or a
+  later attempt. Then apply normal eligibility: a running attempt cannot be
+  resumed, while an eligible terminal attempt requires a fresh confirmation.
+- When a successful resume adds an attempt, reset cancellation tracking for the
+  previous attempt and invalidate its pending cancellation token. Do not show an
+  old cancellation acknowledgement against the new attempt.
 - If the response is lost, malformed, or a 5xx response is returned, the POST may
   still have succeeded. Treat a 5xx response as unknown rather than definitive
   failure. Show `Resume outcome unknown` and offer only a read-only refresh, not
