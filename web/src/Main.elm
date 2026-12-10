@@ -252,7 +252,7 @@ update msg model =
         CancelTask ->
             case model.status of
                 Loaded detail ->
-                    if cancellable detail.session.state then
+                    if cancellable detail.session.state && cancellableAction model.cancelStatus then
                         ( { model | cancelStatus = CancelConfirming }, Cmd.none )
 
                     else
@@ -286,7 +286,12 @@ update msg model =
                     ( model, Cmd.none )
 
         DismissCancel ->
-            ( { model | cancelStatus = CancelIdle }, Cmd.none )
+            case model.cancelStatus of
+                CancelConfirming ->
+                    ( { model | cancelStatus = CancelIdle }, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
 
         GotCancel requestId taskId result ->
             if requestId /= model.cancelRequest then
@@ -326,7 +331,7 @@ update msg model =
         RefreshSession ->
             case model.status of
                 Loaded detail ->
-                    if model.refreshing then
+                    if model.refreshing || model.cancelStatus == CancelPending then
                         ( model, Cmd.none )
 
                     else
@@ -345,11 +350,27 @@ update msg model =
                         if detail.session.taskId == taskId then
                             case result of
                                 Ok refreshed ->
+                                    let
+                                        resetCancel =
+                                            currentAttemptId detail /= currentAttemptId refreshed
+                                    in
                                     ( { model
                                         | status = Loaded refreshed
                                         , refreshing = False
                                         , refreshError = Nothing
                                         , sessions = syncSummary refreshed model.sessions
+                                        , cancelStatus =
+                                            if resetCancel then
+                                                CancelIdle
+
+                                            else
+                                                model.cancelStatus
+                                        , cancelRequest =
+                                            if resetCancel then
+                                                model.cancelRequest + 1
+
+                                            else
+                                                model.cancelRequest
                                       }
                                     , Cmd.none
                                     )
@@ -397,9 +418,27 @@ loadSession model taskId =
     )
 
 
+currentAttemptId : Api.SessionDetail -> Maybe String
+currentAttemptId detail =
+    Maybe.map .attemptId (Api.currentAttempt detail)
+
+
 cancellable : String -> Bool
 cancellable state =
     state == "queued" || state == "starting" || state == "running"
+
+
+cancellableAction : CancelStatus -> Bool
+cancellableAction status =
+    case status of
+        CancelIdle ->
+            True
+
+        CancelFailed _ ->
+            True
+
+        _ ->
+            False
 
 
 mergeRows : List Api.SessionSummary -> List Api.SessionSummary -> List Api.SessionSummary
@@ -426,11 +465,11 @@ mergeRows current =
         (\row ->
             case Dict.get row.taskId byTask of
                 Just existing ->
-                    if isNewer existing.updatedAt row.updatedAt then
-                        existing
+                    if isNewer row.updatedAt existing.updatedAt then
+                        row
 
                     else
-                        row
+                        existing
 
                 Nothing ->
                     row
@@ -715,7 +754,7 @@ viewSession model detail =
             , button
                 [ class "secondary"
                 , onClick RefreshSession
-                , disabled model.refreshing
+                , disabled (model.refreshing || model.cancelStatus == CancelPending)
                 ]
                 [ text (if model.refreshing then "Refreshing..." else "Refresh") ]
             ]
@@ -756,6 +795,12 @@ viewCancel model detail =
         case model.cancelStatus of
             CancelRequested ->
                 p [ class "notice" ] [ text ("Cancellation accepted. Current state: " ++ detail.session.state) ]
+
+            CancelFailed error ->
+                div [ class "error", attributeRole "alert" ]
+                    [ strong [] [ text "Cannot cancel task" ]
+                    , p [] [ text (Api.errorMessage error) ]
+                    ]
 
             _ ->
                 text ""

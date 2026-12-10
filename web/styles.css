@@ -150,6 +150,7 @@ dd {
 .danger {
   border-color: #9b2c2c;
   background: #9b2c2c;
+  color: #fff;
 }
 
 .notice {

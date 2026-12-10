@@ -42,7 +42,9 @@ Add an explicit two-step cancel action to the existing detail screen.
   authoritative state.
 - Ignore cancellation acknowledgements and detail refreshes that do not match
   the selected task and their current request token. A refresh that started
-  before cancellation must not restore the old state.
+  before cancellation must not restore the old state. Block a new refresh while
+  cancellation is pending; keep displaying a cancellation failure even if a
+  later detail fetch shows a terminal state.
 - When a session-list response arrives, keep the selected detail's state and
   update time unless the list row has a strictly newer timestamp. The API
   encodes timestamps as UTC with a `Z` suffix and up to 12 fractional digits;
@@ -50,8 +52,9 @@ Add an explicit two-step cancel action to the existing detail screen.
   is not treated as newer.
 - Extend the development proxy only for that exact path. Reject query strings,
   other paths and methods, a non-loopback Host, and any `Origin` that is not
-  exactly the validated loopback origin. Do not forward `Origin` upstream and do
-  not forward a request body.
+  exactly the validated loopback origin. Reject a non-zero `Content-Length` or
+  any `Transfer-Encoding` before opening the upstream request. Do not forward
+  `Origin` upstream and do not forward a request body.
 - Keep creation, resume, additional instructions, log streaming, production
   hosting, and authentication out of this slice.
 

@@ -308,10 +308,52 @@ test("forwards only a same-origin cancellation request", async () => {
 
 test("rejects cancellation without a matching loopback Origin", async () => {
   const before = upstreamRequests.length;
-  for (const headers of [{}, { origin: "http://attacker.example" }, { origin: `http://localhost:${inspector.address().port}` }]) {
+  for (const headers of [
+    {},
+    { origin: "http://attacker.example" },
+    { origin: `http://localhost:${inspector.address().port}` },
+    { origin: `http://127.0.0.1:${inspector.address().port + 1}` },
+  ]) {
     const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/cancel`, { method: "POST", headers });
     assert.equal(response.status, 403);
   }
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects cancellation requests with a fixed-length body", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/cancel`, {
+    method: "POST",
+    headers: { origin: inspectorBase, "content-type": "text/plain" },
+    body: "unexpected",
+  });
+
+  assert.equal(response.status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects cancellation requests with a chunked body", async () => {
+  const before = upstreamRequests.length;
+  const status = await new Promise((resolve, reject) => {
+    const request = http.request(
+      {
+        host: "127.0.0.1",
+        port: inspector.address().port,
+        path: "/api/v1/tasks/task-ok/cancel",
+        method: "POST",
+        headers: { origin: inspectorBase, "transfer-encoding": "chunked" },
+      },
+      (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode));
+      },
+    );
+    request.on("error", reject);
+    request.write("unexpected");
+    request.end();
+  });
+
+  assert.equal(status, 400);
   assert.equal(upstreamRequests.length, before);
 });
 

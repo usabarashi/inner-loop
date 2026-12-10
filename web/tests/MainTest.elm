@@ -67,6 +67,33 @@ runningDetail =
     }
 
 
+completedRunningAttempt : Api.SessionDetail
+completedRunningAttempt =
+    { runningDetail
+        | session = { sampleSession | state = "succeeded" }
+        , attempts =
+            [ { attemptId = "attempt-one"
+              , state = "succeeded"
+              , startedAt = Just "2026-01-01T00:00:00Z"
+              , finishedAt = Just "2026-01-01T00:00:30Z"
+              }
+            ]
+    }
+
+
+resumedAttempt : Api.SessionDetail
+resumedAttempt =
+    { runningDetail
+        | attempts =
+            [ { attemptId = "attempt-two"
+              , state = "running"
+              , startedAt = Just "2026-01-01T00:02:00Z"
+              , finishedAt = Nothing
+              }
+            ]
+    }
+
+
 cancelAcknowledgement : Api.CancelTask
 cancelAcknowledgement =
     { taskId = "task-example"
@@ -244,6 +271,79 @@ suite =
                         , \_ -> Query.fromHtml (Main.view confirming) |> Query.has [ Selector.text "Keep running" ]
                         ]
                         ()
+            , test "ignores duplicate cancellation actions while a request is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( afterCancelAgain, _ ) =
+                            Main.update Main.CancelTask pending
+
+                        ( afterDismiss, _ ) =
+                            Main.update Main.DismissCancel pending
+
+                        ( afterRefresh, _ ) =
+                            Main.update Main.RefreshSession pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CancelPending afterCancelAgain.cancelStatus
+                        , \_ -> Expect.equal Main.CancelPending afterDismiss.cancelStatus
+                        , \_ -> Expect.equal False afterRefresh.refreshing
+                        , \_ -> Expect.equal pending.refreshRequest afterRefresh.refreshRequest
+                        ]
+                        ()
+            , test "resets cancellation tracking when a refresh finds a new attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( acknowledged, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Ok cancelAcknowledgement)) pending
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok resumedAttempt)) acknowledged
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CancelRequested acknowledged.cancelStatus
+                        , \_ -> Expect.equal Main.CancelIdle refreshed.cancelStatus
+                        , \_ -> Expect.equal (acknowledged.cancelRequest + 1) refreshed.cancelRequest
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.has [ Selector.text "Cancel task" ]
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Cancellation accepted" ]
+                        ]
+                        ()
+            , test "disables refresh while cancellation is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        stateRow =
+                            Query.fromHtml (Main.view pending)
+                                |> Query.find [ Selector.class "state-row" ]
+                    in
+                    stateRow
+                        |> Query.find [ Selector.tag "button" ]
+                        |> Query.has [ Selector.disabled True ]
             , test "applies a cancellation acknowledgement and refreshes the task" <|
                 \_ ->
                     let
@@ -260,7 +360,7 @@ suite =
                             Main.update (Main.GotCancel 1 "task-example" (Ok cancelAcknowledgement)) pending
 
                         ( completed, _ ) =
-                            Main.update (Main.GotRefresh 2 "task-example" (Ok sampleDetail)) acknowledged
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok completedRunningAttempt)) acknowledged
                     in
                     Expect.all
                         [ \_ -> Expect.equal Main.CancelPending pending.cancelStatus
@@ -276,6 +376,74 @@ suite =
                                     Expect.fail "the task detail was lost"
                         , \_ -> Query.fromHtml (Main.view acknowledged) |> Query.hasNot [ Selector.text "Confirm cancel" ]
                         , \_ -> Query.fromHtml (Main.view completed) |> Query.has [ Selector.text "Current state: succeeded" ]
+                        ]
+                        ()
+            , test "clears an invalidated refresh after a cancellation failure" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSession base
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask refreshing
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( failed, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Err Api.BackendUnavailable)) pending
+
+                        stateRow =
+                            Query.fromHtml (Main.view failed)
+                                |> Query.find [ Selector.class "state-row" ]
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False failed.refreshing
+                        , \_ -> Expect.equal (Main.CancelFailed Api.BackendUnavailable) failed.cancelStatus
+                        , \_ ->
+                            stateRow
+                                |> Query.find [ Selector.tag "button" ]
+                                |> Query.has [ Selector.disabled False ]
+                        ]
+                        ()
+            , test "does not let a pre-cancel refresh hide cancellation feedback" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSession base
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask refreshing
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( afterOldRefresh, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok sampleDetail)) pending
+
+                        ( failed, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Err Api.TaskNotCancellable)) afterOldRefresh
+
+                        ( afterTerminalRefresh, _ ) =
+                            Main.update (Main.GotRefresh 3 "task-example" (Ok completedRunningAttempt)) failed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CancelPending afterOldRefresh.cancelStatus
+                        , \_ ->
+                            case afterOldRefresh.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "running" detail.session.state
+
+                                _ ->
+                                    Expect.fail "the stale refresh changed the detail"
+                        , \_ -> Query.fromHtml (Main.view afterTerminalRefresh) |> Query.has [ Selector.text "Cannot cancel task" ]
+                        , \_ -> Query.fromHtml (Main.view afterTerminalRefresh) |> Query.hasNot [ Selector.text "Try again" ]
                         ]
                         ()
             , test "shows a non-cancellable response and allows a retry" <|
@@ -294,7 +462,7 @@ suite =
                             Main.update (Main.GotCancel 1 "task-example" (Err Api.TaskNotCancellable)) pending
 
                         ( refreshed, _ ) =
-                            Main.update (Main.GotRefresh 2 "task-example" (Ok sampleDetail)) failed
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok completedRunningAttempt)) failed
                     in
                     Expect.all
                         [ \_ -> Expect.equal (Main.CancelFailed Api.TaskNotCancellable) failed.cancelStatus
@@ -308,6 +476,8 @@ suite =
 
                                 _ ->
                                     Expect.fail "the conflict did not refetch the task"
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.has [ Selector.text "Cannot cancel task" ]
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Try again" ]
                         , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Cancel task" ]
                         ]
                         ()
@@ -378,6 +548,51 @@ suite =
                         , \_ -> Expect.equal (Main.CancelRequested) afterNew.cancelStatus
                         ]
                         ()
+            , test "keeps a cancelled detail and row when a pre-cancel list response arrives" <|
+                \_ ->
+                    let
+                        selected =
+                            { sampleSummary | taskId = "task-example", state = "running" }
+
+                        unselected =
+                            modelWith runningDetail
+
+                        base =
+                            { unselected | sessions = [ selected ] }
+
+                        ( listRefreshing, _ ) =
+                            Main.update Main.RefreshSessions base
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask listRefreshing
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( acknowledged, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Ok cancelAcknowledgement)) pending
+
+                        stalePage =
+                            samplePage [ selected ] Nothing
+
+                        ( afterStale, _ ) =
+                            Main.update (Main.GotSessions 1 False (Ok stalePage)) acknowledged
+
+                        ( afterRefreshError, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Err Api.BackendUnavailable)) afterStale
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [ "cancelling" ] (List.map .state afterStale.sessions)
+                        , \_ -> Expect.equal [ "cancelling" ] (List.map .state afterRefreshError.sessions)
+                        , \_ ->
+                            case afterRefreshError.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "cancelling" detail.session.state
+
+                                _ ->
+                                    Expect.fail "the detail changed after the refresh error"
+                        ]
+                        ()
             , test "keeps a newer A refresh pending after A to B to A" <|
                 \_ ->
                     let
@@ -406,7 +621,8 @@ suite =
                             Main.update (Main.GotRefresh 4 "task-example" (Ok sampleDetail)) afterOld
                     in
                     Expect.all
-                        [ \_ -> Expect.equal True afterOld.refreshing
+                        [ \_ -> Expect.equal secondRefresh afterOld
+                        , \_ -> Expect.equal True afterOld.refreshing
                         , \_ ->
                             case afterNew.status of
                                 Main.Loaded detail ->

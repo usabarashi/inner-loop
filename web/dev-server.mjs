@@ -93,6 +93,12 @@ function proxyApi(request, response, apiBase) {
       sendJson(response, 403, { error: { code: "invalid_origin", message: "cancellation requires a same-origin request" } });
       return;
     }
+    const contentLength = request.headers["content-length"];
+    if (request.headers["transfer-encoding"] !== undefined || (contentLength !== undefined && contentLength !== "0")) {
+      sendJson(response, 400, { error: { code: "invalid_request", message: "cancellation must not include a request body" } });
+      request.resume();
+      return;
+    }
     proxyCancel(request, response, apiBase, cancelMatch[1]);
     return;
   }
