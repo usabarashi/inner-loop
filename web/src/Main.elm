@@ -1,4 +1,4 @@
-module Main exposing (CancelStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), SessionsStatus(..), Status(..), init, main, nextLogsRequest, resumeStatusFor, update, view)
+module Main exposing (CancelStatus(..), CreateStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), SessionsStatus(..), Status(..), init, main, nextLogsRequest, confirmCreate, resumeStatusFor, update, view)
 
 import Api
 import Browser
@@ -37,6 +37,15 @@ type CancelStatus
     | CancelRequested
 
 
+type CreateStatus
+    = CreateIdle
+    | CreateReview
+    | CreatePending
+    | CreateFailed Api.Error
+    | CreateAccepted String
+    | CreateUnknown
+
+
 type ResumeStatus
     = ResumeIdle
     | ResumeConfirming
@@ -65,6 +74,11 @@ type alias Model =
     , resumeStatuses : Dict.Dict String ResumeStatus
     , resumeRequest : Int
     , resumeTokens : Dict.Dict String Int
+    , createPrompt : String
+    , createRepository : String
+    , createModel : String
+    , createStatus : CreateStatus
+    , createRequest : Int
     , refreshRequest : Int
     , refreshing : Bool
     , refreshError : Maybe Api.Error
@@ -73,6 +87,13 @@ type alias Model =
 
 type Msg
     = InputChanged String
+    | CreatePromptChanged String
+    | CreateRepositoryChanged String
+    | CreateModelChanged String
+    | ReviewCreate
+    | EditCreate
+    | ConfirmCreate
+    | GotCreate Int (Result Api.Error Api.AcceptedTask)
     | Load
     | GotSession Int String (Result Api.Error Api.SessionDetail)
     | RefreshSessions
@@ -113,6 +134,11 @@ init _ =
       , resumeStatuses = Dict.empty
       , resumeRequest = 0
       , resumeTokens = Dict.empty
+      , createPrompt = ""
+      , createRepository = ""
+      , createModel = ""
+      , createStatus = CreateIdle
+      , createRequest = 0
       , refreshRequest = 0
       , refreshing = False
       , refreshError = Nothing
@@ -126,6 +152,68 @@ update msg model =
     case msg of
         InputChanged value ->
             ( { model | input = value }, Cmd.none )
+
+        CreatePromptChanged value ->
+            updateCreateField { model | createPrompt = value }
+
+        CreateRepositoryChanged value ->
+            updateCreateField { model | createRepository = value }
+
+        CreateModelChanged value ->
+            updateCreateField { model | createModel = value }
+
+        ReviewCreate ->
+            if String.trim model.createPrompt == "" || String.length (String.trim model.createPrompt) > 131072 then
+                ( { model | createStatus = CreateFailed Api.InvalidTaskRequest }, Cmd.none )
+
+            else
+                ( { model | createStatus = CreateReview }, Cmd.none )
+
+        EditCreate ->
+            case model.createStatus of
+                CreateReview ->
+                    ( { model | createStatus = CreateIdle }, Cmd.none )
+
+                CreateFailed _ ->
+                    ( { model | createStatus = CreateIdle }, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        ConfirmCreate ->
+            let
+                ( updated, request ) =
+                    confirmCreate model
+            in
+            case request of
+                Nothing ->
+                    ( updated, Cmd.none )
+
+                Just taskRequest ->
+                    ( updated, Api.startTask taskRequest (GotCreate updated.createRequest) )
+
+        GotCreate requestId result ->
+            if requestId /= model.createRequest then
+                ( model, Cmd.none )
+
+            else
+                case result of
+                    Ok accepted ->
+                        loadSession
+                            { model
+                                | createStatus = CreateAccepted accepted.taskId
+                                , createPrompt = ""
+                                , createRepository = ""
+                                , createModel = ""
+                            }
+                            accepted.taskId
+
+                    Err error ->
+                        if ambiguousCreateError error then
+                            ( { model | createStatus = CreateUnknown }, Cmd.none )
+
+                        else
+                            ( { model | createStatus = CreateFailed error }, Cmd.none )
 
         Load ->
             let
@@ -915,7 +1003,8 @@ view model =
     main_ [ class "page" ]
         [ h1 [] [ text "inner-loop task inspector" ]
         , p [ class "lede" ]
-            [ text "View persisted tasks and explicitly request cancellation or resume. This page does not create tasks." ]
+            [ text "Create tasks, inspect persisted sessions, and explicitly request cancellation or resume." ]
+        , viewCreate model
         , viewSessions model
         , section [ class "lookup" ]
             [ label [ for "task-id" ] [ text "Task ID" ]
@@ -938,6 +1027,186 @@ view model =
                 ]
             ]
         , viewStatus model
+        ]
+
+
+confirmCreate : Model -> ( Model, Maybe Api.TaskRequest )
+confirmCreate model =
+    case model.createStatus of
+        CreateReview ->
+            let
+                prompt =
+                    String.trim model.createPrompt
+            in
+            if prompt == "" || String.length prompt > 131072 then
+                ( { model | createStatus = CreateFailed Api.InvalidTaskRequest }, Nothing )
+
+            else
+                let
+                    requestId =
+                        model.createRequest + 1
+                in
+                ( { model
+                    | createStatus = CreatePending
+                    , createRequest = requestId
+                  }
+                , Just
+                    { prompt = prompt
+                    , repository = optionalText model.createRepository
+                    , model = optionalText model.createModel
+                    }
+                )
+
+        _ ->
+            ( model, Nothing )
+
+
+updateCreateField : Model -> ( Model, Cmd Msg )
+updateCreateField model =
+    let
+        nextStatus =
+            case model.createStatus of
+                CreatePending ->
+                    CreatePending
+
+                CreateUnknown ->
+                    CreateUnknown
+
+                _ ->
+                    CreateIdle
+    in
+    ( { model | createStatus = nextStatus }, Cmd.none )
+
+
+ambiguousCreateError : Api.Error -> Bool
+ambiguousCreateError error =
+    case error of
+        Api.BackendUnavailable ->
+            True
+
+        Api.InvalidResponse ->
+            True
+
+        Api.BackendError status ->
+            status >= 500
+
+        _ ->
+            False
+
+
+optionalText : String -> Maybe String
+optionalText value =
+    let
+        trimmed =
+            String.trim value
+    in
+    if trimmed == "" then
+        Nothing
+
+    else
+        Just trimmed
+
+
+viewCreate : Model -> Html Msg
+viewCreate model =
+    section [ class "create" ]
+        [ h2 [] [ text "Create task" ]
+        , case model.createStatus of
+            CreateAccepted taskId ->
+                div [ class "notice" ]
+                    [ text ("Task accepted: " ++ taskId)
+                    , button [ class "secondary", onClick (SelectSession taskId) ] [ text "Load task" ]
+                    ]
+
+            CreateUnknown ->
+                div [ class "error", attributeRole "alert" ]
+                    [ strong [] [ text "Task acceptance unknown" ]
+                    , p [] [ text "The request may have succeeded. Check the session list; do not resend it automatically." ]
+                    , button [ class "secondary", onClick RefreshSessions ] [ text "Refresh sessions" ]
+                    ]
+
+            _ ->
+                text ""
+        , case model.createStatus of
+            CreateReview ->
+                viewCreateReview model
+
+            CreatePending ->
+                p [ class "hint" ] [ text "Creating task..." ]
+
+            CreateUnknown ->
+                text ""
+
+            _ ->
+                viewCreateForm model
+        ]
+
+
+viewCreateForm : Model -> Html Msg
+viewCreateForm model =
+    div []
+        [ label [ for "create-prompt" ] [ text "Prompt" ]
+        , textarea
+            [ id "create-prompt"
+            , rows 5
+            , value model.createPrompt
+            , onInput CreatePromptChanged
+            , placeholder "Describe the task"
+            ]
+            []
+        , label [ for "create-repository" ] [ text "Repository (allowlist ID; optional)" ]
+        , input
+            [ id "create-repository"
+            , type_ "text"
+            , value model.createRepository
+            , onInput CreateRepositoryChanged
+            , placeholder "server default"
+            ]
+            []
+        , label [ for "create-model" ] [ text "Model (optional)" ]
+        , input
+            [ id "create-model"
+            , type_ "text"
+            , value model.createModel
+            , onInput CreateModelChanged
+            , placeholder "server default"
+            ]
+            []
+        , p [ class "hint" ] [ text "Resources: server defaults." ]
+        , case model.createStatus of
+            CreateFailed error ->
+                div [ class "error", attributeRole "alert" ]
+                    [ strong [] [ text "Cannot create task" ]
+                    , p [] [ text (Api.errorMessage error) ]
+                    ]
+
+            _ ->
+                text ""
+        , div [ class "actions" ]
+            [ button [ onClick ReviewCreate ] [ text "Review task" ]
+            , case model.createStatus of
+                CreateFailed _ ->
+                    button [ class "secondary", onClick EditCreate ] [ text "Edit task" ]
+
+                _ ->
+                    text ""
+            ]
+        ]
+
+
+viewCreateReview : Model -> Html Msg
+viewCreateReview model =
+    div []
+        [ Html.node "dl" []
+            [ definitionPreformatted "Prompt" (String.trim model.createPrompt)
+            , definition "Repository" (Maybe.withDefault "server default" (optionalText model.createRepository))
+            , definition "Model" (Maybe.withDefault "server default" (optionalText model.createModel))
+            , definition "Resources" "server default"
+            ]
+        , div [ class "actions" ]
+            [ button [ onClick ConfirmCreate ] [ text "Create task" ]
+            , button [ class "secondary", onClick EditCreate ] [ text "Edit task" ]
+            ]
         ]
 
 
@@ -1336,6 +1605,14 @@ definition term value =
     div [ class "definition" ]
         [ Html.node "dt" [] [ text term ]
         , Html.node "dd" [] [ text value ]
+        ]
+
+
+definitionPreformatted : String -> String -> Html Msg
+definitionPreformatted term value =
+    div [ class "definition" ]
+        [ Html.node "dt" [] [ text term ]
+        , Html.node "dd" [ class "preformatted" ] [ text value ]
         ]
 
 

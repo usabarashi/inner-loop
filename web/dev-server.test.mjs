@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import { after, before, test } from "node:test";
 import { apiConnectionHostname, createInspectorServer, readConfig } from "./dev-server.mjs";
 
@@ -31,6 +32,25 @@ before(async () => {
   await new Promise((resolve) => redirectTarget.listen(0, "127.0.0.1", resolve));
 
   upstream = http.createServer((request, response) => {
+    if (request.method === "POST" && request.url === "/v1/tasks") {
+      const chunks = [];
+      request.on("data", (chunk) => chunks.push(chunk));
+      request.on("end", () => {
+        upstreamRequests.push({
+          method: request.method,
+          url: request.url,
+          host: request.headers.host,
+          contentLength: request.headers["content-length"],
+          contentType: request.headers["content-type"],
+          client: request.headers["x-inner-loop-client"],
+          origin: request.headers.origin,
+          body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+        });
+        response.writeHead(202, { "content-type": "application/json" });
+        response.end(JSON.stringify({ task_id: "task-new" }));
+      });
+      return;
+    }
     upstreamRequests.push({
       method: request.method,
       url: request.url,
@@ -391,6 +411,233 @@ test("rejects cancellation paths with queries or other methods", async () => {
   assert.equal(queried.status, 405);
   const getCancel = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/cancel`);
   assert.equal(getCancel.status, 404);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("bounds an unresponsive task creation upstream with an absolute deadline", async () => {
+  const silent = http.createServer((request) => {
+    request.resume();
+  });
+  await new Promise((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  const isolated = createInspectorServer({
+    apiBase: new URL(`http://127.0.0.1:${silent.address().port}`),
+    createTimeoutMillis: 25,
+  });
+  await new Promise((resolve) => isolated.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${isolated.address().port}`;
+  try {
+    const started = Date.now();
+    const response = await fetch(`${base}/api/v1/tasks`, {
+      method: "POST",
+      headers: { origin: base, "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "do work" }),
+    });
+    assert.equal(response.status, 502);
+    assert.ok(Date.now() - started < 1000);
+  } finally {
+    await new Promise((resolve) => isolated.close(resolve));
+    await new Promise((resolve) => silent.close(resolve));
+  }
+});
+
+test("forwards only a same-origin JSON task creation request", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks`, {
+    method: "POST",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "do work", repository: "demo" }),
+  });
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { task_id: "task-new" });
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.deepEqual(upstreamRequests[before], {
+    method: "POST",
+    url: "/v1/tasks",
+    host: `127.0.0.1:${upstream.address().port}`,
+    contentLength: "40",
+    contentType: "application/json",
+    client: "web-dev",
+    origin: undefined,
+    body: { prompt: "do work", repository: "demo" },
+  });
+});
+
+test("forwards the byte length of a multibyte task prompt", async () => {
+  const before = upstreamRequests.length;
+  const payload = { prompt: "日本語" };
+  const response = await fetch(`${inspectorBase}/api/v1/tasks`, {
+    method: "POST",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  assert.equal(response.status, 202);
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.equal(upstreamRequests[before].contentLength, String(Buffer.byteLength(JSON.stringify(payload))));
+  assert.deepEqual(upstreamRequests[before].body, payload);
+});
+
+test("rejects task creation without a matching loopback Origin", async () => {
+  const before = upstreamRequests.length;
+  for (const headers of [
+    { "content-type": "application/json" },
+    { origin: "http://attacker.example", "content-type": "application/json" },
+    { origin: `http://localhost:${inspector.address().port}`, "content-type": "application/json" },
+    { origin: `http://127.0.0.1:${inspector.address().port + 1}`, "content-type": "application/json" },
+  ]) {
+    const response = await fetch(`${inspectorBase}/api/v1/tasks`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ prompt: "do work" }),
+    });
+    assert.equal(response.status, 403);
+  }
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects task creation with the wrong content type", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks`, {
+    method: "POST",
+    headers: { origin: inspectorBase, "content-type": "text/plain" },
+    body: JSON.stringify({ prompt: "do work" }),
+  });
+
+  assert.equal(response.status, 415);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects task creation without a body", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks`, {
+    method: "POST",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+  });
+
+  assert.equal(response.status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects malformed task creation JSON", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks`, {
+    method: "POST",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body: "{not json",
+  });
+
+  assert.equal(response.status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects an oversized task creation body", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks`, {
+    method: "POST",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "x".repeat(256 * 1024) }),
+  });
+
+  assert.equal(response.status, 413);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects a truncated task creation body without contacting upstream", async () => {
+  const before = upstreamRequests.length;
+  const response = await new Promise((resolve) => {
+    const socket = net.connect(inspector.address().port, "127.0.0.1", () => {
+      socket.write(
+        `POST /api/v1/tasks HTTP/1.1\r\nHost: 127.0.0.1:${inspector.address().port}\r\nOrigin: ${inspectorBase}\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{"prompt":`,
+      );
+      socket.end();
+    });
+    let data = "";
+    socket.on("data", (chunk) => {
+      data += chunk.toString();
+    });
+    socket.on("error", () => {});
+    socket.on("close", () => {
+      const match = /^HTTP\/1\.1 (\d+)/.exec(data);
+      resolve(match === null ? 0 : Number(match[1]));
+    });
+  });
+
+  assert.equal(response, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects malformed UTF-8 task creation JSON", async () => {
+  const before = upstreamRequests.length;
+  const body = Buffer.concat([
+    Buffer.from('{"prompt":"'),
+    Buffer.from([0xff]),
+    Buffer.from('"}'),
+  ]);
+  const status = await new Promise((resolve, reject) => {
+    const request = http.request(
+      {
+        host: "127.0.0.1",
+        port: inspector.address().port,
+        path: "/api/v1/tasks",
+        method: "POST",
+        headers: {
+          origin: inspectorBase,
+          "content-type": "application/json",
+          "content-length": String(body.length),
+        },
+      },
+      (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode));
+      },
+    );
+    request.on("error", reject);
+    request.end(body);
+  });
+
+  assert.equal(status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects chunked task creation", async () => {
+  const before = upstreamRequests.length;
+  const status = await new Promise((resolve, reject) => {
+    const request = http.request(
+      {
+        host: "127.0.0.1",
+        port: inspector.address().port,
+        path: "/api/v1/tasks",
+        method: "POST",
+        headers: {
+          origin: inspectorBase,
+          "content-type": "application/json",
+          "transfer-encoding": "chunked",
+        },
+      },
+      (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode));
+      },
+    );
+    request.on("error", reject);
+    request.write(JSON.stringify({ prompt: "do work" }));
+    request.end();
+  });
+
+  assert.equal(status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects task creation paths with queries", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks?force=1`, {
+    method: "POST",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "do work" }),
+  });
+
+  assert.equal(response.status, 405);
   assert.equal(upstreamRequests.length, before);
 });
 

@@ -11,6 +11,8 @@ const sessionRoute = /^\/api\/v1\/sessions\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})$
 const taskLogsRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/logs$/;
 const taskCancelRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/cancel$/;
 const taskResumeRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/resume$/;
+const taskCreatePath = "/api/v1/tasks";
+const maxCreateBodyBytes = 256 * 1024;
 
 const mimeTypes = new Map([
   [".css", "text/css; charset=utf-8"],
@@ -18,14 +20,14 @@ const mimeTypes = new Map([
   [".js", "text/javascript; charset=utf-8"],
 ]);
 
-export function createInspectorServer({ apiBase, root = webRoot }) {
+export function createInspectorServer({ apiBase, root = webRoot, createTimeoutMillis = 190000 }) {
   return http.createServer((request, response) => {
     if (!isLoopbackAuthority(request.headers.host, request.socket.localPort)) {
       sendJson(response, 400, { error: { code: "invalid_host", message: "invalid Host header" } });
       return;
     }
     if (request.url?.startsWith("/api/")) {
-      proxyApi(request, response, apiBase);
+      proxyApi(request, response, apiBase, createTimeoutMillis);
     } else {
       serveStatic(request, response, root);
     }
@@ -79,8 +81,12 @@ function serveStatic(request, response, root) {
   }
 }
 
-function proxyApi(request, response, apiBase) {
+function proxyApi(request, response, apiBase, createTimeoutMillis) {
   if (request.method === "POST") {
+    if (request.url === taskCreatePath) {
+      proxyCreate(request, response, apiBase, createTimeoutMillis);
+      return;
+    }
     const cancelMatch = taskCancelRoute.exec(request.url);
     const resumeMatch = taskResumeRoute.exec(request.url);
     if (cancelMatch === null && resumeMatch === null) {
@@ -167,6 +173,115 @@ function isSameOrigin(request) {
   const origin = request.headers.origin;
   const host = request.headers.host;
   return typeof origin === "string" && typeof host === "string" && origin === `http://${host.toLowerCase()}`;
+}
+
+function proxyCreate(request, response, apiBase, createTimeoutMillis) {
+  if (!isSameOrigin(request)) {
+    sendJson(response, 403, { error: { code: "invalid_origin", message: "the request requires a same-origin Origin" } });
+    request.resume();
+    return;
+  }
+  const contentType = request.headers["content-type"];
+  if (typeof contentType !== "string" || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(contentType)) {
+    sendJson(response, 415, { error: { code: "invalid_content_type", message: "task creation requires application/json" } });
+    request.resume();
+    return;
+  }
+  const contentLength = request.headers["content-length"];
+  if (request.headers["transfer-encoding"] !== undefined || contentLength === undefined || !/^[1-9][0-9]*$/.test(contentLength)) {
+    sendJson(response, 400, { error: { code: "invalid_request", message: "task creation requires a declared JSON body" } });
+    request.resume();
+    return;
+  }
+  if (Number(contentLength) > maxCreateBodyBytes) {
+    sendJson(response, 413, { error: { code: "body_too_large", message: "task creation body is too large" } });
+    request.resume();
+    return;
+  }
+
+  const chunks = [];
+  let received = 0;
+  let settled = false;
+  const reject = (status, code, message) => {
+    if (settled) return;
+    settled = true;
+    sendJson(response, status, { error: { code, message } });
+    request.resume();
+  };
+
+  request.on("data", (chunk) => {
+    if (settled) return;
+    received += chunk.length;
+    if (received > maxCreateBodyBytes) {
+      reject(413, "body_too_large", "task creation body is too large");
+      return;
+    }
+    chunks.push(chunk);
+  });
+  request.on("aborted", () => {
+    reject(400, "invalid_request", "the task creation request was incomplete");
+  });
+  request.on("error", () => {
+    reject(400, "invalid_request", "the task creation request was incomplete");
+  });
+  request.on("end", () => {
+    if (settled) return;
+    const body = Buffer.concat(chunks);
+    if (body.length === 0 || body.length !== Number(contentLength)) {
+      reject(400, "invalid_request", "the task creation request was incomplete");
+      return;
+    }
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+      JSON.parse(text);
+    } catch {
+      reject(400, "invalid_request", "task creation requires valid UTF-8 JSON");
+      return;
+    }
+    settled = true;
+    const upstream = http.request(
+      {
+        protocol: apiBase.protocol,
+        hostname: apiConnectionHostname(apiBase),
+        port: apiBase.port,
+        method: "POST",
+        path: "/v1/tasks",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          host: apiBase.host,
+          "content-length": String(body.length),
+          "x-inner-loop-client": "web-dev",
+        },
+      },
+      (upstreamResponse) => {
+        response.writeHead(upstreamResponse.statusCode ?? 502, {
+          "content-type": upstreamResponse.headers["content-type"] ?? "application/json",
+          "cache-control": "no-store",
+        });
+        upstreamResponse.pipe(response);
+        upstreamResponse.on("end", () => clearTimeout(deadline));
+        upstreamResponse.on("close", () => {
+          clearTimeout(deadline);
+          if (!upstreamResponse.complete) response.destroy();
+        });
+      },
+    );
+
+    const deadline = setTimeout(() => {
+      upstream.destroy(new Error("task creation deadline exceeded"));
+    }, createTimeoutMillis);
+    upstream.on("error", () => {
+      clearTimeout(deadline);
+      if (!response.headersSent) {
+        response.writeHead(502, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({ error: { code: "backend_unavailable", message: "the API is unavailable" } }));
+      } else {
+        response.destroy();
+      }
+    });
+    upstream.end(body);
+  });
 }
 
 function proxyTaskAction(request, response, apiBase, taskId, action, extraHeaders = {}) {

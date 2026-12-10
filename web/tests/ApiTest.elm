@@ -1,10 +1,11 @@
-module ApiTest exposing (cancelSuite, errorSuite, logsSuite, resumeSuite, sessionsSuite, suite, taskIdSuite)
+module ApiTest exposing (cancelSuite, createSuite, errorSuite, logsSuite, resumeSuite, sessionsSuite, suite, taskIdSuite)
 
 import Api
 import Dict
 import Expect
 import Http
 import Json.Decode as Decode
+import Json.Encode as Encode
 import Test exposing (Test, describe, test)
 
 
@@ -265,6 +266,42 @@ resumeSuite =
         ]
 
 
+acceptedTaskFixture : String
+acceptedTaskFixture =
+    """
+    { "task_id": "task-new" }
+    """
+
+
+createSuite : Test
+createSuite =
+    describe "task creation"
+        [ test "decodes the accepted task ID" <|
+            \_ ->
+                Decode.decodeString Api.decodeAcceptedTask acceptedTaskFixture
+                    |> Expect.equal (Ok { taskId = "task-new" })
+        , test "omits blank optional fields from the request" <|
+            \_ ->
+                Api.encodeTaskRequest { prompt = "do work", repository = Nothing, model = Nothing }
+                    |> Encode.encode 0
+                    |> Expect.equal "{\"prompt\":\"do work\"}"
+        , test "maps a 500 to a backend error" <|
+            \_ ->
+                Api.handleStartTaskResponse (Http.BadStatus_ (metadata 500) "{\"error\":{\"code\":\"invalid_request\"}}")
+                    |> Expect.equal (Err (Api.BackendError 500))
+        , test "maps a client timeout to an unavailable backend" <|
+            \_ ->
+                Api.handleStartTaskResponse Http.Timeout_
+                    |> isBackendUnavailable
+                    |> Expect.equal True
+        , test "maps a 400 to an invalid task request" <|
+            \_ ->
+                Api.handleStartTaskResponse (Http.BadStatus_ (metadata 400) "{}")
+                    |> isInvalidTaskRequest
+                    |> Expect.equal True
+        ]
+
+
 taskIdSuite : Test
 taskIdSuite =
     describe "task ID validation"
@@ -294,6 +331,16 @@ metadata statusCode =
     , statusText = ""
     , headers = Dict.empty
     }
+
+
+isInvalidTaskRequest : Result Api.Error a -> Bool
+isInvalidTaskRequest result =
+    case result of
+        Err Api.InvalidTaskRequest ->
+            True
+
+        _ ->
+            False
 
 
 isTaskNotFound : Result Api.Error a -> Bool

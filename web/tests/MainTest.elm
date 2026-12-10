@@ -175,10 +175,33 @@ modelWith detail =
     , resumeStatuses = Dict.empty
     , resumeRequest = 0
     , resumeTokens = Dict.empty
+    , createPrompt = ""
+    , createRepository = ""
+    , createModel = ""
+    , createStatus = Main.CreateIdle
+    , createRequest = 0
     , refreshRequest = 0
     , refreshing = False
     , refreshError = Nothing
     }
+
+
+modelForCreate : String -> Main.Model
+modelForCreate prompt =
+    let
+        base =
+            modelWith sampleDetail
+    in
+    { base | createPrompt = prompt }
+
+
+modelForCreateWithModel : String -> String -> Main.Model
+modelForCreateWithModel prompt model =
+    let
+        base =
+            modelForCreate prompt
+    in
+    { base | createModel = model }
 
 
 sampleSummary : Api.SessionSummary
@@ -339,6 +362,261 @@ suite =
                                     [ Selector.text
                                         "This interface cannot send additional instructions: ADR-0002 does not define an endpoint."
                                     ]
+                        ]
+                        ()
+            ]
+        , describe "task creation"
+            [ test "rejects an empty prompt before review" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( failed, _ ) =
+                            Main.update Main.ReviewCreate base
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.CreateFailed Api.InvalidTaskRequest) failed.createStatus
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "Cannot create task" ]
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "The task request was rejected. Check the prompt, repository, and model." ]
+                        ]
+                        ()
+            , test "uses server defaults instead of resource inputs" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.has [ Selector.text "Resources: server defaults." ]
+                        , \_ -> page |> Query.hasNot [ Selector.id "create-cpu" ]
+                        ]
+                        ()
+            , test "reviews the payload with server defaults for blanks" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreateWithModel "do work" "demo/model"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate base
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CreateReview reviewing.createStatus
+                        , \_ -> Query.fromHtml (Main.view reviewing) |> Query.has [ Selector.text "do work" ]
+                        , \_ -> Query.fromHtml (Main.view reviewing) |> Query.has [ Selector.text "server default" ]
+                        , \_ -> Query.fromHtml (Main.view reviewing) |> Query.has [ Selector.text "demo/model" ]
+                        , \_ -> Query.fromHtml (Main.view reviewing) |> Query.has [ Selector.class "preformatted" ]
+                        , \_ -> Query.fromHtml (Main.view reviewing) |> Query.has [ Selector.text "Create task" ]
+                        , \_ -> Query.fromHtml (Main.view reviewing) |> Query.hasNot [ Selector.text "Review task" ]
+                        ]
+                        ()
+            , test "editing returns to the form instead of the stale review" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate base
+
+                        ( editing, _ ) =
+                            Main.update (Main.CreatePromptChanged "new work") reviewing
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CreateIdle editing.createStatus
+                        , \_ -> Expect.equal "new work" editing.createPrompt
+                        , \_ -> Query.fromHtml (Main.view editing) |> Query.has [ Selector.text "Review task" ]
+                        ]
+                        ()
+            , test "only a reviewed form produces a creation request" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate base
+
+                        ( pending, reviewedRequest ) =
+                            Main.confirmCreate reviewing
+
+                        ( _, pendingRequest ) =
+                            Main.confirmCreate pending
+
+                        ( _, idleRequest ) =
+                            Main.confirmCreate base
+
+                        ( unknown, _ ) =
+                            Main.update (Main.GotCreate 1 (Err Api.BackendUnavailable)) pending
+
+                        ( _, unknownRequest ) =
+                            Main.confirmCreate unknown
+
+                        ( accepted, _ ) =
+                            Main.update (Main.GotCreate 1 (Ok { taskId = "task-new" })) pending
+
+                        ( _, acceptedRequest ) =
+                            Main.confirmCreate accepted
+                    in
+                    Expect.all
+                        [ \_ ->
+                            Expect.equal
+                                (Just { prompt = "do work", repository = Nothing, model = Nothing })
+                                reviewedRequest
+                        , \_ -> Expect.equal (base.createRequest + 1) pending.createRequest
+                        , \_ -> Expect.equal Nothing pendingRequest
+                        , \_ -> Expect.equal Nothing idleRequest
+                        , \_ -> Expect.equal Nothing unknownRequest
+                        , \_ -> Expect.equal Nothing acceptedRequest
+                        ]
+                        ()
+            , test "does not submit twice while creation is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCreate reviewing
+
+                        ( afterAgain, _ ) =
+                            Main.update Main.ConfirmCreate pending
+
+                        ( stale, _ ) =
+                            Main.update (Main.GotCreate 0 (Ok { taskId = "task-other" })) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CreatePending pending.createStatus
+                        , \_ -> Expect.equal pending.createRequest afterAgain.createRequest
+                        , \_ -> Expect.equal pending.createRequest stale.createRequest
+                        , \_ -> Query.fromHtml (Main.view pending) |> Query.has [ Selector.text "Creating task..." ]
+                        , \_ -> Query.fromHtml (Main.view pending) |> Query.hasNot [ Selector.text "Review task" ]
+                        ]
+                        ()
+            , test "accepts the task ID and starts loading its detail" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCreate reviewing
+
+                        ( accepted, _ ) =
+                            Main.update (Main.GotCreate 1 (Ok { taskId = "task-new" })) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.CreateAccepted "task-new") accepted.createStatus
+                        , \_ ->
+                            case accepted.status of
+                                Main.Loading "task-new" _ ->
+                                    Expect.pass
+
+                                _ ->
+                                    Expect.fail "the accepted task was not loaded"
+                        , \_ -> Query.fromHtml (Main.view accepted) |> Query.has [ Selector.text "Task accepted: task-new" ]
+                        ]
+                        ()
+            , test "keeps the accepted task when its detail load fails" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCreate reviewing
+
+                        ( accepted, _ ) =
+                            Main.update (Main.GotCreate 1 (Ok { taskId = "task-new" })) pending
+
+                        ( detailFailed, _ ) =
+                            Main.update (Main.GotSession 1 "task-new" (Err Api.TaskNotFound)) accepted
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.CreateAccepted "task-new") detailFailed.createStatus
+                        , \_ -> Expect.equal pending.createRequest detailFailed.createRequest
+                        , \_ -> Query.fromHtml (Main.view detailFailed) |> Query.has [ Selector.text "Task accepted: task-new" ]
+                        , \_ -> Query.fromHtml (Main.view detailFailed) |> Query.has [ Selector.text "Cannot load task" ]
+                        , \_ -> Query.fromHtml (Main.view detailFailed) |> Query.has [ Selector.text "Load task" ]
+                        ]
+                        ()
+            , test "marks a lost creation response as unknown without retrying" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCreate reviewing
+
+                        ( unknown, _ ) =
+                            Main.update (Main.GotCreate 1 (Err Api.BackendUnavailable)) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CreateUnknown unknown.createStatus
+                        , \_ -> Expect.equal pending.createRequest unknown.createRequest
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Task acceptance unknown" ]
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.hasNot [ Selector.text "Review task" ]
+                        , \_ -> Expect.equal unknown.createRequest (Tuple.first (Main.update Main.ConfirmCreate unknown)).createRequest
+                        , \_ -> Expect.equal Main.CreateUnknown (Tuple.first (Main.update Main.ConfirmCreate unknown)).createStatus
+                        ]
+                        ()
+            , test "treats a 5xx creation response as unknown" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCreate reviewing
+
+                        ( unknown, _ ) =
+                            Main.update (Main.GotCreate 1 (Err (Api.BackendError 500))) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CreateUnknown unknown.createStatus
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Task acceptance unknown" ]
+                        ]
+                        ()
+            , test "shows a validation failure and allows editing" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCreate reviewing
+
+                        ( failed, _ ) =
+                            Main.update (Main.GotCreate 1 (Err Api.InvalidTaskRequest)) pending
+
+                        ( editing, _ ) =
+                            Main.update Main.EditCreate failed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.CreateFailed Api.InvalidTaskRequest) failed.createStatus
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "Cannot create task" ]
+                        , \_ -> Expect.equal Main.CreateIdle editing.createStatus
+                        , \_ -> Query.fromHtml (Main.view editing) |> Query.has [ Selector.text "Review task" ]
                         ]
                         ()
             ]
