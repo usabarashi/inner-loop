@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import { after, before, test } from "node:test";
 import { apiConnectionHostname, createInspectorServer, readConfig } from "./dev-server.mjs";
 
@@ -518,32 +519,25 @@ test("rejects an oversized task creation body", async () => {
 
 test("rejects a truncated task creation body without contacting upstream", async () => {
   const before = upstreamRequests.length;
-  await new Promise((resolve) => {
-    const request = http.request(
-      {
-        host: "127.0.0.1",
-        port: inspector.address().port,
-        path: "/api/v1/tasks",
-        method: "POST",
-        headers: {
-          origin: inspectorBase,
-          "content-type": "application/json",
-          "content-length": "100",
-        },
-      },
-      (response) => {
-        response.resume();
-        response.on("end", resolve);
-      },
-    );
-    request.on("error", resolve);
-    request.write('{"prompt":');
-    setTimeout(() => {
-      request.destroy();
-      resolve();
-    }, 20);
+  const response = await new Promise((resolve) => {
+    const socket = net.connect(inspector.address().port, "127.0.0.1", () => {
+      socket.write(
+        `POST /api/v1/tasks HTTP/1.1\r\nHost: 127.0.0.1:${inspector.address().port}\r\nOrigin: ${inspectorBase}\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{"prompt":`,
+      );
+      socket.end();
+    });
+    let data = "";
+    socket.on("data", (chunk) => {
+      data += chunk.toString();
+    });
+    socket.on("error", () => {});
+    socket.on("close", () => {
+      const match = /^HTTP\/1\.1 (\d+)/.exec(data);
+      resolve(match === null ? 0 : Number(match[1]));
+    });
   });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  assert.equal(response, 400);
   assert.equal(upstreamRequests.length, before);
 });
 

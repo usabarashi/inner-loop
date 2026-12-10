@@ -428,6 +428,48 @@ suite =
                         , \_ -> Query.fromHtml (Main.view editing) |> Query.has [ Selector.text "Review task" ]
                         ]
                         ()
+            , test "only a reviewed form produces a creation request" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate base
+
+                        ( pending, reviewedRequest ) =
+                            Main.confirmCreate reviewing
+
+                        ( _, pendingRequest ) =
+                            Main.confirmCreate pending
+
+                        ( _, idleRequest ) =
+                            Main.confirmCreate base
+
+                        ( unknown, _ ) =
+                            Main.update (Main.GotCreate 1 (Err Api.BackendUnavailable)) pending
+
+                        ( _, unknownRequest ) =
+                            Main.confirmCreate unknown
+
+                        ( accepted, _ ) =
+                            Main.update (Main.GotCreate 1 (Ok { taskId = "task-new" })) pending
+
+                        ( _, acceptedRequest ) =
+                            Main.confirmCreate accepted
+                    in
+                    Expect.all
+                        [ \_ ->
+                            Expect.equal
+                                (Just { prompt = "do work", repository = Nothing, model = Nothing })
+                                reviewedRequest
+                        , \_ -> Expect.equal (base.createRequest + 1) pending.createRequest
+                        , \_ -> Expect.equal Nothing pendingRequest
+                        , \_ -> Expect.equal Nothing idleRequest
+                        , \_ -> Expect.equal Nothing unknownRequest
+                        , \_ -> Expect.equal Nothing acceptedRequest
+                        ]
+                        ()
             , test "does not submit twice while creation is pending" <|
                 \_ ->
                     let

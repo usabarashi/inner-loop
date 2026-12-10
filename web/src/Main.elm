@@ -1,4 +1,4 @@
-module Main exposing (CancelStatus(..), CreateStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), SessionsStatus(..), Status(..), init, main, nextLogsRequest, resumeStatusFor, update, view)
+module Main exposing (CancelStatus(..), CreateStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), SessionsStatus(..), Status(..), init, main, nextLogsRequest, confirmCreate, resumeStatusFor, update, view)
 
 import Api
 import Browser
@@ -181,33 +181,16 @@ update msg model =
                     ( model, Cmd.none )
 
         ConfirmCreate ->
-            case model.createStatus of
-                CreateReview ->
-                    let
-                        prompt =
-                            String.trim model.createPrompt
+            let
+                ( updated, request ) =
+                    confirmCreate model
+            in
+            case request of
+                Nothing ->
+                    ( updated, Cmd.none )
 
-                        requestId =
-                            model.createRequest + 1
-                    in
-                    if prompt == "" || String.length prompt > 131072 then
-                        ( { model | createStatus = CreateFailed Api.InvalidTaskRequest }, Cmd.none )
-
-                    else
-                        ( { model
-                            | createStatus = CreatePending
-                            , createRequest = requestId
-                          }
-                        , Api.startTask
-                            { prompt = prompt
-                            , repository = optionalText model.createRepository
-                            , model = optionalText model.createModel
-                            }
-                            (GotCreate requestId)
-                        )
-
-                _ ->
-                    ( model, Cmd.none )
+                Just taskRequest ->
+                    ( updated, Api.startTask taskRequest (GotCreate updated.createRequest) )
 
         GotCreate requestId result ->
             if requestId /= model.createRequest then
@@ -1045,6 +1028,37 @@ view model =
             ]
         , viewStatus model
         ]
+
+
+confirmCreate : Model -> ( Model, Maybe Api.TaskRequest )
+confirmCreate model =
+    case model.createStatus of
+        CreateReview ->
+            let
+                prompt =
+                    String.trim model.createPrompt
+            in
+            if prompt == "" || String.length prompt > 131072 then
+                ( { model | createStatus = CreateFailed Api.InvalidTaskRequest }, Nothing )
+
+            else
+                let
+                    requestId =
+                        model.createRequest + 1
+                in
+                ( { model
+                    | createStatus = CreatePending
+                    , createRequest = requestId
+                  }
+                , Just
+                    { prompt = prompt
+                    , repository = optionalText model.createRepository
+                    , model = optionalText model.createModel
+                    }
+                )
+
+        _ ->
+            ( model, Nothing )
 
 
 updateCreateField : Model -> ( Model, Cmd Msg )
