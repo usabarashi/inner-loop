@@ -9,6 +9,7 @@ const webRoot = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const taskIdPattern = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 const sessionRoute = /^\/api\/v1\/sessions\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})$/;
 const taskLogsRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/logs$/;
+const taskCancelRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/cancel$/;
 
 const mimeTypes = new Map([
   [".css", "text/css; charset=utf-8"],
@@ -78,6 +79,23 @@ function serveStatic(request, response, root) {
 }
 
 function proxyApi(request, response, apiBase) {
+  if (request.method === "POST") {
+    const cancelMatch = taskCancelRoute.exec(request.url);
+    if (cancelMatch === null) {
+      response.writeHead(405, {
+        "content-type": "application/json; charset=utf-8",
+        "allow": "GET",
+      });
+      response.end(JSON.stringify({ error: { code: "read_only", message: "the inspector proxy only allows GET except for cancellation" } }));
+      return;
+    }
+    if (!isSameOrigin(request)) {
+      sendJson(response, 403, { error: { code: "invalid_origin", message: "cancellation requires a same-origin request" } });
+      return;
+    }
+    proxyCancel(request, response, apiBase, cancelMatch[1]);
+    return;
+  }
   if (request.method !== "GET") {
     response.writeHead(405, {
       "content-type": "application/json; charset=utf-8",
@@ -131,6 +149,49 @@ function proxyApi(request, response, apiBase) {
   });
 
   request.pipe(upstream);
+}
+
+function isSameOrigin(request) {
+  const origin = request.headers.origin;
+  const host = request.headers.host;
+  return typeof origin === "string" && typeof host === "string" && origin === `http://${host.toLowerCase()}`;
+}
+
+function proxyCancel(request, response, apiBase, taskId) {
+  const upstream = http.request(
+    {
+      protocol: apiBase.protocol,
+      hostname: apiConnectionHostname(apiBase),
+      port: apiBase.port,
+      method: "POST",
+      path: `/v1/tasks/${taskId}/cancel`,
+      headers: {
+        accept: "application/json",
+        host: apiBase.host,
+        "content-length": "0",
+      },
+    },
+    (upstreamResponse) => {
+      response.writeHead(upstreamResponse.statusCode ?? 502, {
+        "content-type": upstreamResponse.headers["content-type"] ?? "application/json",
+        "cache-control": "no-store",
+      });
+      upstreamResponse.pipe(response);
+      upstreamResponse.on("close", () => {
+        if (!upstreamResponse.complete) response.destroy();
+      });
+    },
+  );
+
+  upstream.on("error", () => {
+    if (!response.headersSent) {
+      response.writeHead(502, { "content-type": "application/json; charset=utf-8" });
+    }
+    response.end(JSON.stringify({ error: { code: "backend_unavailable", message: "the API is unavailable" } }));
+  });
+
+  request.resume();
+  upstream.end();
 }
 
 function sessionListPath(rawUrl) {

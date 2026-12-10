@@ -1,7 +1,8 @@
-module Main exposing (LogsStatus(..), Model, Msg(..), SessionsStatus(..), Status(..), init, main, nextLogsRequest, update, view)
+module Main exposing (CancelStatus(..), LogsStatus(..), Model, Msg(..), SessionsStatus(..), Status(..), init, main, nextLogsRequest, update, view)
 
 import Api
 import Browser
+import Dict
 import Html exposing (Html, button, div, h1, h2, h3, input, label, li, main_, p, section, span, strong, text, ul)
 import Html.Attributes exposing (autocomplete, class, disabled, for, id, placeholder, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
@@ -28,6 +29,14 @@ type LogsStatus
     | LogsFailed Api.Error
 
 
+type CancelStatus
+    = CancelIdle
+    | CancelConfirming
+    | CancelPending
+    | CancelFailed Api.Error
+    | CancelRequested
+
+
 type alias Model =
     { input : String
     , status : Status
@@ -41,6 +50,11 @@ type alias Model =
     , logsStatus : LogsStatus
     , logsRequest : Int
     , logsTaskId : Maybe String
+    , cancelStatus : CancelStatus
+    , cancelRequest : Int
+    , refreshRequest : Int
+    , refreshing : Bool
+    , refreshError : Maybe Api.Error
     }
 
 
@@ -54,6 +68,12 @@ type Msg
     | LoadLogs
     | LoadNewerLogs
     | GotLogs Int String Bool (Result Api.Error Api.LogsPage)
+    | CancelTask
+    | ConfirmCancel
+    | DismissCancel
+    | GotCancel Int String (Result Api.Error Api.CancelTask)
+    | RefreshSession
+    | GotRefresh Int String (Result Api.Error Api.SessionDetail)
     | SelectSession String
 
 
@@ -71,6 +91,11 @@ init _ =
       , logsStatus = LogsIdle
       , logsRequest = 0
       , logsTaskId = Nothing
+      , cancelStatus = CancelIdle
+      , cancelRequest = 0
+      , refreshRequest = 0
+      , refreshing = False
+      , refreshError = Nothing
       }
     , Api.fetchSessions Nothing (GotSessions 1 False)
     )
@@ -105,6 +130,13 @@ update msg model =
 
                                     Err error ->
                                         Failed error
+                            , sessions =
+                                case result of
+                                    Ok detail ->
+                                        syncSummary detail model.sessions
+
+                                    Err _ ->
+                                        model.sessions
                           }
                         , Cmd.none
                         )
@@ -151,13 +183,24 @@ update msg model =
             else
                 case result of
                     Ok page ->
-                        ( { model
-                            | sessions =
+                        let
+                            items =
                                 if append then
                                     model.sessions ++ page.items
 
                                 else
                                     page.items
+
+                            merged =
+                                case model.status of
+                                    Loaded detail ->
+                                        syncSummary detail (mergeRows model.sessions items)
+
+                                    _ ->
+                                        mergeRows model.sessions items
+                        in
+                        ( { model
+                            | sessions = merged
                             , nextCursor = page.nextCursor
                             , sessionsStatus = SessionsReady
                           }
@@ -206,6 +249,125 @@ update msg model =
                     Err error ->
                         ( { model | logsStatus = LogsFailed error }, Cmd.none )
 
+        CancelTask ->
+            case model.status of
+                Loaded detail ->
+                    if cancellable detail.session.state then
+                        ( { model | cancelStatus = CancelConfirming }, Cmd.none )
+
+                    else
+                        ( model, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        ConfirmCancel ->
+            case model.status of
+                Loaded detail ->
+                    if cancellable detail.session.state && model.cancelStatus == CancelConfirming then
+                        let
+                            requestId =
+                                model.cancelRequest + 1
+                        in
+                        ( { model
+                            | cancelStatus = CancelPending
+                            , cancelRequest = requestId
+                            , refreshRequest = model.refreshRequest + 1
+                            , refreshing = False
+                            , refreshError = Nothing
+                          }
+                        , Api.cancelTask detail.session.taskId (GotCancel requestId detail.session.taskId)
+                        )
+
+                    else
+                        ( model, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        DismissCancel ->
+            ( { model | cancelStatus = CancelIdle }, Cmd.none )
+
+        GotCancel requestId taskId result ->
+            if requestId /= model.cancelRequest then
+                ( model, Cmd.none )
+
+            else
+                case model.status of
+                    Loaded detail ->
+                        if detail.session.taskId == taskId then
+                            case result of
+                                Ok response ->
+                                    let
+                                        updated =
+                                            applyCancelResponse detail response
+                                    in
+                                    startRefresh
+                                        { model
+                                            | status = Loaded updated
+                                            , cancelStatus = CancelRequested
+                                            , sessions = syncSummary updated model.sessions
+                                        }
+                                        taskId
+
+                                Err error ->
+                                    if error == Api.TaskNotCancellable then
+                                        startRefresh { model | cancelStatus = CancelFailed error } taskId
+
+                                    else
+                                        ( { model | cancelStatus = CancelFailed error }, Cmd.none )
+
+                        else
+                            ( model, Cmd.none )
+
+                    _ ->
+                        ( model, Cmd.none )
+
+        RefreshSession ->
+            case model.status of
+                Loaded detail ->
+                    if model.refreshing then
+                        ( model, Cmd.none )
+
+                    else
+                        startRefresh model detail.session.taskId
+
+                _ ->
+                    ( model, Cmd.none )
+
+        GotRefresh requestId taskId result ->
+            if requestId /= model.refreshRequest then
+                ( model, Cmd.none )
+
+            else
+                case model.status of
+                    Loaded detail ->
+                        if detail.session.taskId == taskId then
+                            case result of
+                                Ok refreshed ->
+                                    ( { model
+                                        | status = Loaded refreshed
+                                        , refreshing = False
+                                        , refreshError = Nothing
+                                        , sessions = syncSummary refreshed model.sessions
+                                      }
+                                    , Cmd.none
+                                    )
+
+                                Err error ->
+                                    ( { model
+                                        | refreshing = False
+                                        , refreshError = Just error
+                                      }
+                                    , Cmd.none
+                                    )
+
+                        else
+                            ( { model | refreshing = False }, Cmd.none )
+
+                    _ ->
+                        ( { model | refreshing = False }, Cmd.none )
+
         SelectSession taskId ->
             loadSession { model | input = taskId } taskId
 
@@ -225,8 +387,143 @@ loadSession model taskId =
         , logsStatus = LogsIdle
         , logsTaskId = Nothing
         , logsRequest = model.logsRequest + 1
+        , cancelStatus = CancelIdle
+        , cancelRequest = model.cancelRequest + 1
+        , refreshRequest = model.refreshRequest + 1
+        , refreshing = False
+        , refreshError = Nothing
       }
     , Api.fetchSession taskId (GotSession requestId taskId)
+    )
+
+
+cancellable : String -> Bool
+cancellable state =
+    state == "queued" || state == "starting" || state == "running"
+
+
+mergeRows : List Api.SessionSummary -> List Api.SessionSummary -> List Api.SessionSummary
+mergeRows current =
+    let
+        byTask =
+            List.foldl
+                (\row index ->
+                    case Dict.get row.taskId index of
+                        Just existing ->
+                            if isNewer row.updatedAt existing.updatedAt then
+                                Dict.insert row.taskId row index
+
+                            else
+                                index
+
+                        Nothing ->
+                            Dict.insert row.taskId row index
+                )
+                Dict.empty
+                current
+    in
+    List.map
+        (\row ->
+            case Dict.get row.taskId byTask of
+                Just existing ->
+                    if isNewer existing.updatedAt row.updatedAt then
+                        existing
+
+                    else
+                        row
+
+                Nothing ->
+                    row
+        )
+
+
+syncSummary : Api.SessionDetail -> List Api.SessionSummary -> List Api.SessionSummary
+syncSummary detail =
+    List.map
+        (\summary ->
+            if summary.taskId == detail.session.taskId && not (isNewer summary.updatedAt detail.session.updatedAt) then
+                { summary
+                    | state = detail.session.state
+                    , updatedAt = detail.session.updatedAt
+                }
+
+            else
+                summary
+        )
+
+
+isNewer : String -> String -> Bool
+isNewer candidate baseline =
+    case ( normalizeTimestamp candidate, normalizeTimestamp baseline ) of
+        ( Just candidateValue, Just baselineValue ) ->
+            candidateValue > baselineValue
+
+        _ ->
+            False
+
+
+normalizeTimestamp : String -> Maybe String
+normalizeTimestamp value =
+    if not (String.endsWith "Z" value) then
+        Nothing
+
+    else
+        case String.split "T" (String.slice 0 -1 value) of
+            [ date, time ] ->
+                case String.split "." time of
+                    [ whole ] ->
+                        Just (date ++ "T" ++ whole ++ "." ++ String.repeat 12 "0" ++ "Z")
+
+                    [ whole, fraction ] ->
+                        Just
+                            (date
+                                ++ "T"
+                                ++ whole
+                                ++ "."
+                                ++ String.padRight 12 '0' (String.left 12 fraction)
+                                ++ "Z"
+                            )
+
+                    _ ->
+                        Nothing
+
+            _ ->
+                Nothing
+
+
+applyCancelResponse : Api.SessionDetail -> Api.CancelTask -> Api.SessionDetail
+applyCancelResponse detail response =
+    let
+        session =
+            detail.session
+    in
+    { detail
+        | session = { session | state = response.state }
+        , attempts =
+            List.map
+                (\attempt ->
+                    if attempt.attemptId == response.attemptId then
+                        { attempt | state = response.state }
+
+                    else
+                        attempt
+                )
+                detail.attempts
+    }
+
+
+startRefresh : Model -> String -> ( Model, Cmd Msg )
+startRefresh model taskId =
+    let
+        requestId =
+            model.refreshRequest + 1
+    in
+    ( { model
+        | refreshRequest = requestId
+        , refreshing = True
+        , refreshError = Nothing
+      }
+    , Api.fetchSession taskId (GotRefresh requestId taskId)
     )
 
 
@@ -282,7 +579,7 @@ view model =
     main_ [ class "page" ]
         [ h1 [] [ text "inner-loop task inspector" ]
         , p [ class "lede" ]
-            [ text "Read-only view of persisted tasks. This page never creates, cancels, or resumes a task." ]
+            [ text "View persisted tasks and explicitly request cancellation. This page does not create or resume tasks." ]
         , viewSessions model
         , section [ class "lookup" ]
             [ label [ for "task-id" ] [ text "Task ID" ]
@@ -415,7 +712,23 @@ viewSession model detail =
         , div [ class "state-row" ]
             [ span [ class "state" ] [ text detail.session.state ]
             , span [ class "client" ] [ text ("client: " ++ detail.session.client.label) ]
+            , button
+                [ class "secondary"
+                , onClick RefreshSession
+                , disabled model.refreshing
+                ]
+                [ text (if model.refreshing then "Refreshing..." else "Refresh") ]
             ]
+        , case model.refreshError of
+            Just error ->
+                div [ class "error", attributeRole "alert" ]
+                    [ strong [] [ text "Cannot refresh task" ]
+                    , p [] [ text (Api.errorMessage error) ]
+                    ]
+
+            Nothing ->
+                text ""
+        , viewCancel model detail
         , Html.node "dl" []
             [ definition "Created" detail.session.createdAt
             , definition "Updated" detail.session.updatedAt
@@ -435,6 +748,44 @@ viewSession model detail =
         , h3 [] [ text "Logs" ]
         , viewLogs model detail.session.taskId
         ]
+
+
+viewCancel : Model -> Api.SessionDetail -> Html Msg
+viewCancel model detail =
+    if not (cancellable detail.session.state) then
+        case model.cancelStatus of
+            CancelRequested ->
+                p [ class "notice" ] [ text ("Cancellation accepted. Current state: " ++ detail.session.state) ]
+
+            _ ->
+                text ""
+
+    else
+        case model.cancelStatus of
+            CancelIdle ->
+                div [ class "actions" ]
+                    [ button [ class "danger", onClick CancelTask ] [ text "Cancel task" ]
+                    ]
+
+            CancelConfirming ->
+                div [ class "actions" ]
+                    [ span [] [ text "Cancel this task?" ]
+                    , button [ class "danger", onClick ConfirmCancel ] [ text "Confirm cancel" ]
+                    , button [ class "secondary", onClick DismissCancel ] [ text "Keep running" ]
+                    ]
+
+            CancelPending ->
+                p [ class "hint" ] [ text "Requesting cancellation..." ]
+
+            CancelFailed error ->
+                div [ class "error", attributeRole "alert" ]
+                    [ strong [] [ text "Cannot cancel task" ]
+                    , p [] [ text (Api.errorMessage error) ]
+                    , button [ class "secondary", onClick CancelTask ] [ text "Try again" ]
+                    ]
+
+            CancelRequested ->
+                p [ class "notice" ] [ text ("Cancellation accepted. Current state: " ++ detail.session.state) ]
 
 
 viewLogs : Model -> String -> Html Msg

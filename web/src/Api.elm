@@ -1,5 +1,6 @@
 module Api exposing
     ( Attempt
+    , CancelTask
     , Client
     , Error(..)
     , LogEntry
@@ -8,7 +9,10 @@ module Api exposing
     , SessionInfo
     , SessionSummary
     , SessionsPage
+    , cancelTask
+    , cancelUrl
     , currentAttempt
+    , decodeCancelTask
     , decodeLogsPage
     , decodeSessionDetail
     , decodeSessionsPage
@@ -17,6 +21,7 @@ module Api exposing
     , fetchLogs
     , fetchSession
     , fetchSessions
+    , handleCancelResponse
     , handleLogsResponse
     , handleResponse
     , handleSessionsResponse
@@ -93,9 +98,17 @@ type alias LogsPage =
     }
 
 
+type alias CancelTask =
+    { taskId : String
+    , attemptId : String
+    , state : String
+    }
+
+
 type Error
     = TaskNotFound
     | InvalidTaskId
+    | TaskNotCancellable
     | BackendError Int
     | BackendUnavailable
     | InvalidResponse
@@ -153,9 +166,28 @@ logsUrl taskId since =
                )
 
 
+cancelTask : String -> (Result Error CancelTask -> msg) -> Cmd msg
+cancelTask taskId toMsg =
+    Http.post
+        { url = cancelUrl taskId
+        , body = Http.emptyBody
+        , expect = Http.expectStringResponse toMsg handleCancelResponse
+        }
+
+
+cancelUrl : String -> String
+cancelUrl taskId =
+    Url.Builder.absolute [ "api", "v1", "tasks", taskId, "cancel" ] []
+
+
 handleResponse : Http.Response String -> Result Error SessionDetail
 handleResponse =
     responseResult errorForStatus decodeSessionDetail
+
+
+handleCancelResponse : Http.Response String -> Result Error CancelTask
+handleCancelResponse =
+    responseResult errorForCancelStatus decodeCancelTask
 
 
 handleSessionsResponse : Http.Response String -> Result Error SessionsPage
@@ -188,6 +220,15 @@ responseResult statusError decoder response =
                 |> Result.mapError (always InvalidResponse)
 
 
+errorForCancelStatus : Int -> Error
+errorForCancelStatus status =
+    if status == 409 then
+        TaskNotCancellable
+
+    else
+        errorForStatus status
+
+
 errorForSessionsStatus : Int -> Error
 errorForSessionsStatus status =
     if status == 400 then
@@ -204,6 +245,14 @@ errorForLogsStatus status =
 
     else
         errorForStatus status
+
+decodeCancelTask : Decoder CancelTask
+decodeCancelTask =
+    Decode.map3 CancelTask
+        (Decode.field "task_id" Decode.string)
+        (Decode.field "attempt_id" Decode.string)
+        (Decode.field "state" Decode.string)
+
 
 decodeSessionDetail : Decoder SessionDetail
 decodeSessionDetail =
@@ -335,6 +384,9 @@ errorMessage error =
 
         InvalidTaskId ->
             "Invalid task ID. Use letters, digits, dot, dash, or underscore."
+
+        TaskNotCancellable ->
+            "The task is no longer cancellable. Refresh the task."
 
         BackendError status ->
             "The API returned HTTP " ++ String.fromInt status ++ "."
