@@ -4,7 +4,7 @@ import Api
 import Browser
 import Dict
 import Html exposing (Html, button, div, h1, h2, h3, input, label, li, main_, p, section, span, strong, text, textarea, ul)
-import Html.Attributes exposing (autocomplete, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
+import Html.Attributes exposing (attribute, autocomplete, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
 import Platform.Sub as Sub
 
@@ -780,14 +780,20 @@ viewSession model detail =
         , div [ class "additional-instructions" ]
             [ textarea
                 [ id "additional-instruction"
+                , attribute "aria-describedby" "additional-instruction-reason"
                 , rows 3
                 , disabled True
                 , placeholder "Unavailable"
                 ]
                 []
-            , button [ type_ "button", disabled True ] [ text "Send instruction" ]
+            , button
+                [ type_ "button"
+                , attribute "aria-describedby" "additional-instruction-reason"
+                , disabled True
+                ]
+                [ text "Send instruction" ]
             ]
-        , p [ class "hint" ]
+        , p [ id "additional-instruction-reason", class "hint" ]
             [ text "This interface cannot send additional instructions: ADR-0002 does not define an endpoint." ]
         , h3 [] [ text "Attempts" ]
         , viewAttempts detail.attempts

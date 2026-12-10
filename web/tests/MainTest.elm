@@ -2,6 +2,7 @@ module MainTest exposing (suite)
 
 import Api
 import Expect
+import Html.Attributes as Attributes
 import Main
 import Test exposing (Test, describe, test)
 import Test.Html.Query as Query
@@ -276,6 +277,20 @@ suite =
                             page
                                 |> Query.find [ Selector.class "additional-instructions", Selector.tag "button" ]
                                 |> Query.has [ Selector.disabled True ]
+                        , \_ ->
+                            page
+                                |> Query.find [ Selector.id "additional-instruction" ]
+                                |> Query.has
+                                    [ Selector.attribute
+                                        (Attributes.attribute "aria-describedby" "additional-instruction-reason")
+                                    ]
+                        , \_ ->
+                            page
+                                |> Query.find [ Selector.class "additional-instructions", Selector.tag "button" ]
+                                |> Query.has
+                                    [ Selector.attribute
+                                        (Attributes.attribute "aria-describedby" "additional-instruction-reason")
+                                    ]
                         , \_ ->
                             page
                                 |> Query.has
