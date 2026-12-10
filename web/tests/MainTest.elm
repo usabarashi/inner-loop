@@ -2,6 +2,7 @@ module MainTest exposing (suite)
 
 import Api
 import Expect
+import Html.Attributes as Attributes
 import Main
 import Test exposing (Test, describe, test)
 import Test.Html.Query as Query
@@ -259,6 +260,45 @@ suite =
                     Query.fromHtml (Main.view (modelWith sampleDetail))
                         |> Query.findAll [ Selector.class "attempt" ]
                         |> Query.count (Expect.equal 2)
+            ]
+        , describe "additional instructions"
+            [ test "shows a disabled control and explains the missing API" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                    in
+                    Expect.all
+                        [ \_ ->
+                            page
+                                |> Query.find [ Selector.id "additional-instruction" ]
+                                |> Query.has [ Selector.disabled True ]
+                        , \_ ->
+                            page
+                                |> Query.find [ Selector.class "additional-instructions", Selector.tag "button" ]
+                                |> Query.has [ Selector.disabled True ]
+                        , \_ ->
+                            page
+                                |> Query.find [ Selector.id "additional-instruction" ]
+                                |> Query.has
+                                    [ Selector.attribute
+                                        (Attributes.attribute "aria-describedby" "additional-instruction-reason")
+                                    ]
+                        , \_ ->
+                            page
+                                |> Query.find [ Selector.class "additional-instructions", Selector.tag "button" ]
+                                |> Query.has
+                                    [ Selector.attribute
+                                        (Attributes.attribute "aria-describedby" "additional-instruction-reason")
+                                    ]
+                        , \_ ->
+                            page
+                                |> Query.has
+                                    [ Selector.text
+                                        "This interface cannot send additional instructions: ADR-0002 does not define an endpoint."
+                                    ]
+                        ]
+                        ()
             ]
         , describe "cancellation"
             [ test "requires confirmation before sending a cancel request" <|
