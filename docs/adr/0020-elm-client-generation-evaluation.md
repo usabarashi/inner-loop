@@ -56,9 +56,9 @@ The generated decoder instead expects:
 
 The generated HTTP functions use `Http.expectJson`. Non-success statuses are
 available as `Http.BadStatus Int`, so an adapter could apply the client's
-status mapping. Malformed successful responses are `Http.BadBody`, which the
-existing client already treats as `InvalidResponse`; that case is not a
-status-specific gap.
+status mapping. The existing handler consumes `Http.Response String`, not
+`Http.Error`, so the adapter must also map `Http.BadBody` to
+`InvalidResponse` to preserve the current decode-failure behavior.
 
 Generation used `elm-bridge`'s generic representation, not the API types'
 custom `ToJSON` and `FromJSON` instances. The generated module also requires
