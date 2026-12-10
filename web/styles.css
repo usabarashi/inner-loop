@@ -139,6 +139,25 @@ dd {
   padding: 0.05rem 0.45rem;
 }
 
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin: 0.75rem 0;
+}
+
+.danger {
+  border-color: #9b2c2c;
+  background: #9b2c2c;
+  color: #fff;
+}
+
+.notice {
+  border-left: 3px solid #1c1c1a;
+  padding-left: 0.75rem;
+}
+
 .error {
   border: 1px solid #9b2c2c;
   border-radius: 0.3rem;
@@ -175,6 +194,10 @@ dd {
 
   .session {
     border-top-color: #514d45;
+  }
+
+  .notice {
+    border-left-color: #f0eee8;
   }
 
   .attempt.current {

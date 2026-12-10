@@ -53,6 +53,60 @@ samplePage items nextCursor =
     }
 
 
+runningDetail : Api.SessionDetail
+runningDetail =
+    { sampleDetail
+        | session = { sampleSession | state = "running" }
+        , attempts =
+            [ { attemptId = "attempt-one"
+              , state = "running"
+              , startedAt = Just "2026-01-01T00:00:00Z"
+              , finishedAt = Nothing
+              }
+            ]
+    }
+
+
+completedRunningAttempt : Api.SessionDetail
+completedRunningAttempt =
+    { runningDetail
+        | session = { sampleSession | state = "succeeded" }
+        , attempts =
+            [ { attemptId = "attempt-one"
+              , state = "succeeded"
+              , startedAt = Just "2026-01-01T00:00:00Z"
+              , finishedAt = Just "2026-01-01T00:00:30Z"
+              }
+            ]
+    }
+
+
+resumedAttempt : Api.SessionDetail
+resumedAttempt =
+    { runningDetail
+        | attempts =
+            [ { attemptId = "attempt-one"
+              , state = "cancelled"
+              , startedAt = Just "2026-01-01T00:00:00Z"
+              , finishedAt = Just "2026-01-01T00:01:00Z"
+              }
+            , { attemptId = "attempt-two"
+              , state = "running"
+              , startedAt = Just "2026-01-01T00:02:00Z"
+              , finishedAt = Nothing
+              }
+            ]
+    }
+
+
+cancelAcknowledgement : Api.CancelTask
+cancelAcknowledgement =
+    { taskId = "task-example"
+    , attemptId = "attempt-one"
+    , state = "cancelling"
+    }
+
+
 sampleDetail : Api.SessionDetail
 sampleDetail =
     { session = sampleSession
@@ -76,6 +130,11 @@ modelWith detail =
     , logsStatus = Main.LogsIdle
     , logsRequest = 0
     , logsTaskId = Nothing
+    , cancelStatus = Main.CancelIdle
+    , cancelRequest = 0
+    , refreshRequest = 0
+    , refreshing = False
+    , refreshError = Nothing
     }
 
 
@@ -200,6 +259,418 @@ suite =
                     Query.fromHtml (Main.view (modelWith sampleDetail))
                         |> Query.findAll [ Selector.class "attempt" ]
                         |> Query.count (Expect.equal 2)
+            ]
+        , describe "cancellation"
+            [ test "requires confirmation before sending a cancel request" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask base
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CancelConfirming confirming.cancelStatus
+                        , \_ -> Query.fromHtml (Main.view confirming) |> Query.has [ Selector.text "Confirm cancel" ]
+                        , \_ -> Query.fromHtml (Main.view confirming) |> Query.has [ Selector.text "Keep running" ]
+                        ]
+                        ()
+            , test "ignores duplicate cancellation actions while a request is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( afterCancelAgain, _ ) =
+                            Main.update Main.CancelTask pending
+
+                        ( afterDismiss, _ ) =
+                            Main.update Main.DismissCancel pending
+
+                        ( afterRefresh, _ ) =
+                            Main.update Main.RefreshSession pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CancelPending afterCancelAgain.cancelStatus
+                        , \_ -> Expect.equal Main.CancelPending afterDismiss.cancelStatus
+                        , \_ -> Expect.equal False afterRefresh.refreshing
+                        , \_ -> Expect.equal pending.refreshRequest afterRefresh.refreshRequest
+                        ]
+                        ()
+            , test "resets cancellation tracking when a refresh finds a new attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( acknowledged, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Ok cancelAcknowledgement)) pending
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok resumedAttempt)) acknowledged
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CancelRequested acknowledged.cancelStatus
+                        , \_ -> Expect.equal Main.CancelIdle refreshed.cancelStatus
+                        , \_ -> Expect.equal (acknowledged.cancelRequest + 1) refreshed.cancelRequest
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.has [ Selector.text "Cancel task" ]
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Cancellation accepted" ]
+                        ]
+                        ()
+            , test "disables refresh while cancellation is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        stateRow =
+                            Query.fromHtml (Main.view pending)
+                                |> Query.find [ Selector.class "state-row" ]
+                    in
+                    stateRow
+                        |> Query.find [ Selector.tag "button" ]
+                        |> Query.has [ Selector.disabled True ]
+            , test "applies a cancellation acknowledgement and refreshes the task" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( acknowledged, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Ok cancelAcknowledgement)) pending
+
+                        ( completed, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok completedRunningAttempt)) acknowledged
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CancelPending pending.cancelStatus
+                        , \_ -> Expect.equal (Main.CancelRequested) acknowledged.cancelStatus
+                        , \_ -> Expect.equal True acknowledged.refreshing
+                        , \_ ->
+                            case acknowledged.status of
+                                Main.Loaded detail ->
+                                    Expect.equal ( "cancelling", "cancelling" )
+                                        ( detail.session.state, (Api.currentAttempt detail |> Maybe.map .state |> Maybe.withDefault "") )
+
+                                _ ->
+                                    Expect.fail "the task detail was lost"
+                        , \_ -> Query.fromHtml (Main.view acknowledged) |> Query.hasNot [ Selector.text "Confirm cancel" ]
+                        , \_ -> Query.fromHtml (Main.view completed) |> Query.has [ Selector.text "Current state: succeeded" ]
+                        ]
+                        ()
+            , test "clears an invalidated refresh after a cancellation failure" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSession base
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask refreshing
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( failed, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Err Api.BackendUnavailable)) pending
+
+                        stateRow =
+                            Query.fromHtml (Main.view failed)
+                                |> Query.find [ Selector.class "state-row" ]
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False failed.refreshing
+                        , \_ -> Expect.equal (Main.CancelFailed Api.BackendUnavailable) failed.cancelStatus
+                        , \_ ->
+                            stateRow
+                                |> Query.find [ Selector.tag "button" ]
+                                |> Query.has [ Selector.disabled False ]
+                        ]
+                        ()
+            , test "does not let a pre-cancel refresh hide cancellation feedback" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSession base
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask refreshing
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( afterOldRefresh, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok sampleDetail)) pending
+
+                        ( failed, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Err Api.TaskNotCancellable)) afterOldRefresh
+
+                        ( afterTerminalRefresh, _ ) =
+                            Main.update (Main.GotRefresh 3 "task-example" (Ok completedRunningAttempt)) failed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CancelPending afterOldRefresh.cancelStatus
+                        , \_ ->
+                            case afterOldRefresh.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "running" detail.session.state
+
+                                _ ->
+                                    Expect.fail "the stale refresh changed the detail"
+                        , \_ -> Query.fromHtml (Main.view afterTerminalRefresh) |> Query.has [ Selector.text "Cannot cancel task" ]
+                        , \_ -> Query.fromHtml (Main.view afterTerminalRefresh) |> Query.hasNot [ Selector.text "Try again" ]
+                        ]
+                        ()
+            , test "shows a non-cancellable response and allows a retry" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( failed, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Err Api.TaskNotCancellable)) pending
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Ok completedRunningAttempt)) failed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.CancelFailed Api.TaskNotCancellable) failed.cancelStatus
+                        , \_ -> Expect.equal True failed.refreshing
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "Cannot cancel task" ]
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "Try again" ]
+                        , \_ ->
+                            case refreshed.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "succeeded" detail.session.state
+
+                                _ ->
+                                    Expect.fail "the conflict did not refetch the task"
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.has [ Selector.text "Cannot cancel task" ]
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Try again" ]
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Cancel task" ]
+                        ]
+                        ()
+            , test "ignores a cancellation response after switching tasks" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( switched, _ ) =
+                            Main.update (Main.SelectSession "task-other") pending
+
+                        ( afterOld, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Ok cancelAcknowledgement)) switched
+                    in
+                    Expect.all
+                        [ \_ ->
+                            case afterOld.status of
+                                Main.Loading "task-other" _ ->
+                                    Expect.pass
+
+                                _ ->
+                                    Expect.fail "the stale cancellation changed the task"
+                        , \_ -> Expect.equal Main.CancelIdle afterOld.cancelStatus
+                        ]
+                        ()
+            , test "keeps a newer A cancellation pending after A to B to A" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( firstConfirming, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( firstPending, _ ) =
+                            Main.update Main.ConfirmCancel firstConfirming
+
+                        ( switchedB, _ ) =
+                            Main.update (Main.SelectSession "task-b") firstPending
+
+                        ( switchedA, _ ) =
+                            Main.update (Main.SelectSession "task-example") switchedB
+
+                        loadedA =
+                            { switchedA | status = Main.Loaded runningDetail }
+
+                        ( secondConfirming, _ ) =
+                            Main.update Main.CancelTask loadedA
+
+                        ( secondPending, _ ) =
+                            Main.update Main.ConfirmCancel secondConfirming
+
+                        ( afterOld, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Ok cancelAcknowledgement)) secondPending
+
+                        ( afterNew, _ ) =
+                            Main.update (Main.GotCancel 4 "task-example" (Ok cancelAcknowledgement)) afterOld
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CancelPending afterOld.cancelStatus
+                        , \_ -> Expect.equal (Main.CancelRequested) afterNew.cancelStatus
+                        ]
+                        ()
+            , test "keeps a cancelled detail and row when a pre-cancel list response arrives" <|
+                \_ ->
+                    let
+                        selected =
+                            { sampleSummary | taskId = "task-example", state = "running" }
+
+                        unselected =
+                            modelWith runningDetail
+
+                        base =
+                            { unselected | sessions = [ selected ] }
+
+                        ( listRefreshing, _ ) =
+                            Main.update Main.RefreshSessions base
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask listRefreshing
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel confirming
+
+                        ( acknowledged, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Ok cancelAcknowledgement)) pending
+
+                        stalePage =
+                            samplePage [ selected ] Nothing
+
+                        ( afterStale, _ ) =
+                            Main.update (Main.GotSessions 1 False (Ok stalePage)) acknowledged
+
+                        ( afterRefreshError, _ ) =
+                            Main.update (Main.GotRefresh 2 "task-example" (Err Api.BackendUnavailable)) afterStale
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [ "cancelling" ] (List.map .state afterStale.sessions)
+                        , \_ -> Expect.equal [ "cancelling" ] (List.map .state afterRefreshError.sessions)
+                        , \_ ->
+                            case afterRefreshError.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "cancelling" detail.session.state
+
+                                _ ->
+                                    Expect.fail "the detail changed after the refresh error"
+                        ]
+                        ()
+            , test "keeps a newer A refresh pending after A to B to A" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( firstRefresh, _ ) =
+                            Main.update Main.RefreshSession base
+
+                        ( switchedB, _ ) =
+                            Main.update (Main.SelectSession "task-b") firstRefresh
+
+                        ( switchedA, _ ) =
+                            Main.update (Main.SelectSession "task-example") switchedB
+
+                        loadedA =
+                            { switchedA | status = Main.Loaded runningDetail }
+
+                        ( secondRefresh, _ ) =
+                            Main.update Main.RefreshSession loadedA
+
+                        ( afterOld, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok sampleDetail)) secondRefresh
+
+                        ( afterNew, _ ) =
+                            Main.update (Main.GotRefresh 4 "task-example" (Ok sampleDetail)) afterOld
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal secondRefresh afterOld
+                        , \_ -> Expect.equal True afterOld.refreshing
+                        , \_ ->
+                            case afterNew.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "succeeded" detail.session.state
+
+                                _ ->
+                                    Expect.fail "the newer refresh was not accepted"
+                        , \_ -> Expect.equal False afterNew.refreshing
+                        ]
+                        ()
+            , test "an in-flight detail refresh cannot restore a cancelled state" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        ( confirming, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSession confirming
+
+                        ( pending, _ ) =
+                            Main.update Main.ConfirmCancel refreshing
+
+                        ( acknowledged, _ ) =
+                            Main.update (Main.GotCancel 1 "task-example" (Ok cancelAcknowledgement)) pending
+
+                        ( afterStaleRefresh, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok runningDetail)) acknowledged
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.CancelRequested) afterStaleRefresh.cancelStatus
+                        , \_ ->
+                            case afterStaleRefresh.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "cancelling" detail.session.state
+
+                                _ ->
+                                    Expect.fail "the stale refresh replaced the detail"
+                        , \_ -> Query.fromHtml (Main.view afterStaleRefresh) |> Query.hasNot [ Selector.text "Cancel task" ]
+                        ]
+                        ()
             ]
         , describe "logs"
             [ test "loads and appends log pages" <|
@@ -425,6 +896,248 @@ suite =
                         , \_ -> Expect.equal [ freshSummary ] afterFresh.sessions
                         , \_ -> Expect.equal Nothing afterFresh.nextCursor
                         , \_ -> Expect.equal Main.SessionsReady afterFresh.sessionsStatus
+                        ]
+                        ()
+            , test "keeps the selected summary in sync after a detail refresh" <|
+                \_ ->
+                    let
+                        selected =
+                            { sampleSummary | taskId = "task-example", state = "running" }
+
+                        unselected =
+                            modelWith runningDetail
+
+                        base =
+                            { unselected | sessions = [ selected ] }
+
+                        refreshedDetail =
+                            { sampleDetail
+                                | session =
+                                    { sampleSession
+                                        | state = "succeeded"
+                                        , updatedAt = "2026-01-01T00:05:00Z"
+                                    }
+                            }
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSession base
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok refreshedDetail)) refreshing
+
+                        listRow =
+                            Query.fromHtml (Main.view refreshed)
+                                |> Query.find [ Selector.class "session-list" ]
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [ "succeeded" ] (List.map .state refreshed.sessions)
+                        , \_ -> listRow |> Query.has [ Selector.text "succeeded" ]
+                        , \_ -> listRow |> Query.has [ Selector.text "2026-01-01T00:05:00Z" ]
+                        ]
+                        ()
+            , test "orders fractional list timestamps against detail timestamps" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail
+                                | session =
+                                    { sampleSession
+                                        | state = "succeeded"
+                                        , updatedAt = "2026-01-01T00:01:00Z"
+                                    }
+                            }
+
+                        selected =
+                            { sampleSummary
+                                | taskId = "task-example"
+                                , state = "running"
+                                , updatedAt = "2026-01-01T00:01:00Z"
+                            }
+
+                        unselected =
+                            modelWith detail
+
+                        base =
+                            { unselected | sessions = [ selected ] }
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSessions base
+
+                        page =
+                            samplePage [ { selected | state = "failed", updatedAt = "2026-01-01T00:01:00.1Z" } ] Nothing
+
+                        ( after, _ ) =
+                            Main.update (Main.GotSessions 1 False (Ok page)) refreshing
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [ "failed" ] (List.map .state after.sessions)
+                        , \_ -> Expect.equal [ "2026-01-01T00:01:00.1Z" ] (List.map .updatedAt after.sessions)
+                        ]
+                        ()
+            , test "treats equal fractional instants as a tie in favor of detail" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail
+                                | session =
+                                    { sampleSession
+                                        | state = "succeeded"
+                                        , updatedAt = "2026-01-01T00:01:00.100Z"
+                                    }
+                            }
+
+                        selected =
+                            { sampleSummary
+                                | taskId = "task-example"
+                                , state = "running"
+                                , updatedAt = "2026-01-01T00:01:00.1Z"
+                            }
+
+                        unselected =
+                            modelWith detail
+
+                        base =
+                            { unselected | sessions = [ selected ] }
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSessions base
+
+                        page =
+                            samplePage [ { selected | state = "failed", updatedAt = "2026-01-01T00:01:00.1Z" } ] Nothing
+
+                        ( after, _ ) =
+                            Main.update (Main.GotSessions 1 False (Ok page)) refreshing
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [ "succeeded" ] (List.map .state after.sessions)
+                        , \_ -> Expect.equal [ "2026-01-01T00:01:00.100Z" ] (List.map .updatedAt after.sessions)
+                        ]
+                        ()
+            , test "does not let a later list response roll back a newer row snapshot" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail
+                                | session =
+                                    { sampleSession
+                                        | state = "succeeded"
+                                        , updatedAt = "2026-01-01T00:01:00Z"
+                                    }
+                            }
+
+                        current =
+                            { sampleSummary
+                                | taskId = "task-example"
+                                , state = "failed"
+                                , updatedAt = "2026-01-01T00:06:00Z"
+                            }
+
+                        unselected =
+                            modelWith detail
+
+                        base =
+                            { unselected | sessions = [ current ] }
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSessions base
+
+                        page =
+                            samplePage [ { current | state = "running", updatedAt = "2026-01-01T00:04:00Z" } ] Nothing
+
+                        ( after, _ ) =
+                            Main.update (Main.GotSessions 1 False (Ok page)) refreshing
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [ "failed" ] (List.map .state after.sessions)
+                        , \_ -> Expect.equal [ "2026-01-01T00:06:00Z" ] (List.map .updatedAt after.sessions)
+                        ]
+                        ()
+            , test "indexes duplicate current rows by their newest snapshot" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail
+                                | session =
+                                    { sampleSession
+                                        | state = "succeeded"
+                                        , updatedAt = "2026-01-01T00:01:00Z"
+                                    }
+                            }
+
+                        newest =
+                            { sampleSummary
+                                | taskId = "task-example"
+                                , state = "failed"
+                                , updatedAt = "2026-01-01T00:06:00Z"
+                            }
+
+                        olderDuplicate =
+                            { newest | state = "running", updatedAt = "2026-01-01T00:04:00Z" }
+
+                        unselected =
+                            modelWith detail
+
+                        base =
+                            { unselected | sessions = [ newest, olderDuplicate ] }
+
+                        ( refreshing, _ ) =
+                            Main.update Main.RefreshSessions base
+
+                        page =
+                            samplePage [ { newest | state = "running", updatedAt = "2026-01-01T00:05:00Z" } ] Nothing
+
+                        ( after, _ ) =
+                            Main.update (Main.GotSessions 1 False (Ok page)) refreshing
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [ "failed" ] (List.map .state after.sessions)
+                        , \_ -> Expect.equal [ "2026-01-01T00:06:00Z" ] (List.map .updatedAt after.sessions)
+                        ]
+                        ()
+            , test "does not let a stale list response restore an older selected state" <|
+                \_ ->
+                    let
+                        selected =
+                            { sampleSummary | taskId = "task-example", state = "running" }
+
+                        unselected =
+                            modelWith runningDetail
+
+                        base =
+                            { unselected | sessions = [ selected ] }
+
+                        ( listRefreshing, _ ) =
+                            Main.update Main.RefreshSessions base
+
+                        ( detailRefreshing, _ ) =
+                            Main.update Main.RefreshSession listRefreshing
+
+                        refreshedDetail =
+                            { sampleDetail | session = { sampleSession | state = "succeeded" } }
+
+                        ( detailRefreshed, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok refreshedDetail)) detailRefreshing
+
+                        stalePage =
+                            samplePage [ { selected | state = "running" } ] Nothing
+
+                        ( afterStale, _ ) =
+                            Main.update (Main.GotSessions 1 False (Ok stalePage)) detailRefreshed
+
+                        ( listRefreshingAgain, _ ) =
+                            Main.update Main.RefreshSessions afterStale
+
+                        freshPage =
+                            samplePage [ { selected | state = "failed", updatedAt = "2026-01-01T00:06:00Z" } ] Nothing
+
+                        ( afterFresh, _ ) =
+                            Main.update (Main.GotSessions 2 False (Ok freshPage)) listRefreshingAgain
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [ "succeeded" ] (List.map .state afterStale.sessions)
+                        , \_ -> Expect.equal [ "2026-01-01T00:01:00Z" ] (List.map .updatedAt afterStale.sessions)
+                        , \_ -> Expect.equal [ "failed" ] (List.map .state afterFresh.sessions)
+                        , \_ -> Expect.equal [ "2026-01-01T00:06:00Z" ] (List.map .updatedAt afterFresh.sessions)
                         ]
                         ()
             , test "renders a session summary and links it to the inspector" <|

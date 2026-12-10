@@ -11,9 +11,9 @@ let inspector;
 let inspectorBase;
 const upstreamRequests = [];
 
-function rawRequest(port, path, headers = {}) {
+function rawRequest(port, path, headers = {}, method = "GET") {
   return new Promise((resolve, reject) => {
-    const request = http.request({ host: "127.0.0.1", port, path, method: "GET", headers }, (response) => {
+    const request = http.request({ host: "127.0.0.1", port, path, method, headers }, (response) => {
       response.resume();
       response.on("end", () => resolve(response.statusCode));
     });
@@ -31,7 +31,19 @@ before(async () => {
   await new Promise((resolve) => redirectTarget.listen(0, "127.0.0.1", resolve));
 
   upstream = http.createServer((request, response) => {
-    upstreamRequests.push({ method: request.method, url: request.url, host: request.headers.host });
+    upstreamRequests.push({
+      method: request.method,
+      url: request.url,
+      host: request.headers.host,
+      ...(request.url.endsWith("/cancel")
+        ? { contentLength: request.headers["content-length"], origin: request.headers.origin }
+        : {}),
+    });
+    if (request.url === "/v1/tasks/task-ok/cancel" && request.method === "POST") {
+      response.writeHead(202, { "content-type": "application/json" });
+      response.end(JSON.stringify({ task_id: "task-ok", attempt_id: "attempt-one", state: "cancelling" }));
+      return;
+    }
     if (request.url.startsWith("/v1/sessions?")) {
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ items: [], next_cursor: "task-next" }));
@@ -269,6 +281,105 @@ test("forwards the next session page with its cursor", async () => {
   assert.equal(upstreamRequests.length, firstBefore + 2);
   assert.equal(upstreamRequests[firstBefore].url, "/v1/sessions?limit=50");
   assert.equal(upstreamRequests[secondBefore].url, `/v1/sessions?limit=50&cursor=${cursor}`);
+});
+
+test("forwards only a same-origin cancellation request", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/cancel`, {
+    method: "POST",
+    headers: { origin: inspectorBase },
+  });
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), {
+    task_id: "task-ok",
+    attempt_id: "attempt-one",
+    state: "cancelling",
+  });
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.deepEqual(upstreamRequests[before], {
+    method: "POST",
+    url: "/v1/tasks/task-ok/cancel",
+    host: `127.0.0.1:${upstream.address().port}`,
+    contentLength: "0",
+    origin: undefined,
+  });
+});
+
+test("rejects cancellation without a matching loopback Origin", async () => {
+  const before = upstreamRequests.length;
+  for (const headers of [
+    {},
+    { origin: "http://attacker.example" },
+    { origin: `http://localhost:${inspector.address().port}` },
+    { origin: `http://127.0.0.1:${inspector.address().port + 1}` },
+  ]) {
+    const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/cancel`, { method: "POST", headers });
+    assert.equal(response.status, 403);
+  }
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects cancellation requests with a fixed-length body", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/cancel`, {
+    method: "POST",
+    headers: { origin: inspectorBase, "content-type": "text/plain" },
+    body: "unexpected",
+  });
+
+  assert.equal(response.status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects cancellation requests with a chunked body", async () => {
+  const before = upstreamRequests.length;
+  const status = await new Promise((resolve, reject) => {
+    const request = http.request(
+      {
+        host: "127.0.0.1",
+        port: inspector.address().port,
+        path: "/api/v1/tasks/task-ok/cancel",
+        method: "POST",
+        headers: { origin: inspectorBase, "transfer-encoding": "chunked" },
+      },
+      (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode));
+      },
+    );
+    request.on("error", reject);
+    request.write("unexpected");
+    request.end();
+  });
+
+  assert.equal(status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects cancellation with a non-loopback Host", async () => {
+  const before = upstreamRequests.length;
+  const status = await rawRequest(
+    inspector.address().port,
+    "/api/v1/tasks/task-ok/cancel",
+    { host: "attacker.example:8081", origin: "http://attacker.example:8081" },
+    "POST",
+  );
+
+  assert.equal(status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects cancellation paths with queries or other methods", async () => {
+  const before = upstreamRequests.length;
+  const queried = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/cancel?attempt=one`, {
+    method: "POST",
+    headers: { origin: inspectorBase },
+  });
+  assert.equal(queried.status, 405);
+  const getCancel = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/cancel`);
+  assert.equal(getCancel.status, 404);
+  assert.equal(upstreamRequests.length, before);
 });
 
 test("rejects non-GET requests without contacting upstream", async () => {

@@ -105,7 +105,7 @@ A session is one task across all of its attempts, so `session_id` equals `task_i
 
 ## Web UI (development)
 
-The first web slices are a read-only session list and task inspector under `web/`. The page loads recent sessions from `GET /v1/sessions`, can load the next page, and selecting a summary shows its current state, attempt history, changed files, and log cursor from `GET /v1/sessions/{task_id}`. The detail view can load logs on demand from `GET /v1/tasks/{task_id}/logs`; log updates are manual. It does not create tasks, cancel, resume, or stream logs, and it never sends a mutating request.
+The web UI under `web/` is a development-only session list and task inspector. The page loads recent sessions from `GET /v1/sessions`, can load the next page, and selecting a summary shows its current state, attempt history, changed files, and log cursor from `GET /v1/sessions/{task_id}`. The detail view can load logs on demand from `GET /v1/tasks/{task_id}/logs`; log updates are manual. It can also cancel a queued, starting, or running task after a separate confirmation; this is the only mutating request. It does not create or resume tasks or stream logs.
 
 ```sh
 nix develop
@@ -114,7 +114,7 @@ cd web
 node dev-server.mjs
 ```
 
-Open `http://127.0.0.1:8081/`. The development server proxies only validated `GET /api/v1/sessions` list queries, `GET /api/v1/sessions/{task_id}`, and `GET /api/v1/tasks/{task_id}/logs` to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and serves the Elm bundle. It accepts only a loopback bind, rejects non-loopback Host authorities, and has no authentication; do not expose it through ingress. Production hosting and the remaining screens are deferred (ADR-0014). Tests run with `cd web && elm-test && node --test dev-server.test.mjs`.
+Open `http://127.0.0.1:8081/`. The development server proxies validated `GET /api/v1/sessions` list queries, `GET /api/v1/sessions/{task_id}`, and `GET /api/v1/tasks/{task_id}/logs`, plus an exact bodyless `POST /api/v1/tasks/{task_id}/cancel` that requires a same-origin `Origin`, to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and serves the Elm bundle. It accepts only a loopback bind, rejects non-loopback Host authorities, and has no authentication; do not expose it through ingress. Production hosting and the remaining screens are deferred (ADR-0014). Tests run with `cd web && elm-test && node --test dev-server.test.mjs`.
 
 ## MCP adapter
 

@@ -1,4 +1,4 @@
-module ApiTest exposing (errorSuite, logsSuite, sessionsSuite, suite, taskIdSuite)
+module ApiTest exposing (cancelSuite, errorSuite, logsSuite, sessionsSuite, suite, taskIdSuite)
 
 import Api
 import Dict
@@ -190,6 +190,41 @@ logsSuite =
         ]
 
 
+cancelFixture : String
+cancelFixture =
+    """
+    {
+      "task_id": "task-example",
+      "attempt_id": "attempt-one",
+      "state": "cancelling"
+    }
+    """
+
+
+cancelSuite : Test
+cancelSuite =
+    describe "task cancellation"
+        [ test "builds the cancel URL" <|
+            \_ ->
+                Expect.equal "/api/v1/tasks/task-one/cancel" (Api.cancelUrl "task-one")
+        , test "decodes the cancellation acknowledgement" <|
+            \_ ->
+                Decode.decodeString Api.decodeCancelTask cancelFixture
+                    |> Expect.equal
+                        (Ok
+                            { taskId = "task-example"
+                            , attemptId = "attempt-one"
+                            , state = "cancelling"
+                            }
+                        )
+        , test "maps a 409 to a non-cancellable task" <|
+            \_ ->
+                Api.handleCancelResponse (Http.BadStatus_ (metadata 409) "{}")
+                    |> isTaskNotCancellable
+                    |> Expect.equal True
+        ]
+
+
 taskIdSuite : Test
 taskIdSuite =
     describe "task ID validation"
@@ -225,6 +260,16 @@ isTaskNotFound : Result Api.Error a -> Bool
 isTaskNotFound result =
     case result of
         Err Api.TaskNotFound ->
+            True
+
+        _ ->
+            False
+
+
+isTaskNotCancellable : Result Api.Error a -> Bool
+isTaskNotCancellable result =
+    case result of
+        Err Api.TaskNotCancellable ->
             True
 
         _ ->
