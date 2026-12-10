@@ -35,6 +35,7 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0015](./0015-web-session-list.md) | Web session list | Proposed | (f) |
 | [0016](./0016-web-task-logs.md) | Web task logs | Proposed | (f) |
 | [0017](./0017-web-task-cancel.md) | Web task cancellation | Proposed | (f) |
+| [0018](./0018-web-task-resume.md) | Web task resume | Accepted | (f) |
 
 Add later ADRs when a phase needs them.
 

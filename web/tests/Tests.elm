@@ -14,5 +14,6 @@ suite =
         , ApiTest.sessionsSuite
         , ApiTest.logsSuite
         , ApiTest.cancelSuite
+        , ApiTest.resumeSuite
         , MainTest.suite
         ]

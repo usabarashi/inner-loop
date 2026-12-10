@@ -5,6 +5,7 @@ module Api exposing
     , Error(..)
     , LogEntry
     , LogsPage
+    , ResumeTask
     , SessionDetail
     , SessionInfo
     , SessionSummary
@@ -14,6 +15,7 @@ module Api exposing
     , currentAttempt
     , decodeCancelTask
     , decodeLogsPage
+    , decodeResumeTask
     , decodeSessionDetail
     , decodeSessionsPage
     , errorForStatus
@@ -23,11 +25,14 @@ module Api exposing
     , fetchSessions
     , handleCancelResponse
     , handleLogsResponse
+    , handleResumeResponse
     , handleResponse
     , handleSessionsResponse
     , logsUrl
     , sessionsUrl
     , isValidTaskId
+    , resumeTask
+    , resumeUrl
     )
 
 import Http
@@ -105,10 +110,19 @@ type alias CancelTask =
     }
 
 
+type alias ResumeTask =
+    { taskId : String
+    , attemptId : String
+    , state : String
+    }
+
+
 type Error
     = TaskNotFound
     | InvalidTaskId
     | TaskNotCancellable
+    | TaskNotResumable
+    | ResumeUnavailable
     | BackendError Int
     | BackendUnavailable
     | InvalidResponse
@@ -180,6 +194,20 @@ cancelUrl taskId =
     Url.Builder.absolute [ "api", "v1", "tasks", taskId, "cancel" ] []
 
 
+resumeTask : String -> (Result Error ResumeTask -> msg) -> Cmd msg
+resumeTask taskId toMsg =
+    Http.post
+        { url = resumeUrl taskId
+        , body = Http.emptyBody
+        , expect = Http.expectStringResponse toMsg handleResumeResponse
+        }
+
+
+resumeUrl : String -> String
+resumeUrl taskId =
+    Url.Builder.absolute [ "api", "v1", "tasks", taskId, "resume" ] []
+
+
 handleResponse : Http.Response String -> Result Error SessionDetail
 handleResponse =
     responseResult errorForStatus decodeSessionDetail
@@ -188,6 +216,11 @@ handleResponse =
 handleCancelResponse : Http.Response String -> Result Error CancelTask
 handleCancelResponse =
     responseResult errorForCancelStatus decodeCancelTask
+
+
+handleResumeResponse : Http.Response String -> Result Error ResumeTask
+handleResumeResponse =
+    responseResult errorForResumeStatus decodeResumeTask
 
 
 handleSessionsResponse : Http.Response String -> Result Error SessionsPage
@@ -229,6 +262,18 @@ errorForCancelStatus status =
         errorForStatus status
 
 
+errorForResumeStatus : Int -> Error
+errorForResumeStatus status =
+    if status == 409 then
+        TaskNotResumable
+
+    else if status == 501 then
+        ResumeUnavailable
+
+    else
+        errorForStatus status
+
+
 errorForSessionsStatus : Int -> Error
 errorForSessionsStatus status =
     if status == 400 then
@@ -249,6 +294,14 @@ errorForLogsStatus status =
 decodeCancelTask : Decoder CancelTask
 decodeCancelTask =
     Decode.map3 CancelTask
+        (Decode.field "task_id" Decode.string)
+        (Decode.field "attempt_id" Decode.string)
+        (Decode.field "state" Decode.string)
+
+
+decodeResumeTask : Decoder ResumeTask
+decodeResumeTask =
+    Decode.map3 ResumeTask
         (Decode.field "task_id" Decode.string)
         (Decode.field "attempt_id" Decode.string)
         (Decode.field "state" Decode.string)
@@ -387,6 +440,12 @@ errorMessage error =
 
         TaskNotCancellable ->
             "The task is no longer cancellable. Refresh the task."
+
+        TaskNotResumable ->
+            "The task cannot be resumed. Refresh the task or check its workspace and session."
+
+        ResumeUnavailable ->
+            "The current runner does not support resume."
 
         BackendError status ->
             "The API returned HTTP " ++ String.fromInt status ++ "."

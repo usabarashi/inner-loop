@@ -1,4 +1,4 @@
-module Main exposing (CancelStatus(..), LogsStatus(..), Model, Msg(..), SessionsStatus(..), Status(..), init, main, nextLogsRequest, update, view)
+module Main exposing (CancelStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), SessionsStatus(..), Status(..), init, main, nextLogsRequest, resumeStatusFor, update, view)
 
 import Api
 import Browser
@@ -37,6 +37,16 @@ type CancelStatus
     | CancelRequested
 
 
+type ResumeStatus
+    = ResumeIdle
+    | ResumeConfirming
+    | ResumePending String
+    | ResumeFailed Api.Error
+    | ResumeRetryable Api.Error
+    | ResumeRequested String
+    | ResumeUnknown String
+
+
 type alias Model =
     { input : String
     , status : Status
@@ -52,6 +62,9 @@ type alias Model =
     , logsTaskId : Maybe String
     , cancelStatus : CancelStatus
     , cancelRequest : Int
+    , resumeStatuses : Dict.Dict String ResumeStatus
+    , resumeRequest : Int
+    , resumeTokens : Dict.Dict String Int
     , refreshRequest : Int
     , refreshing : Bool
     , refreshError : Maybe Api.Error
@@ -72,6 +85,10 @@ type Msg
     | ConfirmCancel
     | DismissCancel
     | GotCancel Int String (Result Api.Error Api.CancelTask)
+    | ResumeTask
+    | ConfirmResume
+    | DismissResume
+    | GotResume Int String (Result Api.Error Api.ResumeTask)
     | RefreshSession
     | GotRefresh Int String (Result Api.Error Api.SessionDetail)
     | SelectSession String
@@ -93,6 +110,9 @@ init _ =
       , logsTaskId = Nothing
       , cancelStatus = CancelIdle
       , cancelRequest = 0
+      , resumeStatuses = Dict.empty
+      , resumeRequest = 0
+      , resumeTokens = Dict.empty
       , refreshRequest = 0
       , refreshing = False
       , refreshError = Nothing
@@ -137,6 +157,13 @@ update msg model =
 
                                     Err _ ->
                                         model.sessions
+                            , resumeStatuses =
+                                case result of
+                                    Ok detail ->
+                                        Dict.update taskId (Maybe.map (reconcileResume detail)) model.resumeStatuses
+
+                                    Err _ ->
+                                        model.resumeStatuses
                           }
                         , Cmd.none
                         )
@@ -293,6 +320,131 @@ update msg model =
                 _ ->
                     ( model, Cmd.none )
 
+        ResumeTask ->
+            case model.status of
+                Loaded detail ->
+                    if resumable detail.session.state && resumeActionable (resumeStatusFor model detail.session.taskId) then
+                        ( { model
+                            | resumeStatuses =
+                                Dict.insert detail.session.taskId ResumeConfirming model.resumeStatuses
+                          }
+                        , Cmd.none
+                        )
+
+                    else
+                        ( model, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        ConfirmResume ->
+            case model.status of
+                Loaded detail ->
+                    case ( resumeStatusFor model detail.session.taskId, currentAttemptId detail ) of
+                        ( ResumeConfirming, Just baseline ) ->
+                            if resumable detail.session.state then
+                                let
+                                    taskId =
+                                        detail.session.taskId
+
+                                    requestId =
+                                        model.resumeRequest + 1
+                                in
+                                ( { model
+                                    | resumeStatuses =
+                                        Dict.insert taskId (ResumePending baseline) model.resumeStatuses
+                                    , resumeRequest = requestId
+                                    , resumeTokens =
+                                        Dict.insert taskId requestId model.resumeTokens
+                                    , refreshRequest = model.refreshRequest + 1
+                                    , refreshing = False
+                                    , refreshError = Nothing
+                                  }
+                                , Api.resumeTask taskId (GotResume requestId taskId)
+                                )
+
+                            else
+                                ( model, Cmd.none )
+
+                        _ ->
+                            ( model, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        DismissResume ->
+            case model.status of
+                Loaded detail ->
+                    if resumeStatusFor model detail.session.taskId == ResumeConfirming then
+                        ( { model
+                            | resumeStatuses =
+                                Dict.insert detail.session.taskId ResumeIdle model.resumeStatuses
+                          }
+                        , Cmd.none
+                        )
+
+                    else
+                        ( model, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        GotResume requestId taskId result ->
+            if Dict.get taskId model.resumeTokens /= Just requestId then
+                ( model, Cmd.none )
+
+            else
+                case Dict.get taskId model.resumeStatuses of
+                    Just (ResumePending baseline) ->
+                        let
+                            status =
+                                case result of
+                                    Ok response ->
+                                        if response.taskId == taskId then
+                                            ResumeRequested response.attemptId
+
+                                        else
+                                            ResumeUnknown baseline
+
+                                    Err error ->
+                                        resumeErrorStatus baseline error
+
+                            updatedModel =
+                                { model
+                                    | resumeStatuses =
+                                        Dict.insert taskId status model.resumeStatuses
+                                }
+                        in
+                        case ( model.status, result ) of
+                            ( Loaded detail, Ok response ) ->
+                                if detail.session.taskId == taskId && response.taskId == taskId then
+                                    let
+                                        updated =
+                                            applyResumeResponse detail response
+                                    in
+                                    startRefresh
+                                        { updatedModel
+                                            | status = Loaded updated
+                                            , sessions = syncSummary updated model.sessions
+                                        }
+                                        taskId
+
+                                else
+                                    ( updatedModel, Cmd.none )
+
+                            ( Loaded detail, Err error ) ->
+                                if detail.session.taskId == taskId && error == Api.TaskNotResumable then
+                                    startRefresh updatedModel taskId
+
+                                else
+                                    ( updatedModel, Cmd.none )
+
+                            _ ->
+                                ( updatedModel, Cmd.none )
+
+                    _ ->
+                        ( model, Cmd.none )
+
         GotCancel requestId taskId result ->
             if requestId /= model.cancelRequest then
                 ( model, Cmd.none )
@@ -331,7 +483,7 @@ update msg model =
         RefreshSession ->
             case model.status of
                 Loaded detail ->
-                    if model.refreshing || model.cancelStatus == CancelPending then
+                    if model.refreshing || model.cancelStatus == CancelPending || resumePending model detail.session.taskId then
                         ( model, Cmd.none )
 
                     else
@@ -356,6 +508,8 @@ update msg model =
                                     in
                                     ( { model
                                         | status = Loaded refreshed
+                                        , resumeStatuses =
+                                            Dict.update taskId (Maybe.map (reconcileResume refreshed)) model.resumeStatuses
                                         , refreshing = False
                                         , refreshError = Nothing
                                         , sessions = syncSummary refreshed model.sessions
@@ -421,6 +575,39 @@ loadSession model taskId =
 currentAttemptId : Api.SessionDetail -> Maybe String
 currentAttemptId detail =
     Maybe.map .attemptId (Api.currentAttempt detail)
+
+
+resumable : String -> Bool
+resumable state =
+    state == "succeeded" || state == "failed" || state == "cancelled"
+
+
+resumeActionable : ResumeStatus -> Bool
+resumeActionable status =
+    case status of
+        ResumeIdle ->
+            True
+
+        ResumeRetryable _ ->
+            True
+
+        _ ->
+            False
+
+
+resumePending : Model -> String -> Bool
+resumePending model taskId =
+    case resumeStatusFor model taskId of
+        ResumePending _ ->
+            True
+
+        _ ->
+            False
+
+
+resumeStatusFor : Model -> String -> ResumeStatus
+resumeStatusFor model taskId =
+    Maybe.withDefault ResumeIdle (Dict.get taskId model.resumeStatuses)
 
 
 cancellable : String -> Bool
@@ -530,6 +717,97 @@ normalizeTimestamp value =
                 Nothing
 
 
+reconcileResume : Api.SessionDetail -> ResumeStatus -> ResumeStatus
+reconcileResume detail status =
+    case status of
+        ResumeRequested attemptId ->
+            if List.any (\attempt -> attempt.attemptId == attemptId) detail.attempts then
+                ResumeIdle
+
+            else
+                status
+
+        ResumeUnknown baseline ->
+            case currentAttemptId detail of
+                Just attemptId ->
+                    if attemptId /= baseline then
+                        ResumeIdle
+
+                    else
+                        status
+
+                Nothing ->
+                    status
+
+        ResumeFailed error ->
+            if error == Api.TaskNotResumable && resumable detail.session.state then
+                ResumeRetryable error
+
+            else
+                status
+
+        ResumeRetryable error ->
+            if resumable detail.session.state then
+                status
+
+            else
+                ResumeFailed error
+
+        _ ->
+            status
+
+
+resumeErrorStatus : String -> Api.Error -> ResumeStatus
+resumeErrorStatus baseline error =
+    case error of
+        Api.BackendUnavailable ->
+            ResumeUnknown baseline
+
+        Api.InvalidResponse ->
+            ResumeUnknown baseline
+
+        Api.BackendError status ->
+            if status >= 500 then
+                ResumeUnknown baseline
+
+            else
+                ResumeFailed error
+
+        _ ->
+            ResumeFailed error
+
+
+applyResumeResponse : Api.SessionDetail -> Api.ResumeTask -> Api.SessionDetail
+applyResumeResponse detail response =
+    let
+        session =
+            detail.session
+    in
+    { detail
+        | session = { session | state = response.state }
+        , attempts =
+            if List.any (\attempt -> attempt.attemptId == response.attemptId) detail.attempts then
+                List.map
+                    (\attempt ->
+                        if attempt.attemptId == response.attemptId then
+                            { attempt | state = response.state }
+
+                        else
+                            attempt
+                    )
+                    detail.attempts
+
+            else
+                detail.attempts
+                    ++ [ { attemptId = response.attemptId
+                         , state = response.state
+                         , startedAt = Nothing
+                         , finishedAt = Nothing
+                         }
+                       ]
+    }
+
+
 applyCancelResponse : Api.SessionDetail -> Api.CancelTask -> Api.SessionDetail
 applyCancelResponse detail response =
     let
@@ -618,7 +896,7 @@ view model =
     main_ [ class "page" ]
         [ h1 [] [ text "inner-loop task inspector" ]
         , p [ class "lede" ]
-            [ text "View persisted tasks and explicitly request cancellation. This page does not create or resume tasks." ]
+            [ text "View persisted tasks and explicitly request cancellation or resume. This page does not create tasks." ]
         , viewSessions model
         , section [ class "lookup" ]
             [ label [ for "task-id" ] [ text "Task ID" ]
@@ -754,7 +1032,7 @@ viewSession model detail =
             , button
                 [ class "secondary"
                 , onClick RefreshSession
-                , disabled (model.refreshing || model.cancelStatus == CancelPending)
+                , disabled (model.refreshing || model.cancelStatus == CancelPending || resumePending model detail.session.taskId)
                 ]
                 [ text (if model.refreshing then "Refreshing..." else "Refresh") ]
             ]
@@ -768,6 +1046,7 @@ viewSession model detail =
             Nothing ->
                 text ""
         , viewCancel model detail
+        , viewResume model detail
         , Html.node "dl" []
             [ definition "Created" detail.session.createdAt
             , definition "Updated" detail.session.updatedAt
@@ -851,6 +1130,89 @@ viewCancel model detail =
 
             CancelRequested ->
                 p [ class "notice" ] [ text ("Cancellation accepted. Current state: " ++ detail.session.state) ]
+
+
+viewResume : Model -> Api.SessionDetail -> Html Msg
+viewResume model detail =
+    let
+        status =
+            resumeStatusFor model detail.session.taskId
+    in
+    if not (resumable detail.session.state) then
+        case status of
+            ResumeRequested attemptId ->
+                p [ class "notice" ]
+                    [ text ("Resume accepted for " ++ attemptId ++ ". Current state: " ++ detail.session.state) ]
+
+            ResumePending _ ->
+                p [ class "hint" ] [ text "Starting a new attempt..." ]
+
+            ResumeFailed error ->
+                div [ class "error", attributeRole "alert" ]
+                    [ strong [] [ text "Cannot resume task" ]
+                    , p [] [ text (Api.errorMessage error) ]
+                    ]
+
+            ResumeRetryable error ->
+                div [ class "error", attributeRole "alert" ]
+                    [ strong [] [ text "Cannot resume task" ]
+                    , p [] [ text (Api.errorMessage error) ]
+                    ]
+
+            ResumeUnknown _ ->
+                viewResumeUnknown
+
+            _ ->
+                text ""
+
+    else
+        case status of
+            ResumeIdle ->
+                div [ class "actions" ]
+                    [ button [ class "secondary", onClick ResumeTask ] [ text "Start a new attempt" ] ]
+
+            ResumeConfirming ->
+                div [ class "actions" ]
+                    [ span [] [ text "Start a new attempt for this finished task?" ]
+                    , button [ onClick ConfirmResume ] [ text "Start attempt" ]
+                    , button [ class "secondary", onClick DismissResume ] [ text "Keep finished" ]
+                    ]
+
+            ResumePending _ ->
+                p [ class "hint" ] [ text "Starting a new attempt..." ]
+
+            ResumeFailed error ->
+                div [ class "error", attributeRole "alert" ]
+                    [ strong [] [ text "Cannot resume task" ]
+                    , p [] [ text (Api.errorMessage error) ]
+                    ]
+
+            ResumeRetryable error ->
+                div [ class "error", attributeRole "alert" ]
+                    [ strong [] [ text "Cannot resume task" ]
+                    , p [] [ text (Api.errorMessage error) ]
+                    , if model.refreshing then
+                        text ""
+
+                      else
+                        button [ class "secondary", onClick ResumeTask ] [ text "Try again" ]
+                    ]
+
+            ResumeRequested attemptId ->
+                p [ class "notice" ]
+                    [ text ("Resume accepted for " ++ attemptId ++ ". Current state: " ++ detail.session.state) ]
+
+            ResumeUnknown _ ->
+                viewResumeUnknown
+
+
+viewResumeUnknown : Html Msg
+viewResumeUnknown =
+    div [ class "error", attributeRole "alert" ]
+        [ strong [] [ text "Resume outcome unknown" ]
+        , p [] [ text "The request may have succeeded. Refresh the task before trying again." ]
+        , button [ class "secondary", onClick RefreshSession ] [ text "Refresh task" ]
+        ]
 
 
 viewLogs : Model -> String -> Html Msg

@@ -10,6 +10,7 @@ const taskIdPattern = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 const sessionRoute = /^\/api\/v1\/sessions\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})$/;
 const taskLogsRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/logs$/;
 const taskCancelRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/cancel$/;
+const taskResumeRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/resume$/;
 
 const mimeTypes = new Map([
   [".css", "text/css; charset=utf-8"],
@@ -81,25 +82,30 @@ function serveStatic(request, response, root) {
 function proxyApi(request, response, apiBase) {
   if (request.method === "POST") {
     const cancelMatch = taskCancelRoute.exec(request.url);
-    if (cancelMatch === null) {
+    const resumeMatch = taskResumeRoute.exec(request.url);
+    if (cancelMatch === null && resumeMatch === null) {
       response.writeHead(405, {
         "content-type": "application/json; charset=utf-8",
         "allow": "GET",
       });
-      response.end(JSON.stringify({ error: { code: "read_only", message: "the inspector proxy only allows GET except for cancellation" } }));
+      response.end(JSON.stringify({ error: { code: "read_only", message: "the inspector proxy only allows GET except for cancellation and resume" } }));
       return;
     }
     if (!isSameOrigin(request)) {
-      sendJson(response, 403, { error: { code: "invalid_origin", message: "cancellation requires a same-origin request" } });
+      sendJson(response, 403, { error: { code: "invalid_origin", message: "the request requires a same-origin Origin" } });
       return;
     }
     const contentLength = request.headers["content-length"];
     if (request.headers["transfer-encoding"] !== undefined || (contentLength !== undefined && contentLength !== "0")) {
-      sendJson(response, 400, { error: { code: "invalid_request", message: "cancellation must not include a request body" } });
+      sendJson(response, 400, { error: { code: "invalid_request", message: "task actions must not include a request body" } });
       request.resume();
       return;
     }
-    proxyCancel(request, response, apiBase, cancelMatch[1]);
+    if (cancelMatch !== null) {
+      proxyTaskAction(request, response, apiBase, cancelMatch[1], "cancel");
+    } else {
+      proxyTaskAction(request, response, apiBase, resumeMatch[1], "resume", { "x-inner-loop-client": "web-dev" });
+    }
     return;
   }
   if (request.method !== "GET") {
@@ -163,18 +169,19 @@ function isSameOrigin(request) {
   return typeof origin === "string" && typeof host === "string" && origin === `http://${host.toLowerCase()}`;
 }
 
-function proxyCancel(request, response, apiBase, taskId) {
+function proxyTaskAction(request, response, apiBase, taskId, action, extraHeaders = {}) {
   const upstream = http.request(
     {
       protocol: apiBase.protocol,
       hostname: apiConnectionHostname(apiBase),
       port: apiBase.port,
       method: "POST",
-      path: `/v1/tasks/${taskId}/cancel`,
+      path: `/v1/tasks/${taskId}/${action}`,
       headers: {
         accept: "application/json",
         host: apiBase.host,
         "content-length": "0",
+        ...extraHeaders,
       },
     },
     (upstreamResponse) => {
