@@ -13,6 +13,7 @@ const taskCancelRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\
 const taskResumeRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/resume$/;
 const taskCreatePath = "/api/v1/tasks";
 const maxCreateBodyBytes = 256 * 1024;
+const createUpstreamTimeoutMillis = 200000;
 
 const mimeTypes = new Map([
   [".css", "text/css; charset=utf-8"],
@@ -232,9 +233,10 @@ function proxyCreate(request, response, apiBase) {
       return;
     }
     try {
-      JSON.parse(body.toString("utf8"));
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+      JSON.parse(text);
     } catch {
-      reject(400, "invalid_request", "task creation requires valid JSON");
+      reject(400, "invalid_request", "task creation requires valid UTF-8 JSON");
       return;
     }
     settled = true;
@@ -272,6 +274,9 @@ function proxyCreate(request, response, apiBase) {
       response.end(JSON.stringify({ error: { code: "backend_unavailable", message: "the API is unavailable" } }));
     });
 
+    upstream.setTimeout(createUpstreamTimeoutMillis, () => {
+      upstream.destroy(new Error("task creation upstream timed out"));
+    });
     upstream.end(body);
   });
 }

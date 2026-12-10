@@ -7,6 +7,8 @@ import Html exposing (Html, button, div, h1, h2, h3, input, label, li, main_, p,
 import Html.Attributes exposing (attribute, autocomplete, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
 import Platform.Sub as Sub
+import Process
+import Task
 
 
 type Status
@@ -56,6 +58,11 @@ type ResumeStatus
     | ResumeUnknown String
 
 
+createTimeoutMillis : Int
+createTimeoutMillis =
+    200000
+
+
 type alias Model =
     { input : String
     , status : Status
@@ -94,6 +101,7 @@ type Msg
     | EditCreate
     | ConfirmCreate
     | GotCreate Int (Result Api.Error Api.AcceptedTask)
+    | CreateTimedOut Int
     | Load
     | GotSession Int String (Result Api.Error Api.SessionDetail)
     | RefreshSessions
@@ -190,7 +198,13 @@ update msg model =
                     ( updated, Cmd.none )
 
                 Just taskRequest ->
-                    ( updated, Api.startTask taskRequest (GotCreate updated.createRequest) )
+                    ( updated
+                    , Cmd.batch
+                        [ Api.startTask taskRequest (GotCreate updated.createRequest)
+                        , Process.sleep (toFloat createTimeoutMillis)
+                            |> Task.perform (\_ -> CreateTimedOut updated.createRequest)
+                        ]
+                    )
 
         GotCreate requestId result ->
             if requestId /= model.createRequest then
@@ -214,6 +228,18 @@ update msg model =
 
                         else
                             ( { model | createStatus = CreateFailed error }, Cmd.none )
+
+        CreateTimedOut requestId ->
+            if requestId == model.createRequest && model.createStatus == CreatePending then
+                ( { model
+                    | createStatus = CreateUnknown
+                    , createRequest = model.createRequest + 1
+                  }
+                , Cmd.none
+                )
+
+            else
+                ( model, Cmd.none )
 
         Load ->
             let
@@ -1198,7 +1224,7 @@ viewCreateReview : Model -> Html Msg
 viewCreateReview model =
     div []
         [ Html.node "dl" []
-            [ definition "Prompt" (String.trim model.createPrompt)
+            [ definitionPreformatted "Prompt" (String.trim model.createPrompt)
             , definition "Repository" (Maybe.withDefault "server default" (optionalText model.createRepository))
             , definition "Model" (Maybe.withDefault "server default" (optionalText model.createModel))
             , definition "Resources" "server default"
@@ -1605,6 +1631,14 @@ definition term value =
     div [ class "definition" ]
         [ Html.node "dt" [] [ text term ]
         , Html.node "dd" [] [ text value ]
+        ]
+
+
+definitionPreformatted : String -> String -> Html Msg
+definitionPreformatted term value =
+    div [ class "definition" ]
+        [ Html.node "dt" [] [ text term ]
+        , Html.node "dd" [ class "preformatted" ] [ text value ]
         ]
 
 

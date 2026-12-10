@@ -47,8 +47,9 @@ The proxy accepts only validated `GET /api/v1/sessions` list queries,
 `POST /api/v1/tasks/<task-id>/resume`, both with no query string and no request
 body. Creation requires `application/json`, a declared body of at most 256 KiB,
 and no transfer encoding; the proxy rejects an incomplete or invalid JSON body
-before contacting the API. Each POST must carry an `Origin` exactly matching the
-validated loopback Host. The proxy does not forward `Origin`; creation and
+before contacting the API. A task-creation wait is bounded; a timeout is shown as
+`Task acceptance unknown` and is not retried automatically. Each POST must carry
+an `Origin` exactly matching the validated loopback Host. The proxy does not forward `Origin`; creation and
 resume add the self-declared `X-Inner-Loop-Client: web-dev` label. Other API
 paths, methods, and query strings are rejected before any upstream request.
 Requests whose Host authority is not `127.0.0.1`, `localhost`, or `[::1]` on the

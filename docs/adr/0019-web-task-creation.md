@@ -64,7 +64,9 @@ repository/model/resource policy.
   creation failure or trigger another POST; retry only the detail read. If the
   POST response is lost or a 5xx response leaves the outcome ambiguous, show
   `Task acceptance unknown` and direct the operator to the session list without
-  automatic retry. Surface API validation, repository, and model errors without
+  automatic retry. Bound the browser wait and the proxy's upstream request so a
+  hung response reaches the same unknown state instead of leaving the form
+  pending forever. Surface API validation, repository, and model errors without
   retrying automatically.
 - Keep creation, additional-instruction delivery, log streaming, production
   hosting, authentication, and audit identity scoped separately. Creation is a

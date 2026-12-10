@@ -102,6 +102,10 @@ dd {
   overflow-wrap: anywhere;
 }
 
+.preformatted {
+  white-space: pre-wrap;
+}
+
 .additional-instructions {
   display: flex;
   flex-direction: column;

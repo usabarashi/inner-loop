@@ -541,6 +541,39 @@ test("rejects a truncated task creation body without contacting upstream", async
   assert.equal(upstreamRequests.length, before);
 });
 
+test("rejects malformed UTF-8 task creation JSON", async () => {
+  const before = upstreamRequests.length;
+  const body = Buffer.concat([
+    Buffer.from('{"prompt":"'),
+    Buffer.from([0xff]),
+    Buffer.from('"}'),
+  ]);
+  const status = await new Promise((resolve, reject) => {
+    const request = http.request(
+      {
+        host: "127.0.0.1",
+        port: inspector.address().port,
+        path: "/api/v1/tasks",
+        method: "POST",
+        headers: {
+          origin: inspectorBase,
+          "content-type": "application/json",
+          "content-length": String(body.length),
+        },
+      },
+      (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode));
+      },
+    );
+    request.on("error", reject);
+    request.end(body);
+  });
+
+  assert.equal(status, 400);
+  assert.equal(upstreamRequests.length, before);
+});
+
 test("rejects chunked task creation", async () => {
   const before = upstreamRequests.length;
   const status = await new Promise((resolve, reject) => {
