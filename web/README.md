@@ -2,10 +2,10 @@
 
 Development-only Elm client for persisted tasks. It lists recent sessions from
 `GET /v1/sessions`, loads more with the API cursor, and shows a selected task's
-current state, attempt history, changed files, and log cursor from
-`GET /v1/sessions/{task_id}`. A task can be created from a prompt with an
-optional repository allowlist ID and model; resource overrides are not exposed
-and the server defaults apply. Logs are loaded on demand from
+current state, attempt history (state, step, timestamps), changed files, and
+log cursor from `GET /v1/sessions/{task_id}`. A task can be created from a
+prompt with an optional repository allowlist ID and model; resource overrides
+are not exposed and the server defaults apply. Logs are loaded on demand from
 `GET /v1/tasks/{task_id}/logs`. A queued, starting, or running task can be
 cancelled, and a terminal non-interrupted task can be resumed, each after a
 separate confirmation. Creation, cancellation, and resume are the only writes;

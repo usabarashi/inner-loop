@@ -81,6 +81,7 @@ button:disabled {
 
 .client,
 .cursor,
+.attempt-step,
 .attempt-times {
   color: #5c5c57;
   font-size: 0.9rem;
@@ -234,6 +235,7 @@ dd {
   .hint,
   .client,
   .cursor,
+  .attempt-step,
   .attempt-times,
   dt {
     color: #b7b3a9;

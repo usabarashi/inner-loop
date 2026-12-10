@@ -65,6 +65,7 @@ type alias SessionInfo =
 type alias Attempt =
     { attemptId : String
     , state : String
+    , step : Maybe String
     , startedAt : Maybe String
     , finishedAt : Maybe String
     }
@@ -442,9 +443,10 @@ decodeClient =
 
 decodeAttempt : Decoder Attempt
 decodeAttempt =
-    Decode.map4 Attempt
+    Decode.map5 Attempt
         (Decode.field "attempt_id" Decode.string)
         (Decode.field "state" Decode.string)
+        (Decode.maybe (Decode.field "step" Decode.string))
         (Decode.maybe (Decode.field "started_at" Decode.string))
         (Decode.maybe (Decode.field "finished_at" Decode.string))
 
