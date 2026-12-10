@@ -13,7 +13,6 @@ const taskCancelRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\
 const taskResumeRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/resume$/;
 const taskCreatePath = "/api/v1/tasks";
 const maxCreateBodyBytes = 256 * 1024;
-const createUpstreamTimeoutMillis = 200000;
 
 const mimeTypes = new Map([
   [".css", "text/css; charset=utf-8"],
@@ -21,14 +20,14 @@ const mimeTypes = new Map([
   [".js", "text/javascript; charset=utf-8"],
 ]);
 
-export function createInspectorServer({ apiBase, root = webRoot }) {
+export function createInspectorServer({ apiBase, root = webRoot, createTimeoutMillis = 190000 }) {
   return http.createServer((request, response) => {
     if (!isLoopbackAuthority(request.headers.host, request.socket.localPort)) {
       sendJson(response, 400, { error: { code: "invalid_host", message: "invalid Host header" } });
       return;
     }
     if (request.url?.startsWith("/api/")) {
-      proxyApi(request, response, apiBase);
+      proxyApi(request, response, apiBase, createTimeoutMillis);
     } else {
       serveStatic(request, response, root);
     }
@@ -82,10 +81,10 @@ function serveStatic(request, response, root) {
   }
 }
 
-function proxyApi(request, response, apiBase) {
+function proxyApi(request, response, apiBase, createTimeoutMillis) {
   if (request.method === "POST") {
     if (request.url === taskCreatePath) {
-      proxyCreate(request, response, apiBase);
+      proxyCreate(request, response, apiBase, createTimeoutMillis);
       return;
     }
     const cancelMatch = taskCancelRoute.exec(request.url);
@@ -176,7 +175,7 @@ function isSameOrigin(request) {
   return typeof origin === "string" && typeof host === "string" && origin === `http://${host.toLowerCase()}`;
 }
 
-function proxyCreate(request, response, apiBase) {
+function proxyCreate(request, response, apiBase, createTimeoutMillis) {
   if (!isSameOrigin(request)) {
     sendJson(response, 403, { error: { code: "invalid_origin", message: "the request requires a same-origin Origin" } });
     request.resume();
@@ -261,21 +260,25 @@ function proxyCreate(request, response, apiBase) {
           "cache-control": "no-store",
         });
         upstreamResponse.pipe(response);
+        upstreamResponse.on("end", () => clearTimeout(deadline));
         upstreamResponse.on("close", () => {
+          clearTimeout(deadline);
           if (!upstreamResponse.complete) response.destroy();
         });
       },
     );
 
+    const deadline = setTimeout(() => {
+      upstream.destroy(new Error("task creation deadline exceeded"));
+    }, createTimeoutMillis);
     upstream.on("error", () => {
+      clearTimeout(deadline);
       if (!response.headersSent) {
         response.writeHead(502, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({ error: { code: "backend_unavailable", message: "the API is unavailable" } }));
+      } else {
+        response.destroy();
       }
-      response.end(JSON.stringify({ error: { code: "backend_unavailable", message: "the API is unavailable" } }));
-    });
-
-    upstream.setTimeout(createUpstreamTimeoutMillis, () => {
-      upstream.destroy(new Error("task creation upstream timed out"));
     });
     upstream.end(body);
   });

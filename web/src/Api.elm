@@ -230,10 +230,14 @@ resumeUrl taskId =
 
 startTask : TaskRequest -> (Result Error AcceptedTask -> msg) -> Cmd msg
 startTask request toMsg =
-    Http.post
-        { url = "/api/v1/tasks"
+    Http.request
+        { method = "POST"
+        , headers = []
+        , url = "/api/v1/tasks"
         , body = Http.jsonBody (encodeTaskRequest request)
         , expect = Http.expectStringResponse toMsg handleStartTaskResponse
+        , timeout = Just 200000
+        , tracker = Nothing
         }
 
 

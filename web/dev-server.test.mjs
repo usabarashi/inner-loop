@@ -414,6 +414,32 @@ test("rejects cancellation paths with queries or other methods", async () => {
   assert.equal(upstreamRequests.length, before);
 });
 
+test("bounds an unresponsive task creation upstream with an absolute deadline", async () => {
+  const silent = http.createServer((request) => {
+    request.resume();
+  });
+  await new Promise((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  const isolated = createInspectorServer({
+    apiBase: new URL(`http://127.0.0.1:${silent.address().port}`),
+    createTimeoutMillis: 25,
+  });
+  await new Promise((resolve) => isolated.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${isolated.address().port}`;
+  try {
+    const started = Date.now();
+    const response = await fetch(`${base}/api/v1/tasks`, {
+      method: "POST",
+      headers: { origin: base, "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "do work" }),
+    });
+    assert.equal(response.status, 502);
+    assert.ok(Date.now() - started < 1000);
+  } finally {
+    await new Promise((resolve) => isolated.close(resolve));
+    await new Promise((resolve) => silent.close(resolve));
+  }
+});
+
 test("forwards only a same-origin JSON task creation request", async () => {
   const before = upstreamRequests.length;
   const response = await fetch(`${inspectorBase}/api/v1/tasks`, {

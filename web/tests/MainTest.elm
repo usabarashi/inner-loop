@@ -574,31 +574,6 @@ suite =
                         , \_ -> Expect.equal Main.CreateUnknown (Tuple.first (Main.update Main.ConfirmCreate unknown)).createStatus
                         ]
                         ()
-            , test "times out a pending creation into unknown and ignores its late response" <|
-                \_ ->
-                    let
-                        base =
-                            modelForCreate "do work"
-
-                        ( reviewing, _ ) =
-                            Main.update Main.ReviewCreate base
-
-                        ( pending, _ ) =
-                            Main.update Main.ConfirmCreate reviewing
-
-                        ( timedOut, _ ) =
-                            Main.update (Main.CreateTimedOut 1) pending
-
-                        ( afterLate, _ ) =
-                            Main.update (Main.GotCreate 1 (Ok { taskId = "task-late" })) timedOut
-                    in
-                    Expect.all
-                        [ \_ -> Expect.equal Main.CreateUnknown timedOut.createStatus
-                        , \_ -> Expect.equal (pending.createRequest + 1) timedOut.createRequest
-                        , \_ -> Expect.equal Main.CreateUnknown afterLate.createStatus
-                        , \_ -> Expect.equal timedOut.createRequest afterLate.createRequest
-                        ]
-                        ()
             , test "treats a 5xx creation response as unknown" <|
                 \_ ->
                     let

@@ -289,6 +289,11 @@ createSuite =
             \_ ->
                 Api.handleStartTaskResponse (Http.BadStatus_ (metadata 500) "{\"error\":{\"code\":\"invalid_request\"}}")
                     |> Expect.equal (Err (Api.BackendError 500))
+        , test "maps a client timeout to an unavailable backend" <|
+            \_ ->
+                Api.handleStartTaskResponse Http.Timeout_
+                    |> isBackendUnavailable
+                    |> Expect.equal True
         , test "maps a 400 to an invalid task request" <|
             \_ ->
                 Api.handleStartTaskResponse (Http.BadStatus_ (metadata 400) "{}")
