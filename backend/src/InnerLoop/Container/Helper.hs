@@ -50,6 +50,7 @@ data HelperActions = HelperActions
   , helperStop :: String -> IO (Either String ())
   , helperDestroy :: String -> IO (Either String ())
   , helperClaimResume :: TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
+  , helperStartResume :: TaskId -> AttemptId -> Integer -> IO (Either String String)
   , helperFenceResume :: TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))
   , helperClaimGate :: MVar ()
   , helperClaimStatus :: TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))
@@ -230,6 +231,26 @@ handleContainerRequest containers actions request =
                         _ -> current
                     pure (ContainerFailed "claim_failed")
                   Left _ -> pure (ContainerFailed "claim_failed")
+    StartResume tid aid expected ->
+      withMVar (helperClaimGate actions) $ \_ -> do
+        current <- readState containers tid
+        case current of
+          Just (Resuming containerId) -> do
+            result <- safeAction (helperStartResume actions tid aid expected)
+            case result of
+              Right startedId -> do
+                published <- publishRunning containers tid (Resuming containerId) (Running startedId)
+                pure (if published then ContainerResumeStarted else ContainerFailed "not_ready")
+              Left (ActionRejected code)
+                | code `elem` ["not_claimed", "already_started", "generation_mismatch", "resume_state_unreadable", "invalid_task_id", "not_ready"] ->
+                    pure (ContainerFailed code)
+                | otherwise -> do
+                    setState containers tid (Resuming containerId) (Unknown containerId)
+                    pure (ContainerFailed code)
+              Left ActionThrew -> do
+                setState containers tid (Resuming containerId) (Unknown containerId)
+                pure (ContainerFailed "start_failed")
+          _ -> pure (ContainerFailed "not_ready")
     FenceResume tid aid -> do
       result <- safeAction (helperFenceResume actions tid aid)
       pure $ case result of
@@ -280,6 +301,13 @@ handleContainerRequest containers actions request =
 
 readState :: MVar (Map TaskId ContainerState) -> TaskId -> IO (Maybe ContainerState)
 readState containers tid = Map.lookup tid <$> readMVar containers
+
+publishRunning :: MVar (Map TaskId ContainerState) -> TaskId -> ContainerState -> ContainerState -> IO Bool
+publishRunning containers tid expected replacement =
+  modifyMVar containers $ \current ->
+    pure $ case Map.lookup tid current of
+      Just state | state == expected -> (Map.insert tid replacement current, True)
+      _ -> (current, False)
 
 setState :: MVar (Map TaskId ContainerState) -> TaskId -> ContainerState -> ContainerState -> IO ()
 setState containers tid expected replacement =

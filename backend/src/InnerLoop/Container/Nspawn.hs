@@ -18,7 +18,7 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, finally, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.Bits ((.&.))
 import Data.List (isPrefixOf)
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -32,7 +32,7 @@ import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, 
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory, takeFileName)
-import System.IO (Handle)
+import System.IO (Handle, hPutStrLn, stderr)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Files (FileStatus, fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setFileMode, setOwnerAndGroup)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
@@ -92,6 +92,11 @@ data ContainerSlot
   | CleanupPending Integer RunningContainer
   | Cleaning Integer RunningContainer
   | DestroyFailed Integer RunningContainer
+
+data LaunchMode
+  = FreshLaunch
+  | ResumeLaunch AttemptId Integer
+  deriving (Eq, Show)
 
 data RunningContainer
   = LiveContainer (Maybe ProcessHandle) (IO ExitCode) (Maybe String) (MVar (Maybe ExitCode)) (Maybe CPid)
@@ -154,6 +159,7 @@ nspawnActions config = do
       , helperStop = stopContainer config containers
       , helperDestroy = destroyContainer config containers
       , helperClaimResume = claimResumeContainer config
+      , helperStartResume = startResumeContainer config containers generations
       , helperFenceResume = fenceResumeContainer config
       , helperClaimGate = claimGate
       , helperClaimStatus = claimStatusContainer config
@@ -312,18 +318,81 @@ allocateGeneration config generations = do
     Left _ -> throwIO WorkspaceCreateFailed
     Right value -> pure value
 
+recordGenerationAtLeast :: NspawnConfig -> IORef Integer -> Integer -> IO Integer
+recordGenerationAtLeast config generations target = do
+  result <- try (Resume.withResumeTaskLock (nspawnWorkspaceRoot config) "generation" $ do
+    stored <- State.readGenerationRecord (State.globalGenerationPath (nspawnWorkspaceRoot config))
+    case stored of
+      Left err -> ioError (userError err)
+      Right current -> do
+        let next = max target (maybe 0 id current)
+        _ <- atomicModifyIORef' generations (\value -> (max value next, ()))
+        State.writeGenerationRecord (State.globalGenerationPath (nspawnWorkspaceRoot config)) next
+        pure target) :: IO (Either IOException Integer)
+  case result of
+    Left _ -> throwIO WorkspaceCreateFailed
+    Right value -> pure value
+
 startContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> IO (Either String String)
-startContainer config containers generations tid = mask $ \restore -> do
+startContainer config containers generations tid = startContainerWith FreshLaunch config containers generations tid
+
+startResumeContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> AttemptId -> Integer -> IO (Either String String)
+startResumeContainer config containers generations tid aid expected
+  | reservedContainerId (T.unpack (taskIdText tid)) = pure (Left "invalid_task_id")
+  | otherwise = do
+      state <- Resume.readResumeState (nspawnWorkspaceRoot config) (taskIdText tid)
+      case state of
+        Left _ -> pure (Left "resume_state_unreadable")
+        Right value ->
+          case Map.lookup (attemptIdText aid) (Resume.resumeClaims value) of
+            Nothing -> pure (Left "not_claimed")
+            Just claim
+              | Resume.claimPhase claim == Resume.Started -> pure (Left "already_started")
+              | Resume.claimStoppedGeneration claim /= expected -> pure (Left "generation_mismatch")
+              | otherwise -> do
+                  let task = taskIdText tid
+                  marked <- Resume.hasLaunchMarker (nspawnWorkspaceRoot config) task
+                  if marked
+                    then pure (Left "launch_unknown")
+                    else do
+                      written <- try (Resume.writeLaunchMarker (nspawnWorkspaceRoot config) task) :: IO (Either IOException ())
+                      case written of
+                        Left _ -> pure (Left "launch_marker_failed")
+                        Right () -> do
+                          result <- startContainerWith (ResumeLaunch aid expected) config containers generations tid
+                          case result of
+                            Right containerId -> do
+                              _ <- try (Resume.removeLaunchMarker (nspawnWorkspaceRoot config) task) :: IO (Either IOException ())
+                              pure (Right containerId)
+                            Left code
+                              | code `elem` ["not_ready", "invalid_workspace", "workspace_missing", "cleanup_pending", "invalid_task_id"] -> do
+                                  _ <- try (Resume.removeLaunchMarker (nspawnWorkspaceRoot config) task) :: IO (Either IOException ())
+                                  pure (Left code)
+                              | otherwise -> pure (Left code)
+
+startContainerWith :: LaunchMode -> NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> IO (Either String String)
+startContainerWith mode config containers generations tid = mask $ \restore -> do
   when (hookSystemd (nspawnHooks config) && isNothing (State.launchUnitName (taskIdText tid) 1)) (throwIO InvalidTaskId)
   workspace <- restore (workspacePath tid)
   case workspace of
     Left message -> pure (Left message)
     Right directory -> do
-      generation <- allocateGeneration config generations
+      generation <- case mode of
+        FreshLaunch -> allocateGeneration config generations
+        ResumeLaunch _ expected -> recordGenerationAtLeast config generations (expected + 1)
       reserved <- modifyMVar containers $ \current ->
         case Map.lookup containerId current of
-          Nothing -> pure (Map.insert containerId (Reserved generation) current, Right ())
+          Nothing
+            | isFreshLaunch mode -> pure (Map.insert containerId (Reserved generation) current, Right ())
+          Nothing
+            | ResumeLaunch _ _ <- mode -> pure (Map.insert containerId (Reserved generation) current, Right ())
+          Just (Active currentGeneration _)
+            | ResumeLaunch _ expected <- mode
+            , currentGeneration == expected -> pure (Map.insert containerId (Reserved generation) current, Right ())
           Just (CleanupPending pendingGeneration pendingContainer) -> pure (current, Left (Right (Just (pendingGeneration, pendingContainer))))
+          Just (DestroyFailed currentGeneration _)
+            | ResumeLaunch _ expected <- mode
+            , currentGeneration == expected -> pure (Map.insert containerId (Reserved generation) current, Right ())
           Just (DestroyFailed _ _) -> pure (current, Left (Left "not_ready"))
           Just _ -> pure (current, Left (Right Nothing))
       case reserved of
@@ -340,19 +409,20 @@ startContainer config containers generations tid = mask $ \restore -> do
               reaped <- runCleanup config containers containerId pendingGeneration currentContainer
               if reaped
                 then do
-                  removeTaskState config containerId `finally` removeIfGeneration containers containerId pendingGeneration
-                  startContainer config containers generations tid
+                  removeTaskStateOrLaunchArtifacts mode config containerId pendingGeneration `finally` removeIfGeneration containers containerId pendingGeneration
+                  startContainerWith mode config containers generations tid
                 else pure (Left "cleanup_pending")
         Left (Right Nothing) -> pure (Left "already_started")
         Right () -> do
-          prepareWorkspace config directory
-            `onException` removeIfGeneration containers containerId generation
-          prepareSessionDirectory config containerId
-            `onException` do
-              _ <- try (removeWorkspace config directory) :: IO (Either IOException ())
-              removeIfGeneration containers containerId generation
+          when (isFreshLaunch mode) $ do
+            prepareWorkspace config directory
+              `onException` removeIfGeneration containers containerId generation
+            prepareSessionDirectory config containerId
+              `onException` do
+                _ <- try (removeWorkspace config directory) :: IO (Either IOException ())
+                removeIfGeneration containers containerId generation
           let cleanupSpawnFailure = do
-                removed <- try (removeTaskState config containerId) :: IO (Either IOException ())
+                removed <- try (removeTaskStateOrLaunchArtifacts mode config containerId generation) :: IO (Either IOException ())
                 case removed of
                   Left err | not (isDoesNotExistError err) ->
                     setDestroyFailed containers containerId generation FinishedContainer
@@ -472,12 +542,15 @@ startContainer config containers generations tid = mask $ \restore -> do
                     reaped <- runCleanup config containers containerId generation container
                     if reaped
                       then do
-                        case container of
-                          LiveContainer _ wait _ _ _ -> void (timeout 2000000 wait)
-                          RecoveredContainer _ _ -> pure ()
-                          FinishedContainer -> pure ()
-                        (removeTaskState config containerId >> removeIfGeneration containers containerId generation)
-                          `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
+                        waited <- case container of
+                          LiveContainer _ wait _ _ _ -> isJust <$> timeout 2000000 wait
+                          RecoveredContainer _ _ -> pure True
+                          FinishedContainer -> pure True
+                        if waited
+                          then
+                            (removeTaskStateOrLaunchArtifacts mode config containerId generation >> removeIfGeneration containers containerId generation)
+                              `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
+                          else setCleanupPending containers containerId generation container
                       else pure ()
               (do
                  when (hookSystemd (nspawnHooks config)) $
@@ -501,7 +574,18 @@ startContainer config containers generations tid = mask $ \restore -> do
                        pure (Map.insert containerId (Active generation (LiveContainer handle wait liveUnit exitVar groupId)) current, True)
                      _ -> pure (current, False)
                  if published
-                   then pure (Right containerId)
+                   then case mode of
+                     FreshLaunch -> pure (Right containerId)
+                     ResumeLaunch aid _ -> do
+                       marked <- try (Resume.transitionResumeStateIO (nspawnWorkspaceRoot config) (taskIdText tid) $ \state ->
+                         pure $ case Resume.markStarted (attemptIdText aid) generation state of
+                           Left err -> Left (resumeErrorCode err)
+                           Right next -> Right ((), next)) :: IO (Either IOException (Either String ()))
+                       case marked of
+                         Right (Right ()) -> pure (Right containerId)
+                         _ -> do
+                           cleanupStart
+                           pure (Left "claim_failed")
                    else do
                      let cleanedContainer = LiveContainer handle wait liveUnit exitVar groupId
                      claimCleanup containers containerId generation cleanedContainer
@@ -526,6 +610,17 @@ startContainer config containers generations tid = mask $ \restore -> do
     validRelative root workspace =
       let relative = makeRelative root workspace
        in null relative || (not (".." `elem` splitDirectories relative) && not ("/" `isPrefixOf` relative))
+
+isFreshLaunch :: LaunchMode -> Bool
+isFreshLaunch FreshLaunch = True
+isFreshLaunch (ResumeLaunch _ _) = False
+
+removeTaskStateOrLaunchArtifacts :: LaunchMode -> NspawnConfig -> String -> Integer -> IO ()
+removeTaskStateOrLaunchArtifacts FreshLaunch config containerId generation = do
+  removeTaskState config containerId
+  removeLaunchArtifacts config containerId generation
+removeTaskStateOrLaunchArtifacts (ResumeLaunch _ _) config containerId generation =
+  removeLaunchArtifacts config containerId generation
 
 createWorkspaceDirectory :: FilePath -> IO ()
 createWorkspaceDirectory path = do
@@ -933,7 +1028,7 @@ terminateGroup handle groupId = do
     Just value -> do
       sent <- try (signalProcess sigTERM (negate value)) :: IO (Either IOException ())
       case sent of
-        Left _ -> do
+        Left err -> do
           reaped <- timeout 2000000 (waitForProcess handle)
           alive <- groupAlive value
           pure (maybe False (const (alive == Just False)) reaped)
@@ -945,17 +1040,18 @@ terminateGroup handle groupId = do
               case alive of
                 Just True -> killGroup value
                 Just False -> pure True
-                Nothing -> pure False
+                Nothing -> groupGone value
             Nothing -> do
               killed <- try (signalProcess sigKILL (negate value)) :: IO (Either IOException ())
               case killed of
-                Left _ -> do
+                Left err -> do
                   reaped <- timeout 2000000 (waitForProcess handle)
                   alive <- groupAlive value
                   pure (maybe False (const (alive == Just False)) reaped)
                 Right () -> do
-                  _ <- timeout 2000000 (waitForProcess handle)
-                  groupGone value
+                  reaped <- timeout 2000000 (waitForProcess handle)
+                  gone <- groupGone value
+                  pure (isJust reaped && gone)
   where
     groupAlive pid = do
       result <- try (signalProcess nullSignal (negate pid)) :: IO (Either IOException ())
@@ -963,7 +1059,7 @@ terminateGroup handle groupId = do
         Right () -> Just True
         Left err | isDoesNotExistError err -> Just False
         Left _ -> Nothing
-    groupGone pid = go (20 :: Int)
+    groupGone pid = go (50 :: Int)
       where
         go 0 = pure False
         go remaining = do
@@ -971,11 +1067,13 @@ terminateGroup handle groupId = do
           case alive of
             Just False -> pure True
             Just True -> threadDelay 100000 >> go (remaining - 1)
-            Nothing -> pure False
+            Nothing -> threadDelay 100000 >> go (remaining - 1)
     killGroup pid = do
       killed <- try (signalProcess sigKILL (negate pid)) :: IO (Either IOException ())
       case killed of
-        Left _ -> pure False
+        Left err
+          | isDoesNotExistError err -> groupGone pid
+          | otherwise -> pure False
         Right () -> groupGone pid
 minimalEnvironment :: IO [(String, String)]
 minimalEnvironment = pure [("PATH", "/run/current-system/sw/bin:/usr/bin:/bin")]
