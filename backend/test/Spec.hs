@@ -1873,6 +1873,67 @@ runTests = hspec $ do
         helperDestroy actions "task-2" `shouldReturn` Left "destroy_failed"
         doesFileExist (target </> "task-2" </> "keep") `shouldReturn` True
 
+    it "retains recovery cleanup eligibility when session removal fails" $
+      withSystemTempDirectory "inner-loop-nspawn-recovery-cleanup" $ \directory -> do
+        let workspace = directory </> "workspace"
+            sessionRoot = workspace </> "sessions"
+            sessionTaskDirectory = sessionRoot </> "task-2"
+            taskDirectory = workspace </> "task-2"
+            recordPath = State.statePath workspace "task-2"
+            accepted = State.acceptedPath workspace "task-2-1"
+            config = NspawnConfig
+              { nspawnExecutable = directory </> "systemd-nspawn"
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
+              }
+        createDirectoryIfMissing True (workspace </> "state")
+        createDirectoryIfMissing True taskDirectory
+        createDirectoryIfMissing True sessionTaskDirectory
+        setFileMode sessionRoot 0o777
+        State.writeLaunchRecord recordPath (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
+        State.writeAcceptedRecord accepted
+        actions <- nspawnActions config
+        doesFileExist recordPath `shouldReturn` True
+        doesDirectoryExist sessionTaskDirectory `shouldReturn` True
+        setFileMode sessionRoot 0o700
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        doesDirectoryExist sessionTaskDirectory `shouldReturn` False
+        doesFileExist recordPath `shouldReturn` False
+
+    it "retains launch records when spawn cleanup fails" $
+      withSystemTempDirectory "inner-loop-nspawn-spawn-cleanup" $ \directory -> do
+        let workspace = directory </> "workspace"
+            sessionRoot = workspace </> "sessions"
+            sessionTaskDirectory = sessionRoot </> "task-2"
+            recordPath = State.statePath workspace "task-2"
+            config = NspawnConfig
+              { nspawnExecutable = directory </> "systemd-nspawn"
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks
+                  { hookSystemd = True
+                  , hookBeforeSpawn = Just (setFileMode sessionRoot 0o777)
+                  , hookStartUnit = Just (\_ -> pure (Left "start failed"))
+                  , hookUnitPresence = Just (\_ -> pure UnitAbsent)
+                  }
+              }
+        createDirectoryIfMissing True workspace
+        actions <- nspawnActions config
+        helperStart actions runnerTaskId `shouldReturn` Left "start failed"
+        doesFileExist recordPath `shouldReturn` True
+        doesDirectoryExist sessionTaskDirectory `shouldReturn` True
+        setFileMode sessionRoot 0o700
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        doesDirectoryExist sessionTaskDirectory `shouldReturn` False
+        doesFileExist recordPath `shouldReturn` False
+
     it "preserves a legacy launch record whose task id is now reserved" $
       withSystemTempDirectory "inner-loop-nspawn-session-legacy" $ \directory -> do
         let workspace = directory </> "workspace"
