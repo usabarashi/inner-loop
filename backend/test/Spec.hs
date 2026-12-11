@@ -966,6 +966,10 @@ runTests = hspec $ do
           }
         started <- helperStart actions runnerTaskId
         started `shouldBe` Right "task-2"
+        let sessionTaskDirectory = taskDirectory </> "sessions"
+        doesDirectoryExist sessionTaskDirectory `shouldReturn` True
+        sessionStatus <- getFileStatus sessionTaskDirectory
+        fileMode sessionStatus .&. 0o777 `shouldBe` 0o700
         waitForFile (taskDirectory </> ".ready")
         waitForFile argsFile
         canonicalTask <- canonicalizePath taskDirectory
@@ -983,6 +987,8 @@ runTests = hspec $ do
           , "/nix/store:/nix/store"
           , "--bind"
           , canonicalTask <> ":/workspace"
+          , "--bind"
+          , canonicalTask </> "sessions" <> ":/sessions"
           , "--chdir"
           , "/workspace"
           , "--"
@@ -993,6 +999,10 @@ runTests = hspec $ do
           , "/sw/bin/fake-pi"
           , "--mode"
           , "json"
+          , "--session-dir"
+          , "/sessions"
+          , "--session-id"
+          , "task-2"
           , "--model"
           , "test/model"
           ]
@@ -1001,7 +1011,9 @@ runTests = hspec $ do
         stopped `shouldSatisfy` maybe False (either (const False) (const True))
         repeated <- helperWait actions "task-2"
         repeated `shouldBe` maybe (Left "timeout") id stopped
+        doesDirectoryExist sessionTaskDirectory `shouldReturn` True
         helperDestroy actions "task-2" `shouldReturn` Right ()
+        doesDirectoryExist sessionTaskDirectory `shouldReturn` False
         helperWait actions "task-2" `shouldReturn` Left "not_found"
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()

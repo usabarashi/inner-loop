@@ -27,13 +27,13 @@ import qualified InnerLoop.Container.Resume as Resume
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Container.Unit (UnitPresence (..), readUnitSnapshot, runSync, startUnit, stopUnit, unitPresence, waitUnitExit)
 import InnerLoop.Types (AttemptId, TaskId, attemptIdText, taskIdText)
-import System.Directory (canonicalizePath, doesDirectoryExist, removeDirectory, removeDirectoryRecursive)
+import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, removeDirectory, removeDirectoryRecursive)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory, takeFileName)
 import System.IO (Handle)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
-import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setOwnerAndGroup)
+import System.Posix.Files (FileStatus, fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setFileMode, setOwnerAndGroup)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CGid, CMode (..), CPid, CUid, Fd (..))
 import System.Posix.User (getEffectiveUserID)
@@ -334,6 +334,10 @@ startContainer config containers generations tid = mask $ \restore -> do
         Right () -> do
           prepareWorkspace config directory
             `onException` removeIfGeneration containers containerId generation
+          prepareSessionDirectory config directory
+            `onException` do
+              _ <- try (removeWorkspace config directory) :: IO (Either IOException ())
+              removeIfGeneration containers containerId generation
           let cleanupSpawnFailure =
                 ( when (hookSystemd (nspawnHooks config)) $ do
                     State.removeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (taskIdText tid <> "-" <> T.pack (show generation)))
@@ -363,6 +367,8 @@ startContainer config containers generations tid = mask $ \restore -> do
                 , nspawnStore config <> ":/nix/store"
                 , "--bind"
                 , directory <> ":/workspace"
+                , "--bind"
+                , sessionDirectory directory <> ":/sessions"
                 , "--chdir"
                 , "/workspace"
                 , "--"
@@ -373,6 +379,10 @@ startContainer config containers generations tid = mask $ \restore -> do
                 , nspawnPiPath config
                 , "--mode"
                 , "json"
+                , "--session-dir"
+                , "/sessions"
+                , "--session-id"
+                , T.unpack (taskIdText tid)
                 , "--model"
                 , nspawnModel config
                 ]
@@ -529,17 +539,44 @@ prepareWorkspace config path = do
       | isAlreadyExistsError err -> throwIO WorkspaceExists
       | otherwise -> throwIO WorkspaceCreateFailed
     Right () -> pure ()
-  owned <- try (applyOwner uid) :: IO (Either IOException ())
+  owned <- try (applyOwnership config uid path) :: IO (Either IOException ())
   case owned of
     Left _ -> do
       _ <- try (removeDirectory path) :: IO (Either IOException ())
       throwIO WorkspaceOwnershipFailed
     Right () -> pure ()
+
+applyOwnership :: NspawnConfig -> CUid -> FilePath -> IO ()
+applyOwnership config uid path =
+  case hookSetOwner (nspawnHooks config) of
+    Just setOwner -> setOwner path
+    Nothing | uid == 0 -> setOwnerAndGroup path workspaceUid workspaceGid
+    Nothing -> pure ()
+
+prepareSessionDirectory :: NspawnConfig -> FilePath -> IO ()
+prepareSessionDirectory config taskDirectory = do
+  uid <- getEffectiveUserID
+  let path = sessionDirectory taskDirectory
+  status <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
+  case status of
+    Right value
+      | isDirectory value -> configureSessionDirectory uid path
+      | otherwise -> throwIO WorkspaceCreateFailed
+    Left err
+      | isDoesNotExistError err -> do
+          created <- try (createDirectory path) :: IO (Either IOException ())
+          case created of
+            Left createErr
+              | isAlreadyExistsError createErr -> prepareSessionDirectory config taskDirectory
+              | otherwise -> throwIO WorkspaceCreateFailed
+            Right () -> configureSessionDirectory uid path
+      | otherwise -> throwIO WorkspaceCreateFailed
   where
-    applyOwner uid = case hookSetOwner (nspawnHooks config) of
-      Just setOwner -> setOwner path
-      Nothing | uid == 0 -> setOwnerAndGroup path workspaceUid workspaceGid
-      Nothing -> pure ()
+    configureSessionDirectory uid path = do
+      modeSet <- try (setFileMode path 0o700) :: IO (Either IOException ())
+      either (const (throwIO WorkspaceOwnershipFailed)) pure modeSet
+      owned <- try (applyOwnership config uid path) :: IO (Either IOException ())
+      either (const (throwIO WorkspaceOwnershipFailed)) pure owned
 
 removeWorkspace :: NspawnConfig -> FilePath -> IO ()
 removeWorkspace config path = maybe (removeDirectoryRecursive path) ($ path) (hookRemoveWorkspace (nspawnHooks config))
@@ -566,6 +603,9 @@ requireRootOwnedParent path = do
 
 workspaceDirectory :: NspawnConfig -> String -> IO FilePath
 workspaceDirectory config containerId = pure (nspawnWorkspaceRoot config </> containerId)
+
+sessionDirectory :: FilePath -> FilePath
+sessionDirectory taskDirectory = taskDirectory </> "sessions"
 
 workspaceUid :: CUid
 workspaceUid = 1000
