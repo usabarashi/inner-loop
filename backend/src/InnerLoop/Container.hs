@@ -25,6 +25,7 @@ data ContainerRequest
   | StopContainer TaskId
   | DestroyContainer TaskId
   | ClaimResume TaskId AttemptId Integer
+  | StartResume TaskId AttemptId Integer
   | FenceResume TaskId AttemptId
   deriving (Eq, Show)
 
@@ -49,6 +50,9 @@ encodeContainerRequest request =
     ClaimResume tid aid expected
       | expected < 1 -> Left "invalid expected generation"
       | otherwise -> Right (object ["op" .= ("claim_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected])
+    StartResume tid aid expected
+      | expected < 1 -> Left "invalid expected generation"
+      | otherwise -> Right (object ["op" .= ("start_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected])
     FenceResume tid aid -> Right (object ["op" .= ("fence_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid])
 
 decodeContainerRequest :: Value -> Either String ContainerRequest
@@ -68,6 +72,12 @@ decodeContainerRequest = parseEither parse
           expected <- value .: "expected_generation"
           unless (expected >= 1) (fail "invalid expected generation")
           pure (ClaimResume tid aid expected)
+        "start_resume" -> do
+          onlyKeys "request" ["op", "task_id", "attempt_id", "expected_generation"] value
+          aid <- value .: "attempt_id"
+          expected <- value .: "expected_generation"
+          unless (expected >= 1) (fail "invalid expected generation")
+          pure (StartResume tid aid expected)
         "fence_resume" -> do
           onlyKeys "request" ["op", "task_id", "attempt_id"] value
           aid <- value .: "attempt_id"

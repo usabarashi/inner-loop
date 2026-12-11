@@ -495,6 +495,7 @@ runTests = hspec $ do
           , StopContainer sampleTaskId
           , DestroyContainer sampleTaskId
           , ClaimResume sampleTaskId sampleAttemptId 2
+          , StartResume sampleTaskId sampleAttemptId 2
           , FenceResume sampleTaskId sampleAttemptId
           ]
         responses =
@@ -516,8 +517,10 @@ runTests = hspec $ do
       let attempt = rightOrFail (mkAttemptId "attempt-1")
       decodeContainerRequest (object ["op" .= ("claim_resume" :: T.Text), "task_id" .= sampleTaskId, "attempt_id" .= attempt, "expected_generation" .= (0 :: Integer)]) `shouldSatisfy` isLeft
       decodeContainerRequest (object ["op" .= ("claim_resume" :: T.Text), "task_id" .= sampleTaskId, "attempt_id" .= attempt, "expected_generation" .= (1 :: Integer), "path" .= ("/tmp" :: T.Text)]) `shouldSatisfy` isLeft
+      decodeContainerRequest (object ["op" .= ("start_resume" :: T.Text), "task_id" .= sampleTaskId, "attempt_id" .= attempt, "expected_generation" .= (0 :: Integer)]) `shouldSatisfy` isLeft
       decodeContainerRequest (object ["op" .= ("fence_resume" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
       encodeContainerRequest (ClaimResume sampleTaskId attempt 0) `shouldSatisfy` isLeft
+      encodeContainerRequest (StartResume sampleTaskId attempt 0) `shouldSatisfy` isLeft
     it "rejects unknown operations" $
       decodeContainerRequest (object ["op" .= ("exec" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
     it "rejects extra request fields" $
@@ -562,6 +565,7 @@ runTests = hspec $ do
             , helperStop = \_ -> pure (Right ())
             , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperStartResume = \_ _ _ -> pure (Left "not_ready")
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -639,6 +643,7 @@ runTests = hspec $ do
                   takeMVar destroyRelease
                   pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperStartResume = \_ _ _ -> pure (Left "not_ready")
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -701,6 +706,7 @@ runTests = hspec $ do
                   pure (Right (if n == 1 then "/invalid" else "container-1"))
               , helperDestroy = \_ -> modifyIORef' destroys (+ 1) >> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperStartResume = \_ _ _ -> pure (Left "not_ready")
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -853,6 +859,26 @@ runTests = hspec $ do
         `shouldReturn` ContainerFailed "not_ready"
       handleContainerRequest containers resumable (FenceResume sampleTaskId sampleAttemptId)
         `shouldReturn` ContainerResumeClaimed
+    it "starts a claimed resume and exposes the running container" $ do
+      containers <- newMVar Map.empty
+      let resumable = actions
+            { helperClaimResume = \_ _ _ -> pure (Right Claimed)
+            , helperStartResume = \_ aid expected -> pure (if expected == 1 && aid == sampleAttemptId then Right "container-1" else Left "not_claimed")
+            }
+      _ <- handleContainerRequest containers resumable (StartContainer sampleTaskId)
+      handleContainerRequest containers resumable (StopContainer sampleTaskId)
+        `shouldReturn` ContainerStopped
+      handleContainerRequest containers resumable (ClaimResume sampleTaskId sampleAttemptId 1)
+        `shouldReturn` ContainerResumeClaimed
+      handleContainerRequest containers resumable (StartResume sampleTaskId sampleAttemptId2 1)
+        `shouldReturn` ContainerFailed "not_claimed"
+      handleContainerRequest containers resumable (StartResume sampleTaskId sampleAttemptId 1)
+        `shouldReturn` ContainerResumeStarted
+      handleContainerRequest containers resumable (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 0 Nothing
+      handleContainerRequest containers resumable (StartResume sampleTaskId sampleAttemptId2 1)
+        `shouldReturn` ContainerFailed "not_ready"
+
     it "reconciles a thrown claim against the durable phase" $ do
       containers <- newMVar Map.empty
       let claimed = actions
@@ -1071,6 +1097,50 @@ runTests = hspec $ do
         afterDestroy `shouldBe` Right emptyResumeState
         doesFileExist (resumePath workspace "task-3" <> ".lock") `shouldReturn` True
         helperClaimResume actions (rightOrFail (mkTaskId "task-3")) attempt 1 `shouldReturn` Left "workspace_missing"
+
+    it "starts a resumed generation after a claim" $
+      withSystemTempDirectory "inner-loop-nspawn-resume-start" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+            argsFile = directory </> "resume-args"
+            attempt = rightOrFail (mkAttemptId "resume-1")
+        createDirectoryIfMissing True workspace
+        writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " <> argsFile <> "\ntrap '' TERM\ntouch .ready\nexit 0\n")
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        waitForFile (taskDirectory </> ".ready")
+        helperStop actions "task-2" `shouldReturn` Right ()
+        writePiSession workspace "task-2"
+        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
+        helperStartResume actions runnerTaskId attempt 1 `shouldReturn` Right "task-2"
+        let waitForExit = do
+              result <- helperWait actions "task-2"
+              case result of
+                Right (0, Nothing) -> pure ()
+                Left "not_ready" -> threadDelay 100000 >> waitForExit
+                _ -> expectationFailure ("unexpected wait result: " <> show result)
+        timeout 3000000 waitForExit `shouldReturn` Just ()
+        state <- expectRight =<< readResumeState workspace "task-2"
+        resumeCurrentGeneration state `shouldBe` Just 2
+        fmap claimPhase (Map.lookup "resume-1" (resumeClaims state)) `shouldBe` Just Started
+        invocations <- lines <$> readFile argsFile
+        length invocations `shouldBe` 2
+        case invocations of
+          [_first, second] -> do
+            second `shouldSatisfy` isInfixOf ("--session-dir /sessions")
+            second `shouldSatisfy` isInfixOf "--session-id task-2"
+            second `shouldSatisfy` isInfixOf ("sessions" </> "task-2" <> ":/sessions")
+          _ -> expectationFailure (show invocations)
 
     it "serializes destroy behind a claim transition" $
       withSystemTempDirectory "inner-loop-nspawn-claim-destroy" $ \directory -> do
@@ -1451,6 +1521,74 @@ runTests = hspec $ do
         doesDirectoryExist taskDirectory `shouldReturn` True
         helperClaimResume restarted runnerTaskId attempt 1 `shouldReturn` Left "stop_pending"
 
+  describe "nspawn resume launch failure" $ do
+    it "stops and reaps a launched container when Started cannot be recorded" $
+      withSystemTempDirectory "inner-loop-nspawn-resume-mark" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            pidFile = directory </> "pids"
+            script = directory </> "systemd-nspawn"
+            attempt = rightOrFail (mkAttemptId "resume-1")
+        createDirectoryIfMissing True workspace
+        writeFile script ("#!/bin/sh\necho $$ >> " <> pidFile <> "\ntouch .ready\nwhile :; do sleep 1; done\n")
+        callProcess "chmod" ["755", script]
+        spawnCount <- newIORef (0 :: Int)
+        let waitForPids expected = go (100 :: Int)
+              where
+                go 0 = do
+                  exists <- doesFileExist pidFile
+                  pids <- if exists then lines <$> readFile pidFile else pure []
+                  ioError (userError ("timeout waiting for " <> show expected <> " launch pid records: " <> show pids))
+                go remaining = do
+                  exists <- doesFileExist pidFile
+                  if not exists
+                    then threadDelay 50000 >> go (remaining - 1)
+                    else do
+                      pids <- lines <$> readFile pidFile
+                      if length pids >= expected
+                        then pure ()
+                        else threadDelay 50000 >> go (remaining - 1)
+            recordSpawn _ = do
+              n <- atomicModifyIORef' spawnCount (\value -> (value + 1, value + 1))
+              waitForPids n
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks { hookAfterSpawn = Just recordSpawn }
+          }
+        initial <- try (helperStart actions runnerTaskId) :: IO (Either SomeException (Either String String))
+        case initial of
+          Left err -> expectationFailure ("initial launch threw: " <> show err)
+          Right (Left code) -> expectationFailure ("initial launch returned: " <> code)
+          Right (Right value) -> value `shouldBe` "task-2"
+        waitForFile (taskDirectory </> ".ready")
+        stopped <- try (helperStop actions "task-2") :: IO (Either SomeException (Either String ()))
+        case stopped of
+          Left err -> expectationFailure ("initial stop threw: " <> show err)
+          Right (Left code) -> expectationFailure ("initial stop returned: " <> code)
+          Right (Right ()) -> pure ()
+        writePiSession workspace "task-2"
+        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
+        createDirectory (resumePath workspace "task-2" <> ".tmp")
+        resumed <- try (helperStartResume actions runnerTaskId attempt 1) :: IO (Either SomeException (Either String String))
+        case resumed of
+          Left err -> expectationFailure ("resume launch threw: " <> show err)
+          Right (Right value) -> expectationFailure ("resume launch unexpectedly succeeded: " <> value)
+          Right (Left code) -> code `shouldBe` "claim_failed"
+        pids <- lines <$> readFile pidFile
+        case pids of
+          [firstPid, resumedPid] -> do
+            case (reads firstPid, reads resumedPid) of
+              ([(first, "")], [(secondPid, "")]) -> do
+                processAlive first `shouldReturn` False
+                processAlive secondPid `shouldReturn` False
+              _ -> expectationFailure ("invalid recorded pids: " <> show pids)
+          _ -> expectationFailure ("expected two launch pids: " <> show pids)
+
   describe "nspawn resume unreadable state" $ do
     it "fails closed when resume state is unreadable after restart" $
       withSystemTempDirectory "inner-loop-nspawn-unreadable" $ \directory -> do
@@ -1799,6 +1937,7 @@ runTests = hspec $ do
               , helperStop = \_ -> pure (Right ())
               , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperStartResume = \_ _ _ -> pure (Left "not_ready")
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -2671,6 +2810,7 @@ runTests = hspec $ do
                 , helperStop = \_ -> pure (Right ())
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperStartResume = \_ _ _ -> pure (Left "not_ready")
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -2715,6 +2855,7 @@ runTests = hspec $ do
                 , helperStop = \_ -> pure (Right ())
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperStartResume = \_ _ _ -> pure (Left "not_ready")
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -2759,6 +2900,7 @@ runTests = hspec $ do
                 , helperStop = \_ -> pure (Right ())
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperStartResume = \_ _ _ -> pure (Left "not_ready")
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -2815,7 +2957,7 @@ runTests = hspec $ do
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
                 , helperListeningFd = Nothing
-                , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ _ -> pure (Left "not_stopped")) (\_ _ -> pure (Right Nothing)) testClaimGate (\_ _ -> pure (Right Nothing))
+                , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ _ -> pure (Left "not_stopped")) (\_ _ _ -> pure (Left "not_ready")) (\_ _ -> pure (Right Nothing)) testClaimGate (\_ _ -> pure (Right Nothing))
                 }
         serveContainerHelper config `shouldThrow` (\(_ :: IOException) -> True)
         doesFileExist (directory </> "helper.sock") `shouldReturn` False
@@ -2828,6 +2970,7 @@ runTests = hspec $ do
             , helperStop = \_ -> pure (Right ())
             , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperStartResume = \_ _ _ -> pure (Left "not_ready")
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
