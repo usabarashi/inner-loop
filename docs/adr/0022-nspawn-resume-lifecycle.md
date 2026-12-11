@@ -179,12 +179,15 @@ unknown. The API leaves the appended attempt pending with its
 `resume_launch` marker, does not return `202`, refuses retry and deletion,
 and returns `409 resume_launch_unknown`. It does not start a container or
 clear the marker. If generation-specific exit evidence later settles the
-attempt as failed, the API fails it without reissuing the start.
+attempt as failed, the API fails it, clears `resume_launch`, and does not
+reissue the start.
 
 A definitive rejection of one request is not necessarily an attempt-wide
 rejection: a delayed duplicate could pass the same preflight later. The API may
 fail the appended attempt only after a durable, attempt-wide rejection that
-excludes later claims, or after `FencedUnclaimed(A)`. On a
+excludes later claims, after `FencedUnclaimed(A)`, or after generation-specific
+exit evidence tied to `(A, N+1)`. The exit-evidence path clears
+`resume_launch` when recording the failure. On a
 claim-status-unknown outcome, the API preserves the workspace and session,
 refuses retry and deletion, and reconciles against the helper record without
 relaunching. A missing helper record after a negative lookup does not prove
@@ -248,7 +251,7 @@ The retention default, TTL, and the operator-facing cleanup surface remain open.
   attempt pending and returns `409 resume_launch_unknown`.
 - **Exit before Started:** if the helper observes the new generation exit before
   `Started`, it records generation-specific exit evidence; the API fails the
-  attempt and does not reissue the start.
+  attempt, clears `resume_launch`, and does not reissue the start.
 - **Untied exit evidence:** exit evidence that cannot be tied to the claimed
   attempt and generation leaves the attempt `Unknown`, not failed.
 - **API crash after append:** the pending marker is reconciled fence-first,
