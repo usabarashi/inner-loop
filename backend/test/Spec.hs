@@ -496,6 +496,7 @@ runTests = hspec $ do
           , DestroyContainer sampleTaskId
           , ClaimResume sampleTaskId sampleAttemptId 2
           , StartResume sampleTaskId sampleAttemptId 2
+          , ResumeStatus sampleTaskId
           , FenceResume sampleTaskId sampleAttemptId
           ]
         responses =
@@ -506,6 +507,8 @@ runTests = hspec $ do
           , ContainerDestroyed
           , ContainerResumeClaimed
           , ContainerResumeStarted
+          , ContainerResumeStatus (Just 2)
+          , ContainerResumeStatus Nothing
           , ContainerFenced
           , ContainerFailed "failed"
           ]
@@ -521,6 +524,7 @@ runTests = hspec $ do
       decodeContainerRequest (object ["op" .= ("fence_resume" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
       encodeContainerRequest (ClaimResume sampleTaskId attempt 0) `shouldSatisfy` isLeft
       encodeContainerRequest (StartResume sampleTaskId attempt 0) `shouldSatisfy` isLeft
+      decodeContainerResponse (object ["op" .= ("resume_status" :: T.Text), "stopped_generation" .= (0 :: Integer)]) `shouldSatisfy` isLeft
     it "rejects unknown operations" $
       decodeContainerRequest (object ["op" .= ("exec" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
     it "rejects extra request fields" $
@@ -566,6 +570,7 @@ runTests = hspec $ do
             , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperStartResume = \_ _ _ -> pure (Left "not_ready")
+              , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -644,6 +649,7 @@ runTests = hspec $ do
                   pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperStartResume = \_ _ _ -> pure (Left "not_ready")
+              , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -707,6 +713,7 @@ runTests = hspec $ do
               , helperDestroy = \_ -> modifyIORef' destroys (+ 1) >> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperStartResume = \_ _ _ -> pure (Left "not_ready")
+              , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -864,6 +871,7 @@ runTests = hspec $ do
       let resumable = actions
             { helperClaimResume = \_ _ _ -> pure (Right Claimed)
             , helperStartResume = \_ aid expected -> pure (if expected == 1 && aid == sampleAttemptId then Right "container-1" else Left "not_claimed")
+            , helperResumeStatus = \_ -> pure (Right Nothing)
             }
       _ <- handleContainerRequest containers resumable (StartContainer sampleTaskId)
       handleContainerRequest containers resumable (StopContainer sampleTaskId)
@@ -887,6 +895,7 @@ runTests = hspec $ do
             , helperStartResume = \_ _ _ -> do
                 n <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
                 pure (if n == 1 then Left "not_ready" else Right "container-1")
+            , helperResumeStatus = \_ -> pure (Right Nothing)
             }
       _ <- handleContainerRequest containers flaky (StartContainer sampleTaskId)
       handleContainerRequest containers flaky (StopContainer sampleTaskId)
@@ -907,6 +916,7 @@ runTests = hspec $ do
       let starts = actions
             { helperClaimResume = \_ _ _ -> pure (Right Claimed)
             , helperStartResume = \_ _ _ -> putMVar entered () >> takeMVar release >> pure (Right "container-1")
+            , helperResumeStatus = \_ -> pure (Right Nothing)
             }
       _ <- handleContainerRequest containers starts (StartContainer sampleTaskId)
       handleContainerRequest containers starts (StopContainer sampleTaskId)
@@ -1168,6 +1178,7 @@ runTests = hspec $ do
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperStop actions "task-2" `shouldReturn` Right ()
+        helperResumeStatus actions runnerTaskId `shouldReturn` Right (Just 1)
         writePiSession workspace "task-2"
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
         restarted <- nspawnActions config
@@ -2031,6 +2042,7 @@ runTests = hspec $ do
               , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperStartResume = \_ _ _ -> pure (Left "not_ready")
+              , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -2904,6 +2916,7 @@ runTests = hspec $ do
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperStartResume = \_ _ _ -> pure (Left "not_ready")
+              , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -2949,6 +2962,7 @@ runTests = hspec $ do
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperStartResume = \_ _ _ -> pure (Left "not_ready")
+              , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -2994,6 +3008,7 @@ runTests = hspec $ do
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperStartResume = \_ _ _ -> pure (Left "not_ready")
+              , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
@@ -3050,7 +3065,7 @@ runTests = hspec $ do
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
                 , helperListeningFd = Nothing
-                , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ _ -> pure (Left "not_stopped")) (\_ _ _ -> pure (Left "not_ready")) (\_ _ -> pure (Right Nothing)) testClaimGate (\_ _ -> pure (Right Nothing))
+                , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ _ -> pure (Left "not_stopped")) (\_ _ _ -> pure (Left "not_ready")) (\_ -> pure (Right Nothing)) (\_ _ -> pure (Right Nothing)) testClaimGate (\_ _ -> pure (Right Nothing))
                 }
         serveContainerHelper config `shouldThrow` (\(_ :: IOException) -> True)
         doesFileExist (directory </> "helper.sock") `shouldReturn` False
@@ -3064,6 +3079,7 @@ runTests = hspec $ do
             , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperStartResume = \_ _ _ -> pure (Left "not_ready")
+              , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)

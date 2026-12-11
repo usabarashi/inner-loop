@@ -51,6 +51,7 @@ data HelperActions = HelperActions
   , helperDestroy :: String -> IO (Either String ())
   , helperClaimResume :: TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
   , helperStartResume :: TaskId -> AttemptId -> Integer -> IO (Either String String)
+  , helperResumeStatus :: TaskId -> IO (Either String (Maybe Integer))
   , helperFenceResume :: TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))
   , helperClaimGate :: MVar ()
   , helperClaimStatus :: TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))
@@ -251,6 +252,12 @@ handleContainerRequest containers actions request =
                 setState containers tid (Resuming containerId) (Unknown containerId)
                 pure (ContainerFailed "start_failed")
           _ -> pure (ContainerFailed "not_ready")
+    ResumeStatus tid -> do
+      result <- safeAction (helperResumeStatus actions tid)
+      pure $ case result of
+        Right generation -> ContainerResumeStatus generation
+        Left (ActionRejected code) -> ContainerFailed code
+        Left ActionThrew -> ContainerFailed "resume_status_failed"
     FenceResume tid aid -> do
       result <- safeAction (helperFenceResume actions tid aid)
       pure $ case result of
