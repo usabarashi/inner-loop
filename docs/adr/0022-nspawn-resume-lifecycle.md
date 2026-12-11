@@ -5,8 +5,9 @@
 - Source: Implementation plan M5 (phase e); ADR-0021
 - Deciders: User (on acceptance)
 
-> This ADR proposes a lifecycle and retention design. It does not enable
-> nspawn resume, change the helper protocol, or change workspace cleanup.
+> This ADR proposes a lifecycle and retention design. The helper claim and
+> fence admission primitives are implemented, but nspawn resume remains
+> disabled and retention TTL cleanup is not implemented.
 
 ## Context
 
@@ -298,7 +299,8 @@ The retention default, TTL, and the operator-facing cleanup surface remain open.
   unverifiable stop remains unavailable until cleanup is verified.
 - Pending resumes require a helper-side fence before the API can fail them,
   because a negative lookup does not exclude a delayed request.
-- No runtime behavior changes in this ADR; the endpoint remains `501`.
+- The helper protocol now has claim and fence admission primitives; the
+  endpoint remains `501`.
 
 ## Open questions
 

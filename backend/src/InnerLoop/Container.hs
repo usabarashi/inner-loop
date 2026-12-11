@@ -17,13 +17,15 @@ import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
 import Control.Monad (unless)
 import Data.Text (Text)
-import InnerLoop.Types (TaskId)
+import InnerLoop.Types (AttemptId, TaskId)
 
 data ContainerRequest
   = StartContainer TaskId
   | WaitContainer TaskId
   | StopContainer TaskId
   | DestroyContainer TaskId
+  | ClaimResume TaskId AttemptId Integer
+  | FenceResume TaskId AttemptId
   deriving (Eq, Show)
 
 data ContainerResponse
@@ -31,6 +33,9 @@ data ContainerResponse
   | ContainerExited Int (Maybe Int)
   | ContainerStopped
   | ContainerDestroyed
+  | ContainerResumeClaimed
+  | ContainerResumeStarted
+  | ContainerFenced
   | ContainerFailed String
   deriving (Eq, Show)
 
@@ -41,19 +46,30 @@ encodeContainerRequest request =
     WaitContainer tid -> object ["op" .= ("wait" :: Text), "task_id" .= tid]
     StopContainer tid -> object ["op" .= ("stop" :: Text), "task_id" .= tid]
     DestroyContainer tid -> object ["op" .= ("destroy" :: Text), "task_id" .= tid]
+    ClaimResume tid aid expected -> object ["op" .= ("claim_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected]
+    FenceResume tid aid -> object ["op" .= ("fence_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid]
 
 decodeContainerRequest :: Value -> Either String ContainerRequest
 decodeContainerRequest = parseEither parse
   where
     parse = withObject "ContainerRequest" $ \value -> do
-      onlyKeys "request" ["op", "task_id"] value
       operation <- value .: "op" :: Parser Text
       tid <- value .: "task_id"
       case operation of
-        "start" -> pure (StartContainer tid)
-        "wait" -> pure (WaitContainer tid)
-        "stop" -> pure (StopContainer tid)
-        "destroy" -> pure (DestroyContainer tid)
+        "start" -> onlyKeys "request" ["op", "task_id"] value >> pure (StartContainer tid)
+        "wait" -> onlyKeys "request" ["op", "task_id"] value >> pure (WaitContainer tid)
+        "stop" -> onlyKeys "request" ["op", "task_id"] value >> pure (StopContainer tid)
+        "destroy" -> onlyKeys "request" ["op", "task_id"] value >> pure (DestroyContainer tid)
+        "claim_resume" -> do
+          onlyKeys "request" ["op", "task_id", "attempt_id", "expected_generation"] value
+          aid <- value .: "attempt_id"
+          expected <- value .: "expected_generation"
+          unless (expected >= 1) (fail "invalid expected generation")
+          pure (ClaimResume tid aid expected)
+        "fence_resume" -> do
+          onlyKeys "request" ["op", "task_id", "attempt_id"] value
+          aid <- value .: "attempt_id"
+          pure (FenceResume tid aid)
         _ -> fail "unknown container operation"
 
 onlyKeys :: String -> [Text] -> KM.KeyMap Value -> Parser ()
@@ -71,6 +87,9 @@ encodeContainerResponse response =
       Right (object ["op" .= ("exited" :: Text), "exit_code" .= code, "exit_signal" .= signal])
     ContainerStopped -> Right (object ["op" .= ("stopped" :: Text)])
     ContainerDestroyed -> Right (object ["op" .= ("destroyed" :: Text)])
+    ContainerResumeClaimed -> Right (object ["op" .= ("resume_claimed" :: Text)])
+    ContainerResumeStarted -> Right (object ["op" .= ("resume_started" :: Text)])
+    ContainerFenced -> Right (object ["op" .= ("fenced" :: Text)])
     ContainerFailed message -> do
       validMessage message
       Right (object ["op" .= ("failed" :: Text), "message" .= message])
@@ -113,6 +132,9 @@ decodeContainerResponse = parseEither parse
           pure (ContainerExited code signal)
         "stopped" -> onlyKeys "response" ["op"] value >> pure ContainerStopped
         "destroyed" -> onlyKeys "response" ["op"] value >> pure ContainerDestroyed
+        "resume_claimed" -> onlyKeys "response" ["op"] value >> pure ContainerResumeClaimed
+        "resume_started" -> onlyKeys "response" ["op"] value >> pure ContainerResumeStarted
+        "fenced" -> onlyKeys "response" ["op"] value >> pure ContainerFenced
         "failed" -> do
           onlyKeys "response" ["op", "message"] value
           message <- value .: "message"

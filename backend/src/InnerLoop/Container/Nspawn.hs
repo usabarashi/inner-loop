@@ -22,10 +22,11 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import InnerLoop.Container.Helper (HelperActions (..))
+import qualified InnerLoop.Container.Resume as Resume
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Container.Unit (UnitPresence (..), readUnitSnapshot, runSync, startUnit, stopUnit, unitPresence, waitUnitExit)
-import InnerLoop.Types (TaskId, taskIdText)
-import System.Directory (canonicalizePath, removeDirectory, removeDirectoryRecursive)
+import InnerLoop.Types (AttemptId, TaskId, attemptIdText, taskIdText)
+import System.Directory (canonicalizePath, doesDirectoryExist, removeDirectory, removeDirectoryRecursive)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory, takeFileName)
@@ -60,13 +61,14 @@ data NspawnHooks = NspawnHooks
   , hookBeforeSpawn :: Maybe (IO ())
   , hookAfterSpawn :: Maybe (ProcessHandle -> IO ())
   , hookTerminate :: Maybe (ProcessHandle -> IO Bool)
+  , hookAfterStop :: Maybe (IO ())
   , hookStartUnit :: Maybe (String -> IO (Either String ()))
   , hookUnitPresence :: Maybe (String -> IO UnitPresence)
   , hookSystemd :: Bool
   }
 
 defaultNspawnHooks :: NspawnHooks
-defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
+defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
 
 foreign import ccall unsafe "mkdirat" c_mkdirat :: CInt -> CString -> CMode -> IO CInt
 
@@ -142,7 +144,66 @@ nspawnActions config = do
       , helperWait = waitContainer containers
       , helperStop = stopContainer config containers
       , helperDestroy = destroyContainer config containers
+      , helperClaimResume = claimResumeContainer config
+      , helperFenceResume = fenceResumeContainer config
       }
+
+claimResumeContainer :: NspawnConfig -> TaskId -> AttemptId -> Integer -> IO (Either String ())
+claimResumeContainer config tid aid expected =
+  Resume.transitionResumeStateIO (nspawnWorkspaceRoot config) (taskIdText tid) $ \state -> do
+    workspace <- workspaceDirectory config (T.unpack (taskIdText tid))
+    exists <- doesDirectoryExist workspace
+    pure $
+      if not exists
+        then Left "workspace_missing"
+        else case Resume.claimResume (attemptIdText aid) expected state of
+          Left err -> Left (resumeErrorCode err)
+          Right next -> Right ((), next)
+
+fenceResumeContainer :: NspawnConfig -> TaskId -> AttemptId -> IO (Either String (Maybe Resume.ClaimPhase))
+fenceResumeContainer config tid aid =
+  Resume.transitionResumeStateIO (nspawnWorkspaceRoot config) (taskIdText tid) $ \state ->
+    let (decision, next) = Resume.fenceResume (attemptIdText aid) state
+        phase = case decision of
+          Resume.FenceObserved value -> Just value
+          Resume.FenceInstalled -> Nothing
+     in pure (Right (phase, next))
+
+recordStopped :: NspawnConfig -> String -> Integer -> IO (Either String ())
+recordStopped config containerId generation =
+  Resume.transitionResumeStateIO (nspawnWorkspaceRoot config) (T.pack containerId) $ \state ->
+    pure $ case Resume.stopVerified generation state of
+      Left err -> Left (resumeErrorCode err)
+      Right next -> Right ((), next)
+
+prepareStop :: NspawnConfig -> String -> Integer -> IO (Either String ())
+prepareStop config containerId generation =
+  Resume.transitionResumeStateIO (nspawnWorkspaceRoot config) (T.pack containerId) $ \state ->
+    pure $ case Resume.beginStop generation state of
+      Left err -> Left (resumeErrorCode err)
+      Right next -> Right ((), next)
+
+finishStop :: NspawnConfig -> String -> Integer -> IO (Either String ())
+finishStop config containerId generation =
+  recordStopped config containerId generation >>= either (const (pure (Left "stop_state_failed"))) (const (pure (Right ())))
+
+removeResumeArtifacts :: NspawnConfig -> String -> IO (Either String ())
+removeResumeArtifacts config containerId = do
+  result <- try (Resume.removeResumeStateLocked (nspawnWorkspaceRoot config) (T.pack containerId)) :: IO (Either IOException ())
+  pure (either (const (Left "destroy_failed")) (const (Right ())) result)
+
+resumeErrorCode :: Resume.ResumeError -> String
+resumeErrorCode err = case err of
+  Resume.ResumeNotStopped -> "not_stopped"
+  Resume.ResumeGenerationMismatch -> "generation_mismatch"
+  Resume.ResumeStaleGeneration -> "stale_generation"
+  Resume.ResumeFenced -> "fenced"
+  Resume.ResumeAlreadyClaimed -> "already_claimed"
+  Resume.ResumeAlreadyStarted -> "already_started"
+  Resume.ResumeClaimActive -> "claim_active"
+  Resume.ResumeStartBeforeClaim -> "start_before_claim"
+  Resume.ResumeStartGenerationMismatch -> "start_generation_mismatch"
+  Resume.ResumeStopPending -> "stop_pending"
 
 recoveryDecision :: State.LaunchRecord -> Either String State.UnitSnapshot -> Bool -> UnitPresence -> State.LaunchDecision
 recoveryDecision record snapshot confirmed presence = case snapshot of
@@ -164,16 +225,21 @@ recoverContainers config containers generations = do
         atomicModifyIORef' generations (\value -> (max value generation, ()))
         confirmed <- State.readAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (State.launchTaskId record <> "-" <> T.pack (show generation)))
         presence <- maybe (unitPresence (State.launchUnit record)) ($ State.launchUnit record) (hookUnitPresence (nspawnHooks config))
+        resume <- Resume.readResumeState (nspawnWorkspaceRoot config) (State.launchTaskId record)
+        let retained = case resume of
+              Left _ -> True
+              Right value -> Resume.retainsGeneration generation value
+            preserve = modifyMVar_ containers (\current -> pure (Map.insert task (DestroyFailed generation recovered) current))
         case recoveryDecision record snapshot confirmed presence of
-          State.RecoverLaunch ->
-            modifyMVar_ containers (\current -> pure (Map.insert task (DestroyFailed generation recovered) current))
-          State.PreserveLaunch ->
-            modifyMVar_ containers (\current -> pure (Map.insert task (DestroyFailed generation recovered) current))
-          State.RemoveFinishedLaunch -> do
-            workspace <- workspaceDirectory config task
-            _ <- try (removeDirectoryRecursive workspace) :: IO (Either IOException ())
-            State.removeLaunchRecord path
-            State.removeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (State.launchTaskId record <> "-" <> T.pack (show generation)))
+          State.RecoverLaunch -> preserve
+          State.PreserveLaunch -> preserve
+          State.RemoveFinishedLaunch
+            | retained -> preserve
+            | otherwise -> do
+                workspace <- workspaceDirectory config task
+                _ <- try (removeDirectoryRecursive workspace) :: IO (Either IOException ())
+                State.removeLaunchRecord path
+                State.removeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (State.launchTaskId record <> "-" <> T.pack (show generation)))
 
 startContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> IO (Either String String)
 startContainer config containers generations tid = mask $ \restore -> do
@@ -474,41 +540,71 @@ stopContainer config containers containerId = do
     Just (CleanupPending _ _) -> pure (Left "not_ready")
     Just (Cleaning _ _) -> pure (Left "not_ready")
     Just (DestroyFailed _ _) -> pure (Left "not_ready")
-    Just (Active _ (RecoveredContainer unit _)) -> do
-      result <- stopUnit unit
-      pure (either (const (Left "stop_failed")) (const (Right ())) result)
-    Just (Active _ (LiveContainer _ _ (Just unit) _)) -> do
-      result <- stopUnit unit
-      pure (either (const (Left "stop_failed")) (const (Right ())) result)
+    Just (Active generation (RecoveredContainer unit _)) -> do
+      prepared <- prepareStop config containerId generation
+      case prepared of
+        Left _ -> pure (Left "stop_preflight_failed")
+        Right () -> do
+          result <- stopUnit unit
+          case result of
+            Left _ -> pure (Left "stop_failed")
+            Right () -> do
+              maybe (pure ()) id (hookAfterStop (nspawnHooks config))
+              finishStop config containerId generation
+    Just (Active generation (LiveContainer _ _ (Just unit) _)) -> do
+      prepared <- prepareStop config containerId generation
+      case prepared of
+        Left _ -> pure (Left "stop_preflight_failed")
+        Right () -> do
+          result <- stopUnit unit
+          case result of
+            Left _ -> pure (Left "stop_failed")
+            Right () -> do
+              maybe (pure ()) id (hookAfterStop (nspawnHooks config))
+              finishStop config containerId generation
     Just (Active _ (LiveContainer Nothing _ Nothing _)) -> pure (Left "not_ready")
-    Just (Active _ (LiveContainer (Just process) _ Nothing _)) -> do
-      reaped <- terminateHandle config process
-      if reaped then pure (Right ()) else ioError (userError "stop_failed")
+    Just (Active generation (LiveContainer (Just process) _ Nothing _)) -> do
+      prepared <- prepareStop config containerId generation
+      case prepared of
+        Left _ -> pure (Left "stop_preflight_failed")
+        Right () -> do
+          reaped <- terminateHandle config process
+          if reaped
+            then do
+              maybe (pure ()) id (hookAfterStop (nspawnHooks config))
+              finishStop config containerId generation
+            else ioError (userError "stop_failed")
 
 destroyContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> IO (Either String ())
-destroyContainer config containers containerId = mask $ \restore -> do
-  transition <- modifyMVar containers $ \current ->
-    case Map.lookup containerId current of
-      Nothing -> pure (current, Left "not_found")
-      Just (Active generation container) -> pure (Map.insert containerId (Cleaning generation container) current, Right (generation, container))
-      Just (DestroyFailed generation container) -> pure (Map.insert containerId (Cleaning generation container) current, Right (generation, container))
-      Just _ -> pure (current, Left "not_ready")
-  case transition of
-    Left code -> pure (Left code)
-    Right (generation, container) -> do
-      result <- try (restore (destroyOwned generation container)) :: IO (Either SomeException (Either String ()))
-      case result of
-        Right (Right ()) -> do
-          removeIfSame containers containerId generation
-          pure (Right ())
-        Right (Left code) -> do
-          restoreDestroyFailed containers containerId generation container
-          pure (Left code)
-        Left err -> do
-          restoreDestroyFailed containers containerId generation container
-          case fromException err :: Maybe SomeAsyncException of
-            Just _ -> throwIO err
-            Nothing -> pure (Left "destroy_failed")
+destroyContainer config containers containerId = mask $ \restore ->
+  Resume.withResumeTaskLock (nspawnWorkspaceRoot config) (T.pack containerId) $ do
+    resume <- Resume.readResumeState (nspawnWorkspaceRoot config) (T.pack containerId)
+    case resume of
+      Left _ -> pure (Left "not_ready")
+      Right state | Resume.blocksDestroy state -> pure (Left "not_ready")
+      _ -> do
+        transition <- modifyMVar containers $ \current ->
+          case Map.lookup containerId current of
+            Nothing -> pure (current, Left "not_found")
+            Just (Active generation container) -> pure (Map.insert containerId (Cleaning generation container) current, Right (generation, container))
+            Just (DestroyFailed generation container) -> pure (Map.insert containerId (Cleaning generation container) current, Right (generation, container))
+            Just _ -> pure (current, Left "not_ready")
+        case transition of
+          Left code -> pure (Left code)
+          Right (generation, container) -> do
+            result <- try (restore (destroyOwned generation container)) :: IO (Either SomeException (Either String ()))
+            case result of
+              Right (Right ()) -> do
+                removeIfSame containers containerId generation
+                pure (Right ())
+              Right (Left code) -> do
+                restoreDestroyFailed containers containerId generation container
+                pure (Left code)
+              Left err -> do
+                restoreDestroyFailed containers containerId generation container
+                case fromException err :: Maybe SomeAsyncException of
+                  Just _ -> throwIO err
+                  Nothing -> pure (Left "destroy_failed")
   where
     destroyOwned _ (LiveContainer Nothing _ Nothing _) = pure (Left "destroy_failed")
     destroyOwned generation (RecoveredContainer unit _) = do
@@ -522,7 +618,7 @@ destroyContainer config containers containerId = mask $ \restore -> do
             Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
             _ -> do
               removeLaunchArtifacts config containerId generation
-              pure (Right ())
+              removeResumeArtifacts config containerId >>= either (const (pure (Left "destroy_failed"))) (const (pure (Right ())))
     destroyOwned generation (LiveContainer _ _ (Just unit) _) = do
       _ <- stopUnit unit
       exited <- timeout 5000000 (waitUnitExit unit)
@@ -535,7 +631,7 @@ destroyContainer config containers containerId = mask $ \restore -> do
             Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
             _ -> do
               removeLaunchArtifacts config containerId generation
-              pure (Right ())
+              removeResumeArtifacts config containerId >>= either (const (pure (Left "destroy_failed"))) (const (pure (Right ())))
     destroyOwned generation (LiveContainer (Just process) wait Nothing _) = do
       _ <- terminateHandle config process
       exited <- timeout 5000000 wait
@@ -548,7 +644,7 @@ destroyContainer config containers containerId = mask $ \restore -> do
                 Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
                 _ -> do
                   removeLaunchArtifacts config containerId generation
-                  pure (Right ())
+                  removeResumeArtifacts config containerId >>= either (const (pure (Left "destroy_failed"))) (const (pure (Right ())))
 
 removeLaunchArtifacts :: NspawnConfig -> String -> Integer -> IO ()
 removeLaunchArtifacts config containerId generation = do
