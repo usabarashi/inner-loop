@@ -26,6 +26,7 @@ sampleAttempt : String -> Api.Attempt
 sampleAttempt attemptId =
     { attemptId = attemptId
     , state = "succeeded"
+    , step = Nothing
     , startedAt = Just "2026-01-01T00:00:00Z"
     , finishedAt = Just "2026-01-01T00:00:30Z"
     }
@@ -62,6 +63,7 @@ runningDetail =
         , attempts =
             [ { attemptId = "attempt-one"
               , state = "running"
+              , step = Just "running tests"
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Nothing
               }
@@ -76,6 +78,7 @@ completedRunningAttempt =
         , attempts =
             [ { attemptId = "attempt-one"
               , state = "succeeded"
+              , step = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:00:30Z"
               }
@@ -90,6 +93,7 @@ cancelledAttemptDetail =
         , attempts =
             [ { attemptId = "attempt-one"
               , state = "cancelled"
+              , step = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:01:00Z"
               }
@@ -114,6 +118,7 @@ resumedThree =
             , sampleAttempt "attempt-two"
             , { attemptId = "attempt-three"
               , state = "running"
+              , step = Nothing
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
               }
@@ -127,11 +132,28 @@ resumedAttempt =
         | attempts =
             [ { attemptId = "attempt-one"
               , state = "cancelled"
+              , step = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:01:00Z"
               }
             , { attemptId = "attempt-two"
               , state = "running"
+              , step = Nothing
+              , startedAt = Just "2026-01-01T00:02:00Z"
+              , finishedAt = Nothing
+              }
+            ]
+    }
+
+
+stepDetail : Api.SessionDetail
+stepDetail =
+    { sampleDetail
+        | attempts =
+            [ sampleAttempt "attempt-one"
+            , { attemptId = "attempt-two"
+              , state = "running"
+              , step = Just "running tests"
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
               }
@@ -325,6 +347,20 @@ suite =
                     Query.fromHtml (Main.view (modelWith sampleDetail))
                         |> Query.findAll [ Selector.class "attempt" ]
                         |> Query.count (Expect.equal 2)
+            ]
+        , describe "attempt step"
+            [ test "renders the recorded step on its attempt row" <|
+                \_ ->
+                    Query.fromHtml (Main.view (modelWith stepDetail))
+                        |> Query.findAll [ Selector.class "attempt" ]
+                        |> Query.index 1
+                        |> Query.has [ Selector.text "step: running tests" ]
+            , test "marks a missing step on the other attempt row" <|
+                \_ ->
+                    Query.fromHtml (Main.view (modelWith stepDetail))
+                        |> Query.findAll [ Selector.class "attempt" ]
+                        |> Query.index 0
+                        |> Query.has [ Selector.text "step: not reported" ]
             ]
         , describe "additional instructions"
             [ test "shows a disabled control and explains the missing API" <|

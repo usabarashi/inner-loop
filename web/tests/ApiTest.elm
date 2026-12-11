@@ -32,6 +32,7 @@ fixture =
         {
           "attempt_id": "attempt-two",
           "state": "succeeded",
+          "step": "checking files",
           "started_at": "2026-01-01T00:00:40Z",
           "finished_at": "2026-01-01T00:01:00Z"
         }
@@ -71,6 +72,39 @@ suite =
                     |> Maybe.andThen Api.currentAttempt
                     |> Maybe.map .attemptId
                     |> Expect.equal (Just "attempt-two")
+        , test "decodes the current attempt step" <|
+            \_ ->
+                Decode.decodeString Api.decodeSessionDetail fixture
+                    |> Result.toMaybe
+                    |> Maybe.andThen Api.currentAttempt
+                    |> Maybe.andThen .step
+                    |> Expect.equal (Just "checking files")
+        , test "decodes a missing step as Nothing" <|
+            \_ ->
+                case Decode.decodeString Api.decodeSessionDetail fixture of
+                    Err error ->
+                        Expect.fail (Decode.errorToString error)
+
+                    Ok detail ->
+                        case List.head detail.attempts of
+                            Nothing ->
+                                Expect.fail "the fixture attempt was not decoded"
+
+                            Just attempt ->
+                                Expect.equal Nothing attempt.step
+        , test "decodes a null step as Nothing" <|
+            \_ ->
+                case Decode.decodeString Api.decodeSessionDetail (String.replace "\"checking files\"" "null" fixture) of
+                    Err error ->
+                        Expect.fail (Decode.errorToString error)
+
+                    Ok detail ->
+                        case Api.currentAttempt detail of
+                            Nothing ->
+                                Expect.fail "the current attempt was not decoded"
+
+                            Just attempt ->
+                                Expect.equal Nothing attempt.step
         , test "preserves prompt text" <|
             \_ ->
                 Decode.decodeString Api.decodeSessionDetail fixture

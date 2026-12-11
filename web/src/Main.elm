@@ -908,6 +908,7 @@ applyResumeResponse detail response =
                 detail.attempts
                     ++ [ { attemptId = response.attemptId
                          , state = response.state
+                         , step = Nothing
                          , startedAt = Nothing
                          , finishedAt = Nothing
                          }
@@ -1590,6 +1591,8 @@ viewAttempts attempts =
                               else
                                 text ""
                             ]
+                        , p [ class "attempt-step" ]
+                            [ text ("step: " ++ Maybe.withDefault "not reported" attempt.step) ]
                         , p [ class "attempt-times" ]
                             [ text ("started: " ++ Maybe.withDefault "not started" attempt.startedAt)
                             , text " / finished: "
