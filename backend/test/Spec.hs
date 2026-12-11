@@ -61,6 +61,12 @@ import Test.Hspec
 testClaimGate :: MVar ()
 testClaimGate = unsafePerformIO (newMVar ())
 
+writePiSession :: FilePath -> String -> IO ()
+writePiSession workspace task = do
+  let directory = workspace </> "sessions" </> task
+  createDirectoryIfMissing True directory
+  writeFile (directory </> "session.jsonl") ("{\"type\":\"session\",\"id\":\"" <> task <> "\",\"cwd\":\"/workspace\"}\n")
+
 main :: IO ()
 main = do
   args <- getArgs
@@ -1046,6 +1052,7 @@ runTests = hspec $ do
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperStop actions "task-2" `shouldReturn` Right ()
+        writePiSession workspace "task-2"
         state <- readResumeState workspace "task-2"
         resumeStoppedGeneration (rightOrFail state) `shouldBe` Just 1
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
@@ -1150,6 +1157,74 @@ runTests = hspec $ do
         readResumeState workspace "task-2" `shouldReturn` Right emptyResumeState
         doesFileExist (resumePath workspace "task-2" <> ".lock") `shouldReturn` True
 
+  describe "nspawn resume session preflight" $ do
+    it "requires exactly one matching retained session" $
+      withSystemTempDirectory "inner-loop-nspawn-session-preflight" $ \directory -> do
+        let workspace = directory </> "workspace"
+            attempt = rightOrFail (mkAttemptId "resume-1")
+            config = NspawnConfig
+              { nspawnExecutable = directory </> "systemd-nspawn"
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks
+              }
+            seed task = do
+              let taskId = rightOrFail (mkTaskId (T.pack task))
+                  taskDirectory = workspace </> task
+              createDirectoryIfMissing True taskDirectory
+              stopped <- expectRight (stopVerified 1 emptyResumeState)
+              seeded <- transitionResumeState workspace (taskIdText taskId) (const ((), stopped))
+              seeded `shouldBe` Right ()
+              pure taskId
+        createDirectoryIfMissing True workspace
+        actions <- nspawnActions config
+        missing <- seed "task-2"
+        helperClaimResume actions missing attempt 1 `shouldReturn` Left "session_missing"
+        ambiguous <- seed "task-3"
+        writePiSession workspace "task-3"
+        writeFile (workspace </> "sessions" </> "task-3" </> "other.jsonl") "{\"type\":\"session\",\"id\":\"task-3\",\"cwd\":\"/workspace\"}\n"
+        helperClaimResume actions ambiguous attempt 1 `shouldReturn` Left "session_ambiguous"
+        invalid <- seed "task-4"
+        createDirectoryIfMissing True (workspace </> "sessions" </> "task-4")
+        writeFile (workspace </> "sessions" </> "task-4" </> "session.jsonl") "not json\n"
+        helperClaimResume actions invalid attempt 1 `shouldReturn` Left "session_invalid"
+        mismatched <- seed "task-5"
+        createDirectoryIfMissing True (workspace </> "sessions" </> "task-5")
+        writeFile (workspace </> "sessions" </> "task-5" </> "session.jsonl") "{\"type\":\"session\",\"id\":\"task-5\",\"cwd\":\"/host\"}\n"
+        helperClaimResume actions mismatched attempt 1 `shouldReturn` Left "session_invalid"
+        valid <- seed "task-6"
+        writePiSession workspace "task-6"
+        helperClaimResume actions valid attempt 1 `shouldReturn` Right Claimed
+
+    it "rejects a symlinked session root before recording a claim" $
+      withSystemTempDirectory "inner-loop-nspawn-session-root-link" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            target = directory </> "target"
+            attempt = rightOrFail (mkAttemptId "resume-1")
+        createDirectoryIfMissing True taskDirectory
+        createDirectoryIfMissing True (target </> "task-2")
+        writeFile (target </> "task-2" </> "session.jsonl") "{\"type\":\"session\",\"id\":\"task-2\",\"cwd\":\"/workspace\"}\n"
+        createDirectoryLink target (workspace </> "sessions")
+        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
+        seeded `shouldBe` Right ()
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = directory </> "systemd-nspawn"
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Left "session_invalid"
+        state <- expectRight =<< readResumeState workspace "task-2"
+        resumeClaims state `shouldBe` Map.empty
+
   describe "nspawn resume restart admission" $ do
     it "refuses destroy and replays the durable claim phase" $
       withSystemTempDirectory "inner-loop-nspawn-restart-claim" $ \directory -> do
@@ -1205,6 +1280,7 @@ runTests = hspec $ do
           stopped <- expectRight (stopVerified 1 emptyResumeState)
           seeded <- transitionResumeState workspace (taskIdText taskId) (const ((), stopped))
           seeded `shouldBe` Right ()
+          writePiSession workspace task
           actions <- nspawnActions config
           claimDone <- newEmptyMVar
           destroyDone <- newEmptyMVar
@@ -1272,6 +1348,7 @@ runTests = hspec $ do
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 2)
         helperStop actions "task-2" `shouldReturn` Right ()
+        writePiSession workspace "task-2"
         helperClaimResume actions runnerTaskId (rightOrFail (mkAttemptId "stale-1")) 1 `shouldReturn` Left "generation_mismatch"
         helperClaimResume actions runnerTaskId (rightOrFail (mkAttemptId "current-2")) 2 `shouldReturn` Right Claimed
 
@@ -1468,6 +1545,7 @@ runTests = hspec $ do
               }
         createDirectoryIfMissing True (workspace </> "state")
         createDirectoryIfMissing True taskDirectory
+        writePiSession workspace "task-2"
         State.writeLaunchRecord recordPath (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
         State.writeAcceptedRecord accepted
         stopped <- expectRight (stopVerified 1 emptyResumeState)

@@ -9,6 +9,7 @@ library
   exposed-modules:
       InnerLoop.Types
       InnerLoop.Config
+      InnerLoop.PiSession
       InnerLoop.Container
       InnerLoop.Container.Helper
       InnerLoop.Container.Nspawn
