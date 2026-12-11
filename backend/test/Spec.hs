@@ -28,6 +28,7 @@ import InnerLoop.Config
 import InnerLoop.Container
 import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
+import InnerLoop.Container.Resume
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Container.Unit
 import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask, reconcileStartup, setJournalSyncFailure)
@@ -37,8 +38,8 @@ import InnerLoop.Store
 import InnerLoop.Types
 import qualified PersistenceSpec
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, removeDirectoryRecursive)
-import System.Environment (lookupEnv, setEnv, unsetEnv)
-import System.Exit (ExitCode (..))
+import System.Environment (getArgs, getExecutablePath, lookupEnv, setEnv, unsetEnv)
+import System.Exit (ExitCode (..), exitWith)
 import qualified System.Posix.Env as Posix
 import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, hGetLine, hIsClosed)
@@ -49,7 +50,7 @@ import System.Posix.Files (fileMode, getFileStatus)
 import System.Posix.Process (getProcessGroupIDOf)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
 import System.Posix.User (getEffectiveUserID)
-import System.Process (callProcess, getPid, getProcessExitCode, waitForProcess)
+import System.Process (ProcessHandle, StdStream (NoStream), callProcess, createProcess, getPid, getProcessExitCode, proc, std_err, std_out, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
@@ -57,7 +58,43 @@ import qualified Network.Socket.ByteString as NSB
 import Test.Hspec
 
 main :: IO ()
-main = hspec $ do
+main = do
+  args <- getArgs
+  case args of
+    ["--hold-resume-lock", directory] -> holdResumeLock directory
+    ["--wait-resume-lock", directory] -> waitResumeLock directory
+    _ -> runTests
+
+holdResumeLock :: FilePath -> IO ()
+holdResumeLock directory =
+  withResumeTaskLock directory "task-1" $ do
+    writeFile (directory </> "ready") ""
+    let wait = do
+          released <- doesFileExist (directory </> "release")
+          unless released (threadDelay 10000 >> wait)
+    wait
+    let updated = emptyResumeState {resumeCurrentGeneration = Just 2, resumeStoppedGeneration = Just 2}
+    BL.writeFile (resumePath directory "task-1") (encode updated)
+
+waitResumeLock :: FilePath -> IO ()
+waitResumeLock directory = do
+  outcome <-
+    try
+      ( transitionResumeStateWith
+          directory
+          "task-1"
+          (writeFile (directory </> "contended") "")
+          (\state -> (if resumeCurrentGeneration state == Just 2 then "ok" else "wrong", state))
+      )
+      :: IO (Either SomeException (Either String String))
+  case outcome of
+    Right (Right "ok") -> writeFile (directory </> "transition-result") "ok"
+    Right (Right other) -> writeFile (directory </> "transition-result") other >> exitWith (ExitFailure 1)
+    Right (Left err) -> writeFile (directory </> "transition-result") ("error:" <> err) >> exitWith (ExitFailure 1)
+    Left err -> writeFile (directory </> "transition-result") ("exception:" <> show err) >> exitWith (ExitFailure 1)
+
+runTests :: IO ()
+runTests = hspec $ do
   PersistenceSpec.spec
 
   describe "config validation" $ do
@@ -2646,6 +2683,157 @@ main = hspec $ do
           Left err -> expectationFailure (show err)
           Right entries -> length entries `shouldSatisfy` (>= 300)
 
+  describe "nspawn resume admission" $ do
+    it "claims one successor for a stopped generation" $ do
+      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      claimed <- expectRight (claimResume "attempt-a" 1 stopped)
+      claimResume "attempt-b" 1 claimed `shouldBe` Left ResumeAlreadyClaimed
+      claimResume "attempt-a" 1 claimed `shouldBe` Left ResumeAlreadyClaimed
+
+    it "rejects a stale generation after a successor runs" $ do
+      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      claimed <- expectRight (claimResume "attempt-a" 1 stopped)
+      started <- expectRight (markStarted "attempt-a" 2 claimed)
+      claimResume "attempt-b" 1 started `shouldBe` Left ResumeNotStopped
+      stopVerified 1 started `shouldBe` Left ResumeStaleGeneration
+      claimResume "attempt-a" 2 started `shouldBe` Left ResumeAlreadyStarted
+      stoppedAgain <- expectRight (stopVerified 2 started)
+      claimResume "attempt-b" 2 stoppedAgain `shouldSatisfy` isRight
+
+    it "fences an attempt before a delayed claim arrives" $ do
+      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      let (decision, fenced) = fenceResume "attempt-a" stopped
+      decision `shouldBe` FenceInstalled
+      claimResume "attempt-a" 1 fenced `shouldBe` Left ResumeFenced
+      claimResume "attempt-b" 1 fenced `shouldSatisfy` isRight
+
+    it "reports the recorded phase when a claim wins before the fence" $ do
+      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      claimed <- expectRight (claimResume "attempt-a" 1 stopped)
+      fenceResume "attempt-a" claimed `shouldBe` (FenceObserved Claimed, claimed)
+      started <- expectRight (markStarted "attempt-a" 2 claimed)
+      fenceResume "attempt-a" started `shouldBe` (FenceObserved Started, started)
+
+    it "rejects a claim for the wrong stopped generation" $ do
+      stopped <- expectRight (stopVerified 2 emptyResumeState)
+      claimResume "attempt-a" 1 stopped `shouldBe` Left ResumeGenerationMismatch
+
+    it "requires a claim before recording a started generation" $ do
+      markStarted "attempt-a" 2 emptyResumeState `shouldBe` Left ResumeStartBeforeClaim
+      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      claimed <- expectRight (claimResume "attempt-a" 1 stopped)
+      markStarted "attempt-a" 3 claimed `shouldBe` Left ResumeStartGenerationMismatch
+
+    it "refuses to stop a generation while a claim is active" $ do
+      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      claimed <- expectRight (claimResume "attempt-a" 1 stopped)
+      stopVerified 1 claimed `shouldBe` Left ResumeClaimActive
+
+    it "persists a fence across a reload" $
+      withSystemTempDirectory "inner-loop-resume-state" $ \directory -> do
+        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        let (_, fenced) = fenceResume "attempt-a" stopped
+        seeded <- transitionResumeState directory "task-1" (const ((), fenced))
+        seeded `shouldBe` Right ()
+        reloaded <- expectRight =<< readResumeState directory "task-1"
+        reloaded `shouldBe` fenced
+        claimResume "attempt-a" 1 reloaded `shouldBe` Left ResumeFenced
+
+    it "does not treat an unreadable state path as a fresh task" $
+      withSystemTempDirectory "inner-loop-resume-state-dir" $ \directory -> do
+        createDirectoryIfMissing True (directory </> "state")
+        createDirectory (resumePath directory "task-1")
+        result <- readResumeState directory "task-1"
+        result `shouldSatisfy` isLeft
+
+    it "rejects a persisted state whose stopped generation disagrees with current" $
+      withSystemTempDirectory "inner-loop-resume-invalid-state" $ \directory -> do
+        let invalid = emptyResumeState {resumeCurrentGeneration = Just 8, resumeStoppedGeneration = Just 3}
+        createDirectoryIfMissing True (directory </> "state")
+        BL.writeFile (resumePath directory "task-1") (encode invalid)
+        result <- readResumeState directory "task-1"
+        result `shouldSatisfy` isLeft
+
+    it "rejects a persisted claimed generation that is already stopped" $
+      withSystemTempDirectory "inner-loop-resume-claimed-stopped" $ \directory -> do
+        let claim = ResumeClaim "attempt-a" Claimed 1 2
+            invalid =
+              emptyResumeState
+                { resumeCurrentGeneration = Just 2
+                , resumeStoppedGeneration = Just 2
+                , resumeClaims = Map.fromList [("attempt-a", claim)]
+                }
+        createDirectoryIfMissing True (directory </> "state")
+        BL.writeFile (resumePath directory "task-1") (encode invalid)
+        result <- readResumeState directory "task-1"
+        result `shouldSatisfy` isLeft
+
+    it "rejects a current generation with no successor claim" $
+      withSystemTempDirectory "inner-loop-resume-orphan-current" $ \directory -> do
+        let invalid = emptyResumeState {resumeCurrentGeneration = Just 2}
+        createDirectoryIfMissing True (directory </> "state")
+        BL.writeFile (resumePath directory "task-1") (encode invalid)
+        result <- readResumeState directory "task-1"
+        result `shouldSatisfy` isLeft
+
+    it "rejects two persisted claims for the same stopped generation" $
+      withSystemTempDirectory "inner-loop-resume-duplicate-successor" $ \directory -> do
+        let claim attempt = ResumeClaim attempt Started 1 2
+            invalid =
+              emptyResumeState
+                { resumeCurrentGeneration = Just 2
+                , resumeClaims = Map.fromList [("attempt-a", claim "attempt-a"), ("attempt-b", claim "attempt-b")]
+                }
+        createDirectoryIfMissing True (directory </> "state")
+        BL.writeFile (resumePath directory "task-1") (encode invalid)
+        result <- readResumeState directory "task-1"
+        result `shouldSatisfy` isLeft
+
+    it "serializes a claim and a fence against one task file" $
+      withSystemTempDirectory "inner-loop-resume-race" $ \directory -> do
+        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        seeded <- transitionResumeState directory "task-1" (const ((), stopped))
+        seeded `shouldBe` Right ()
+        start <- newEmptyMVar
+        fenceResult <- newEmptyMVar
+        claimResult <- newEmptyMVar
+        _ <- forkIO $ do
+          readMVar start
+          putMVar fenceResult =<< transitionResumeState directory "task-1" (fenceResume "attempt-a")
+        _ <- forkIO $ do
+          readMVar start
+          putMVar claimResult =<< transitionResumeState directory "task-1" (\state ->
+            case claimResume "attempt-a" 1 state of
+              Left err -> (Left err, state)
+              Right next -> (Right (), next))
+        putMVar start ()
+        fenced <- takeMVar fenceResult
+        claimed <- takeMVar claimResult
+        case (fenced, claimed) of
+          (Right FenceInstalled, Right (Left ResumeFenced)) -> pure ()
+          (Right (FenceObserved Claimed), Right (Right ())) -> pure ()
+          _ -> expectationFailure ("unexpected race outcome: " <> show (fenced, claimed))
+
+    it "observes cross-process lock contention and state visibility" $
+      withSystemTempDirectory "inner-loop-resume-process-race" $ \directory -> do
+        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        seeded <- transitionResumeState directory "task-1" (const ((), stopped))
+        seeded `shouldBe` Right ()
+        exe <- getExecutablePath
+        withChild exe directory "--hold-resume-lock" $ \holder -> do
+          ready <- timeout 5000000 (waitForFile (directory </> "ready"))
+          ready `shouldBe` Just ()
+          withChild exe directory "--wait-resume-lock" $ \waiter -> do
+            contended <- timeout 5000000 (waitForFile (directory </> "contended"))
+            contended `shouldBe` Just ()
+            writeFile (directory </> "release") ""
+            holderExit <- timeout 5000000 (waitForProcess holder)
+            holderExit `shouldBe` Just ExitSuccess
+            waiterExit <- timeout 5000000 (waitForProcess waiter)
+            waiterExit `shouldBe` Just ExitSuccess
+            result <- readFile (directory </> "transition-result")
+            result `shouldBe` "ok"
+
 recvLine :: Socket -> IO (Maybe Value)
 recvLine connection = go BS.empty
   where
@@ -2854,6 +3042,18 @@ processAlive pid =
   (signalProcess nullSignal (fromIntegral pid) >> pure True)
     `catch` \(err :: IOException) -> if isDoesNotExistError err then pure False else ioError err
 
+withChild :: FilePath -> FilePath -> String -> (ProcessHandle -> IO a) -> IO a
+withChild exe directory mode action =
+  bracket spawn cleanup action
+  where
+    spawn = do
+      (_, _, _, child) <- createProcess (proc exe [mode, directory]) {std_out = NoStream, std_err = NoStream}
+      pure child
+    cleanup child = do
+      _ <- try (terminateProcess child) :: IO (Either IOException ())
+      _ <- try (timeout 5000000 (waitForProcess child)) :: IO (Either IOException (Maybe ExitCode))
+      pure ()
+
 waitForFile :: FilePath -> IO ()
 waitForFile path = do
   scale <- testScale
@@ -2898,3 +3098,6 @@ t2 = UTCTime (fromGregorian 2026 12 10) 2
 
 rightOrFail :: Show e => Either e a -> a
 rightOrFail = either (error . show) id
+
+expectRight :: Show e => Either e a -> IO a
+expectRight = either (\err -> expectationFailure (show err) >> error "unexpected Left") pure
