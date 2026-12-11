@@ -3637,6 +3637,52 @@ runTests = hspec $ do
         status <- getFileStatus (sessionRoot </> "task-1")
         fileMode status .&. 0o777 `shouldBe` 0o700
 
+    it "adopts an already started container target" $
+      withSystemTempDirectory "inner-loop-runner-adopt" $ \directory -> do
+        store <- newTaskStore
+        let config = (testRunnerConfig directory "unused" 5) { runnerStop = \_ _ -> pure () }
+            target = RunnerTarget "task-1" (pure ExitSuccess) (ContainerProcess "container-1")
+        runner <- newRunner config store
+        adoptTask runner sampleTaskId sampleAttemptId directory sampleSpec target `shouldReturn` Right ()
+        waitForTerminal store sampleTaskId `shouldReturn` Succeeded
+
+    it "stops an adopted target when the runner rejects it" $
+      withSystemTempDirectory "inner-loop-runner-adopt-failure" $ \directory -> do
+        store <- newTVarIO (rightOrFail updateToSucceeded)
+        stops <- newIORef (0 :: Int)
+        let config = (testRunnerConfig directory "unused" 5) { runnerStop = \_ _ -> modifyIORef' stops (+ 1) }
+            target = RunnerTarget "task-1" (pure ExitSuccess) (ContainerProcess "container-1")
+        runner <- newRunner config store
+        adoptTask runner sampleTaskId sampleAttemptId directory sampleSpec target `shouldReturn` Left (RunnerTaskNotQueued Succeeded)
+        readIORef stops `shouldReturn` 1
+
+    it "stops an adopted target that leaves the queue before dispatch" $
+      withSystemTempDirectory "inner-loop-runner-adopt-queue" $ \directory -> do
+        fake <- writeFakePi directory (unlines ["touch ready", "while :; do sleep 1; done"])
+        store <- newTaskStore
+        insertTaskIO store runnerTask
+        stops <- newIORef (0 :: Int)
+        let config =
+              (testRunnerConfig directory fake 5)
+                { runnerMaxConcurrency = 1
+                , runnerStop = \grace target ->
+                    if runnerTargetId target == "task-2"
+                      then modifyIORef' stops (+ 1)
+                      else localStop grace target
+                }
+            target = RunnerTarget "task-2" (pure ExitSuccess) (ContainerProcess "container-2")
+        runner <- newRunner config store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec `shouldReturn` Right ()
+        waitForFile (directory </> "ready")
+        adoptTask runner runnerTaskId runnerAttemptId directory sampleSpec target `shouldReturn` Right ()
+        cancelTask runner runnerTaskId `shouldReturn` Right ()
+        cancelTask runner sampleTaskId `shouldReturn` Right ()
+        let waitForStop = do
+              count <- readIORef stops
+              if count >= 1 then pure () else threadDelay 10000 >> waitForStop
+        timeout 3000000 waitForStop `shouldReturn` Just ()
+        readIORef stops `shouldReturn` 1
+
     it "runs a fake Pi process to success" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
@@ -4189,6 +4235,9 @@ testRunnerConfig directory executable timeoutSeconds =
     , runnerWorkspaceRoot = directory
     , runnerSessionRoot = Nothing
     , runnerResumeSupported = False
+    , runnerResumeStatus = Nothing
+    , runnerResumeClaim = Nothing
+    , runnerResumeStart = Nothing
     }
 
 newTaskStore :: IO (TVar Store)
