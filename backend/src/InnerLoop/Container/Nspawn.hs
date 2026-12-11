@@ -18,7 +18,7 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, finally, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.Bits ((.&.))
 import Data.List (isPrefixOf)
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isNothing)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -35,7 +35,7 @@ import System.IO (Handle)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setOwnerAndGroup)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
-import System.Posix.Types (CGid, CMode (..), CUid, Fd (..))
+import System.Posix.Types (CGid, CMode (..), CPid, CUid, Fd (..))
 import System.Posix.User (getEffectiveUserID)
 import System.Posix.IO (OpenFileFlags (directory, nofollow), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd, openFdAt)
 import Control.Exception (bracket)
@@ -93,7 +93,7 @@ data ContainerSlot
   | DestroyFailed Integer RunningContainer
 
 data RunningContainer
-  = LiveContainer (Maybe ProcessHandle) (IO ExitCode) (Maybe String) (MVar (Maybe ExitCode))
+  = LiveContainer (Maybe ProcessHandle) (IO ExitCode) (Maybe String) (MVar (Maybe ExitCode)) (Maybe CPid)
   | RecoveredContainer String String
 
 waitRecordedExit :: FilePath -> IO ExitCode
@@ -283,6 +283,14 @@ recoverContainers config containers generations = do
                   State.removeLaunchRecord path
                   State.removeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (State.launchTaskId record <> "-" <> T.pack (show generation)))
 
+recordGeneration :: NspawnConfig -> MVar () -> Integer -> IO ()
+recordGeneration config generationLock generation =
+  withMVar generationLock $ \_ -> do
+    stored <- State.readGenerationRecord (State.globalGenerationPath (nspawnWorkspaceRoot config))
+    case stored of
+      Left err -> ioError (userError err)
+      Right current -> State.writeGenerationRecord (State.globalGenerationPath (nspawnWorkspaceRoot config)) (max generation (maybe 0 id current))
+
 startContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> MVar () -> TaskId -> IO (Either String String)
 startContainer config containers generations generationLock tid = mask $ \restore -> do
   when (hookSystemd (nspawnHooks config) && isNothing (State.launchUnitName (taskIdText tid) 1)) (throwIO InvalidTaskId)
@@ -327,7 +335,7 @@ startContainer config containers generations generationLock tid = mask $ \restor
                 )
                   `finally` (removeWorkspace config directory `catch` \(err :: IOException) -> unless (isDoesNotExistError err) (throwIO err))
                   `finally` removeIfGeneration containers containerId generation
-          written <- try (State.writeGenerationRecord (State.globalGenerationPath (nspawnWorkspaceRoot config)) generation) :: IO (Either IOException ())
+          written <- try (recordGeneration config generationLock generation) :: IO (Either IOException ())
           case written of
             Left _ -> cleanupSpawnFailure >> throwIO WorkspaceCreateFailed
             Right () -> pure ()
@@ -420,6 +428,7 @@ startContainer config containers generations generationLock tid = mask $ \restor
           case launched of
             Left err -> pure (Left err)
             Right handle -> do
+              groupId <- maybe (pure Nothing) getPid handle
               let liveUnit = if hookSystemd (nspawnHooks config) then unitNameMaybe else Nothing
               let wait = case liveUnit of
                     Just unit | hookSystemd (nspawnHooks config) ->
@@ -429,14 +438,14 @@ startContainer config containers generations generationLock tid = mask $ \restor
                     _ -> maybe (pure (ExitFailure 125)) waitForProcess handle
               exitVar <- newEmptyMVar
               _ <- forkIO (wait >>= putMVar exitVar . Just)
-              let container = LiveContainer handle wait liveUnit exitVar
+              let container = LiveContainer handle wait liveUnit exitVar groupId
                   cleanupStart = do
                     setCleaning containers containerId generation container
                     reaped <- runCleanup config containers containerId generation container
                     if reaped
                       then do
                         case container of
-                          LiveContainer _ wait _ _ -> void (timeout 2000000 wait)
+                          LiveContainer _ wait _ _ _ -> void (timeout 2000000 wait)
                           RecoveredContainer _ _ -> pure ()
                         (removeWorkspace config directory >> removeIfGeneration containers containerId generation)
                           `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
@@ -460,12 +469,12 @@ startContainer config containers generations generationLock tid = mask $ \restor
                  published <- modifyMVar containers $ \current ->
                    case Map.lookup containerId current of
                      Just (Reserved currentGeneration) | currentGeneration == generation ->
-                       pure (Map.insert containerId (Active generation (LiveContainer handle wait liveUnit exitVar)) current, True)
+                       pure (Map.insert containerId (Active generation (LiveContainer handle wait liveUnit exitVar groupId)) current, True)
                      _ -> pure (current, False)
                  if published
                    then pure (Right containerId)
                    else do
-                     let cleanedContainer = LiveContainer handle wait liveUnit exitVar
+                     let cleanedContainer = LiveContainer handle wait liveUnit exitVar groupId
                      claimCleanup containers containerId generation cleanedContainer
                      reaped <- runCleanup config containers containerId generation cleanedContainer
                      if reaped
@@ -572,7 +581,7 @@ waitContainer containers containerId = do
     Just (Cleaning _ _) -> pure (Left "not_ready")
     Just (DestroyFailed _ _) -> pure (Left "not_ready")
     Just (Active _ (RecoveredContainer _ _)) -> pure (Left "exit_status_unavailable")
-    Just (Active _ (LiveContainer _ _ _ exitVar)) -> do
+    Just (Active _ (LiveContainer _ _ _ exitVar _)) -> do
       result <- tryReadMVar exitVar
       pure $ case result of
         Nothing -> Left "not_ready"
@@ -600,7 +609,7 @@ stopContainer config containers containerId = do
             Right () -> do
               maybe (pure ()) id (hookAfterStop (nspawnHooks config))
               finishStop config containerId generation
-    Just (Active generation (LiveContainer _ _ (Just unit) _)) -> do
+    Just (Active generation (LiveContainer _ _ (Just unit) _ _)) -> do
       prepared <- prepareStop config containerId generation
       case prepared of
         Left _ -> pure (Left "stop_preflight_failed")
@@ -611,13 +620,13 @@ stopContainer config containers containerId = do
             Right () -> do
               maybe (pure ()) id (hookAfterStop (nspawnHooks config))
               finishStop config containerId generation
-    Just (Active _ (LiveContainer Nothing _ Nothing _)) -> pure (Left "not_ready")
-    Just (Active generation (LiveContainer (Just process) _ Nothing _)) -> do
+    Just (Active _ (LiveContainer Nothing _ Nothing _ _)) -> pure (Left "not_ready")
+    Just (Active generation (LiveContainer (Just process) _ Nothing _ groupId)) -> do
       prepared <- prepareStop config containerId generation
       case prepared of
         Left _ -> pure (Left "stop_preflight_failed")
         Right () -> do
-          reaped <- terminateHandle config process
+          reaped <- terminateHandle config process groupId
           if reaped
             then do
               maybe (pure ()) id (hookAfterStop (nspawnHooks config))
@@ -664,13 +673,13 @@ destroyContainer config containers containerId
                   Just _ -> throwIO err
                   Nothing -> pure (Left "destroy_failed")
   where
-    destroyOwned _ (LiveContainer Nothing _ Nothing _) = pure (Left "destroy_failed")
+    destroyOwned _ (LiveContainer Nothing _ Nothing _ _) = pure (Left "destroy_failed")
     destroyOwned generation (RecoveredContainer unit _) = do
       result <- stopUnit unit
       case result of
         Right () -> removeStopped generation
         Left _ -> removeStoppedIfAbsent generation unit
-    destroyOwned generation (LiveContainer _ _ (Just unit) _) = do
+    destroyOwned generation (LiveContainer _ _ (Just unit) _ _) = do
       result <- stopUnit unit
       case result of
         Left _ -> removeStoppedIfAbsent generation unit
@@ -679,8 +688,8 @@ destroyContainer config containers containerId
           case exited of
             Nothing -> pure (Left "destroy_failed")
             Just _ -> removeStopped generation
-    destroyOwned generation (LiveContainer (Just process) wait Nothing _) = do
-      _ <- terminateHandle config process
+    destroyOwned generation (LiveContainer (Just process) wait Nothing _ groupId) = do
+      _ <- terminateHandle config process groupId
       exited <- timeout 5000000 wait
       case exited of
         Nothing -> pure (Left "destroy_failed")
@@ -746,8 +755,8 @@ setCleaning containers containerId generation container =
 runCleanup :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> Integer -> RunningContainer -> IO Bool
 runCleanup _ containers containerId generation recovered@(RecoveredContainer _ _) =
   setDestroyFailed containers containerId generation recovered >> pure False
-runCleanup _ containers containerId generation live@(LiveContainer Nothing _ Nothing _) = setCleanupPending containers containerId generation live >> pure False
-runCleanup _ containers containerId generation live@(LiveContainer _ _ (Just unit) _) = do
+runCleanup _ containers containerId generation live@(LiveContainer Nothing _ Nothing _ _) = setCleanupPending containers containerId generation live >> pure False
+runCleanup _ containers containerId generation live@(LiveContainer _ _ (Just unit) _ _) = do
   result <- try (stopUnit unit) :: IO (Either SomeException (Either String ()))
   case result of
     Right (Right ()) -> do
@@ -757,8 +766,8 @@ runCleanup _ containers containerId generation live@(LiveContainer _ _ (Just uni
         Just _ -> pure True
         Nothing -> setCleanupPending containers containerId generation live >> pure False
     _ -> setCleanupPending containers containerId generation live >> pure False
-runCleanup config containers containerId generation live@(LiveContainer (Just process) _ Nothing _) = do
-  result <- try (terminateHandle config process) :: IO (Either SomeException Bool)
+runCleanup config containers containerId generation live@(LiveContainer (Just process) _ Nothing _ groupId) = do
+  result <- try (terminateHandle config process groupId) :: IO (Either SomeException Bool)
   case result of
     Right True -> pure True
     Right False -> setCleanupPending containers containerId generation live >> pure False
@@ -785,22 +794,20 @@ setCleanupPending containers containerId generation container =
         Map.insert containerId (CleanupPending generation currentContainer) current
       _ -> current
 
-terminateHandle :: NspawnConfig -> ProcessHandle -> IO Bool
-terminateHandle config handle = maybe (terminateGroup handle) (\action -> action handle) (hookTerminate (nspawnHooks config))
+terminateHandle :: NspawnConfig -> ProcessHandle -> Maybe CPid -> IO Bool
+terminateHandle config handle groupId = maybe (terminateGroup handle groupId) (\action -> action handle) (hookTerminate (nspawnHooks config))
 
-terminateGroup :: ProcessHandle -> IO Bool
-terminateGroup handle = do
-  pid <- getPid handle
+terminateGroup :: ProcessHandle -> Maybe CPid -> IO Bool
+terminateGroup handle groupId = do
+  pid <- case groupId of
+    Just value -> pure (Just value)
+    Nothing -> getPid handle
   case pid of
-    Nothing -> do
-      terminated <- try (terminateProcess handle) :: IO (Either IOException ())
-      case terminated of
-        Left _ -> reap
-        Right () -> reap
+    Nothing -> pure False
     Just value -> do
       sent <- try (signalProcess sigTERM (negate value)) :: IO (Either IOException ())
       case sent of
-        Left _ -> reap
+        Left _ -> pure False
         Right () -> do
           exited <- timeout 2000000 (waitForProcess handle)
           case exited of
@@ -810,10 +817,11 @@ terminateGroup handle = do
             Nothing -> do
               killed <- try (signalProcess sigKILL (negate value)) :: IO (Either IOException ())
               case killed of
-                Left _ -> reap
-                Right () -> groupGone value
+                Left _ -> pure False
+                Right () -> do
+                  _ <- timeout 2000000 (waitForProcess handle)
+                  groupGone value
   where
-    reap = isJust <$> timeout 2000000 (waitForProcess handle)
     groupAlive pid = do
       result <- try (signalProcess nullSignal (negate pid)) :: IO (Either IOException ())
       pure (case result of Right () -> True; Left _ -> False)
@@ -831,6 +839,5 @@ terminateGroup handle = do
       case killed of
         Left _ -> pure False
         Right () -> groupGone pid
-
 minimalEnvironment :: IO [(String, String)]
 minimalEnvironment = pure [("PATH", "/run/current-system/sw/bin:/usr/bin:/bin")]

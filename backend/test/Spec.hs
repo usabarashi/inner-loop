@@ -1258,7 +1258,35 @@ runTests = hspec $ do
         helperDestroy actions "task-2" `shouldReturn` Right ()
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 2)
+        helperStop actions "task-2" `shouldReturn` Right ()
+        helperClaimResume actions runnerTaskId (rightOrFail (mkAttemptId "stale-1")) 1 `shouldReturn` Left "generation_mismatch"
         helperDestroy actions "task-2" `shouldReturn` Right ()
+
+    it "keeps generation high-water under concurrent starts" $
+      withSystemTempDirectory "inner-loop-nspawn-generation-race" $ \directory -> do
+        let workspace = directory </> "workspace"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        first <- newEmptyMVar
+        second <- newEmptyMVar
+        _ <- forkIO (helperStart actions runnerTaskId >>= putMVar first)
+        _ <- forkIO (helperStart actions (rightOrFail (mkTaskId "task-3")) >>= putMVar second)
+        takeMVar first `shouldReturn` Right "task-2"
+        takeMVar second `shouldReturn` Right "task-3"
+        State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 2)
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        helperDestroy actions "task-3" `shouldReturn` Right ()
 
   describe "nspawn resume state failure" $ do
     it "retries stop after a pending-state write failure" $
@@ -1530,6 +1558,32 @@ runTests = hspec $ do
         pid <- read <$> readFile pidFile
         processAlive pid `shouldReturn` False
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+
+    it "kills a child when the leader exited before stop" $
+      withSystemTempDirectory "inner-loop-nspawn-orphan-group" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            childFile = directory </> "child.pid"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script ("#!/bin/sh\n( trap '' TERM; while :; do sleep 1; done ) &\necho $! > " <> childFile <> "\ntouch .ready\nexit 0\n")
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        waitForFile (taskDirectory </> ".ready")
+        waitForFile childFile
+        childPid <- read <$> readFile childFile
+        helperStop actions "task-2" `shouldReturn` Right ()
+        processAlive childPid `shouldReturn` False
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
   describe "nspawn post-spawn cancellation" $ do
