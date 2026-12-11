@@ -387,7 +387,7 @@ startContainerWith mode config containers generations tid = mask $ \restore -> d
               reaped <- runCleanup config containers containerId pendingGeneration currentContainer
               if reaped
                 then do
-                  removeTaskState config containerId `finally` removeIfGeneration containers containerId pendingGeneration
+                  removeTaskStateOrLaunchArtifacts mode config containerId pendingGeneration `finally` removeIfGeneration containers containerId pendingGeneration
                   startContainerWith mode config containers generations tid
                 else pure (Left "cleanup_pending")
         Left (Right Nothing) -> pure (Left "already_started")

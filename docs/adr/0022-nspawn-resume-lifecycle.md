@@ -194,6 +194,13 @@ clear the marker. If generation-specific exit evidence later settles the
 attempt as failed, the API fails it, clears `resume_launch`, and does not
 reissue the start.
 
+A markStarted write whose result is uncertain can leave the durable state at
+`Started` while the launched container has been stopped. The helper reports the
+failure and does not relaunch; a retry is rejected as already started. Admission
+reconciliation must treat this as its own outcome and decide from
+generation-specific evidence, not assume that a `Started` record implies a live
+container.
+
 A definitive rejection of one request is not necessarily an attempt-wide
 rejection: a delayed duplicate could pass the same preflight later. The API may
 fail the appended attempt only after a durable, attempt-wide rejection that
