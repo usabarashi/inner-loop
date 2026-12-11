@@ -1179,6 +1179,7 @@ runTests = hspec $ do
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperResumeStatus actions runnerTaskId `shouldReturn` Right Nothing
+        doesFileExist (resumePath workspace "task-2" <> ".lock") `shouldReturn` False
         helperStop actions "task-2" `shouldReturn` Right ()
         helperResumeStatus actions runnerTaskId `shouldReturn` Right (Just 1)
         writePiSession workspace "task-2"
