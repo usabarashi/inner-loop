@@ -12,6 +12,7 @@ import Control.Exception (IOException, finally, mask, try)
 import Data.Aeson (FromJSON (..), eitherDecodeStrict', withObject, (.:))
 import qualified Data.ByteString as BS
 import Data.Text (Text)
+import qualified Data.Text as T
 import System.Directory (listDirectory)
 import System.FilePath ((</>), takeExtension)
 import System.IO (Handle, hClose)
@@ -40,29 +41,40 @@ data PiSessionError
   | PiSessionInvalid
   deriving stock (Eq, Show)
 
+-- The session root and task directory must not be replaceable by the task.
+-- Callers that expose the task directory must not expose its parent.
 selectPiSessionFile :: FilePath -> Text -> FilePath -> IO (Either PiSessionError FilePath)
-selectPiSessionFile directory taskId expectedCwd = do
-  status <- try (getSymbolicLinkStatus directory) :: IO (Either IOException FileStatus)
-  case status of
+selectPiSessionFile root taskId expectedCwd = do
+  rootStatus <- try (getSymbolicLinkStatus root) :: IO (Either IOException FileStatus)
+  case rootStatus of
     Left err
       | isDoesNotExistError err -> pure (Left PiSessionMissing)
       | otherwise -> pure (Left PiSessionInvalid)
     Right value
       | not (isDirectory value) || isSymbolicLink value -> pure (Left PiSessionInvalid)
-      | otherwise -> do
-          listed <- try (listDirectory directory) :: IO (Either IOException [FilePath])
-          case listed of
-            Left _ -> pure (Left PiSessionInvalid)
-            Right entries ->
-              case filter ((== ".jsonl") . takeExtension) entries of
-                [] -> pure (Left PiSessionMissing)
-                [entry] -> do
-                  header <- readPiSessionHeader (directory </> entry)
-                  pure $ case header of
-                    Just value | matches value -> Right (directory </> entry)
-                    _ -> Left PiSessionInvalid
-                _ -> pure (Left PiSessionAmbiguous)
+      | otherwise -> selectTaskDirectory (root </> T.unpack taskId)
   where
+    selectTaskDirectory directory = do
+      status <- try (getSymbolicLinkStatus directory) :: IO (Either IOException FileStatus)
+      case status of
+        Left err
+          | isDoesNotExistError err -> pure (Left PiSessionMissing)
+          | otherwise -> pure (Left PiSessionInvalid)
+        Right value
+          | not (isDirectory value) || isSymbolicLink value -> pure (Left PiSessionInvalid)
+          | otherwise -> do
+              listed <- try (listDirectory directory) :: IO (Either IOException [FilePath])
+              case listed of
+                Left _ -> pure (Left PiSessionInvalid)
+                Right entries ->
+                  case filter ((== ".jsonl") . takeExtension) entries of
+                    [] -> pure (Left PiSessionMissing)
+                    [entry] -> do
+                      header <- readPiSessionHeader (directory </> entry)
+                      pure $ case header of
+                        Just value | matches value -> Right (directory </> entry)
+                        _ -> Left PiSessionInvalid
+                    _ -> pure (Left PiSessionAmbiguous)
     matches header =
       piSessionHeaderType header == "session"
         && piSessionHeaderId header == taskId

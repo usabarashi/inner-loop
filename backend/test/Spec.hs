@@ -1199,6 +1199,32 @@ runTests = hspec $ do
         writePiSession workspace "task-6"
         helperClaimResume actions valid attempt 1 `shouldReturn` Right Claimed
 
+    it "rejects a symlinked session root before recording a claim" $
+      withSystemTempDirectory "inner-loop-nspawn-session-root-link" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            target = directory </> "target"
+            attempt = rightOrFail (mkAttemptId "resume-1")
+        createDirectoryIfMissing True taskDirectory
+        createDirectoryIfMissing True (target </> "task-2")
+        writeFile (target </> "task-2" </> "session.jsonl") "{\"type\":\"session\",\"id\":\"task-2\",\"cwd\":\"/workspace\"}\n"
+        createDirectoryLink target (workspace </> "sessions")
+        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
+        seeded `shouldBe` Right ()
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = directory </> "systemd-nspawn"
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Left "session_invalid"
+        state <- expectRight =<< readResumeState workspace "task-2"
+        resumeClaims state `shouldBe` Map.empty
+
   describe "nspawn resume restart admission" $ do
     it "refuses destroy and replays the durable claim phase" $
       withSystemTempDirectory "inner-loop-nspawn-restart-claim" $ \directory -> do

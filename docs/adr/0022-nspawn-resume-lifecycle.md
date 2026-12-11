@@ -151,6 +151,14 @@ A matching header is evidence of session identity, not proof that Pi loaded the
 retained conversation. The normal-resume acceptance check must read a marker
 from the earlier conversation.
 
+Session preflight assumes the session root and task directory cannot be replaced
+by the task. The helper creates the shared root with mode 0700 and, when
+privileged, root ownership; the container receives only the task session
+directory as a bind, not its parent. Preflight rejects a pre-existing symlinked
+root or task directory and opens the final session entry with nofollow, but it
+is not an fd-relative traversal and does not protect against a caller that
+exposes the parent directory to an untrusted writer.
+
 Resuming by absolute session path is not proposed. It failed in the ADR-0021
 environment; the cause is unexplained.
 

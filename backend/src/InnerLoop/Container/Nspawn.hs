@@ -178,7 +178,7 @@ claimResumeContainer config tid aid expected
             else case Resume.claimResume (attemptIdText aid) expected state of
               Left err -> pure (Left (resumeErrorCode err))
               Right next -> do
-                session <- PiSession.selectPiSessionFile (sessionDirectory config (T.unpack (taskIdText tid))) (taskIdText tid) "/workspace"
+                session <- PiSession.selectPiSessionFile (sessionRootPath config) (taskIdText tid) "/workspace"
                 pure $ case session of
                   Left err -> Left (sessionErrorCode err)
                   Right _ -> Right (Resume.Claimed, next)
