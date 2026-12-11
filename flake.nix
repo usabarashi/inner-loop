@@ -53,6 +53,10 @@
             inherit pkgs;
             rootfs = self.packages.${pkgs.stdenv.hostPlatform.system}.container-rootfs;
           };
+          container-bind-isolation-test = import ./nix/tests/container-bind-isolation.nix {
+            inherit pkgs;
+            rootfs = self.packages.${pkgs.stdenv.hostPlatform.system}.container-rootfs;
+          };
           api-nspawn-test = import ./nix/tests/api-nspawn.nix {
             inherit pkgs;
             package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
