@@ -31,7 +31,8 @@ memory. This spike isolates the session-file path.
 - The workspace and session must live outside the container.
 - A terminal attempt is immutable; resume creates a new attempt under the same
   task.
-- One writer owns a task's Pi session at a time.
+- A resumed attempt must acquire exclusive write access to the session before
+  launch and retain it for as long as it can write.
 - The spike must not change production services or expose credentials.
 
 ## Evaluation
@@ -135,8 +136,8 @@ decisions:
 - Where should retained workspaces and session directories live, and when are
   they cleaned up?
 - How should the helper restart a stopped task while excluding a second writer?
-- Should resume validate the session header's task ID and workspace, or add a
-  new marker?
+- What trusted record should bind the Pi session ID to the application task
+  and workspace?
 - Does the result hold for OptChat profiles and for a managed volume?
 
 ## References
