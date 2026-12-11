@@ -301,6 +301,10 @@ The retention default, TTL, and the operator-facing cleanup surface remain open.
   because a negative lookup does not exclude a delayed request.
 - The helper protocol now has claim and fence admission primitives; the
   endpoint remains `501`.
+- A fenced attempt or a pending stop has no automatic removal path in this
+  slice; reclamation waits for the retention and operator cleanup surface.
+- A task whose post-stop state write fails remains blocked from claim and
+  destroy until operator reconciliation.
 
 ## Open questions
 

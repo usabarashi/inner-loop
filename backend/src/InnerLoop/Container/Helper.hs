@@ -43,11 +43,6 @@ import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat), OpenMode
 import System.Posix.Types (CGid, CUid, Fd (..))
 import System.IO (SeekMode (AbsoluteSeek))
 import System.Timeout (timeout)
-import System.IO.Unsafe (unsafePerformIO)
-
-{-# NOINLINE claimGate #-}
-claimGate :: MVar ()
-claimGate = unsafePerformIO (newMVar ())
 
 data HelperActions = HelperActions
   { helperStart :: TaskId -> IO (Either String String)
@@ -56,6 +51,7 @@ data HelperActions = HelperActions
   , helperDestroy :: String -> IO (Either String ())
   , helperClaimResume :: TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
   , helperFenceResume :: TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))
+  , helperClaimGate :: MVar ()
   }
 
 parseId :: String -> Either String CUInt
@@ -196,7 +192,7 @@ handleContainerRequest containers actions request =
               setState containers tid (Stopping containerId) (Stopped containerId)
               pure ContainerStopped
     ClaimResume tid aid expected ->
-      withMVar claimGate $ \_ -> do
+      withMVar (helperClaimGate actions) $ \_ -> do
         reserved <- modifyMVar containers $ \current ->
           case Map.lookup tid current of
             Just (Stopped containerId) -> pure (Map.insert tid (Resuming containerId) current, Right (containerId, Just (Stopped containerId)))

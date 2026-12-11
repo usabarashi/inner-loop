@@ -131,6 +131,7 @@ slotGeneration slot = case slot of
 nspawnActions :: NspawnConfig -> IO HelperActions
 nspawnActions config = do
   containers <- newMVar Map.empty
+  claimGate <- newMVar ()
   generations <- newIORef 0
   recoverContainers config containers generations
   pure
@@ -146,6 +147,7 @@ nspawnActions config = do
       , helperDestroy = destroyContainer config containers
       , helperClaimResume = claimResumeContainer config
       , helperFenceResume = fenceResumeContainer config
+      , helperClaimGate = claimGate
       }
 
 reservedContainerId :: String -> Bool

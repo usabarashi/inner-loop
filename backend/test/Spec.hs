@@ -49,6 +49,7 @@ import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanish
 import System.Posix.Files (fileMode, getFileStatus)
 import System.Posix.Process (getProcessGroupIDOf)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
+import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.User (getEffectiveUserID)
 import System.Process (ProcessHandle, StdStream (NoStream), callProcess, createProcess, getPid, getProcessExitCode, proc, std_err, std_out, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
@@ -56,6 +57,9 @@ import Text.Read (readMaybe)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
 import qualified Network.Socket.ByteString as NSB
 import Test.Hspec
+
+testClaimGate :: MVar ()
+testClaimGate = unsafePerformIO (newMVar ())
 
 main :: IO ()
 main = do
@@ -552,6 +556,7 @@ runTests = hspec $ do
             , helperStop = \_ -> pure (Right ())
             , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperClaimGate = testClaimGate
               , helperFenceResume = \_ _ -> pure (Right Nothing)
             }
         failedStart =
@@ -627,6 +632,7 @@ runTests = hspec $ do
                   takeMVar destroyRelease
                   pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperClaimGate = testClaimGate
               , helperFenceResume = \_ _ -> pure (Right Nothing)
               }
       _ <- handleContainerRequest containers serialized (StartContainer sampleTaskId)
@@ -687,6 +693,7 @@ runTests = hspec $ do
                   pure (Right (if n == 1 then "/invalid" else "container-1"))
               , helperDestroy = \_ -> modifyIORef' destroys (+ 1) >> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperClaimGate = testClaimGate
               , helperFenceResume = \_ _ -> pure (Right Nothing)
               }
       handleContainerRequest containers invalidFirst (StartContainer sampleTaskId)
@@ -1500,6 +1507,7 @@ runTests = hspec $ do
               , helperStop = \_ -> pure (Right ())
               , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperClaimGate = testClaimGate
               , helperFenceResume = \_ _ -> pure (Right Nothing)
               }
           step action = case action of
@@ -2176,6 +2184,7 @@ runTests = hspec $ do
                 , helperStop = \_ -> pure (Right ())
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperClaimGate = testClaimGate
               , helperFenceResume = \_ _ -> pure (Right Nothing)
                 }
             config =
@@ -2218,6 +2227,7 @@ runTests = hspec $ do
                 , helperStop = \_ -> pure (Right ())
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperClaimGate = testClaimGate
               , helperFenceResume = \_ _ -> pure (Right Nothing)
                 }
             config =
@@ -2260,6 +2270,7 @@ runTests = hspec $ do
                 , helperStop = \_ -> pure (Right ())
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperClaimGate = testClaimGate
               , helperFenceResume = \_ _ -> pure (Right Nothing)
                 }
             config =
@@ -2314,7 +2325,7 @@ runTests = hspec $ do
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
                 , helperListeningFd = Nothing
-                , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ _ -> pure (Left "not_stopped")) (\_ _ -> pure (Right Nothing))
+                , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ _ -> pure (Left "not_stopped")) (\_ _ -> pure (Right Nothing)) testClaimGate
                 }
         serveContainerHelper config `shouldThrow` (\(_ :: IOException) -> True)
         doesFileExist (directory </> "helper.sock") `shouldReturn` False
@@ -2327,6 +2338,7 @@ runTests = hspec $ do
             , helperStop = \_ -> pure (Right ())
             , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+              , helperClaimGate = testClaimGate
               , helperFenceResume = \_ _ -> pure (Right Nothing)
             }
     it "returns invalid_request for malformed JSON" $
