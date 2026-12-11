@@ -148,21 +148,31 @@ nspawnActions config = do
       , helperFenceResume = fenceResumeContainer config
       }
 
-claimResumeContainer :: NspawnConfig -> TaskId -> AttemptId -> Integer -> IO (Either String ())
-claimResumeContainer config tid aid expected =
-  Resume.transitionResumeStateIO (nspawnWorkspaceRoot config) (taskIdText tid) $ \state -> do
-    workspace <- workspaceDirectory config (T.unpack (taskIdText tid))
-    exists <- doesDirectoryExist workspace
-    pure $
-      if not exists
-        then Left "workspace_missing"
-        else case Resume.claimResume (attemptIdText aid) expected state of
-          Left err -> Left (resumeErrorCode err)
-          Right next -> Right ((), next)
+reservedContainerId :: String -> Bool
+reservedContainerId value = value == "state"
+
+claimResumeContainer :: NspawnConfig -> TaskId -> AttemptId -> Integer -> IO (Either String Resume.ClaimPhase)
+claimResumeContainer config tid aid expected
+  | reservedContainerId (T.unpack (taskIdText tid)) = pure (Left "invalid_task_id")
+  | otherwise = Resume.transitionResumeStateIO (nspawnWorkspaceRoot config) (taskIdText tid) $ \state ->
+      case Map.lookup (attemptIdText aid) (Resume.resumeClaims state) of
+        Just claim
+          | Resume.claimStoppedGeneration claim == expected -> pure (Right (Resume.claimPhase claim, state))
+          | otherwise -> pure (Left "generation_mismatch")
+        Nothing -> do
+          workspace <- workspaceDirectory config (T.unpack (taskIdText tid))
+          exists <- doesDirectoryExist workspace
+          pure $
+            if not exists
+              then Left "workspace_missing"
+              else case Resume.claimResume (attemptIdText aid) expected state of
+                Left err -> Left (resumeErrorCode err)
+                Right next -> Right (Resume.Claimed, next)
 
 fenceResumeContainer :: NspawnConfig -> TaskId -> AttemptId -> IO (Either String (Maybe Resume.ClaimPhase))
-fenceResumeContainer config tid aid =
-  Resume.transitionResumeStateIO (nspawnWorkspaceRoot config) (taskIdText tid) $ \state ->
+fenceResumeContainer config tid aid
+  | reservedContainerId (T.unpack (taskIdText tid)) = pure (Left "invalid_task_id")
+  | otherwise = Resume.transitionResumeStateIO (nspawnWorkspaceRoot config) (taskIdText tid) $ \state ->
     let (decision, next) = Resume.fenceResume (attemptIdText aid) state
         phase = case decision of
           Resume.FenceObserved value -> Just value
@@ -433,9 +443,11 @@ startContainer config containers generations tid = mask $ \restore -> do
     workspacePath tid' = do
       let root = nspawnWorkspaceRoot config
           path = root </> T.unpack (taskIdText tid')
-      if validRelative root path
-        then pure (Right path)
-        else pure (Left "invalid_workspace")
+      if reservedContainerId (T.unpack (taskIdText tid'))
+        then pure (Left "invalid_task_id")
+        else if validRelative root path
+          then pure (Right path)
+          else pure (Left "invalid_workspace")
     validRelative root workspace =
       let relative = makeRelative root workspace
        in null relative || (not (".." `elem` splitDirectories relative) && not ("/" `isPrefixOf` relative))
@@ -576,13 +588,15 @@ stopContainer config containers containerId = do
             else ioError (userError "stop_failed")
 
 destroyContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> IO (Either String ())
-destroyContainer config containers containerId = mask $ \restore ->
+destroyContainer config containers containerId
+  | reservedContainerId containerId = pure (Left "not_ready")
+  | otherwise = mask $ \restore ->
   Resume.withResumeTaskLock (nspawnWorkspaceRoot config) (T.pack containerId) $ do
     resume <- Resume.readResumeState (nspawnWorkspaceRoot config) (T.pack containerId)
     case resume of
       Left _ -> pure (Left "not_ready")
       Right state | Resume.blocksDestroy state -> pure (Left "not_ready")
-      _ -> do
+      Right state -> do
         transition <- modifyMVar containers $ \current ->
           case Map.lookup containerId current of
             Nothing -> pure (current, Left "not_found")
@@ -590,6 +604,13 @@ destroyContainer config containers containerId = mask $ \restore ->
             Just (DestroyFailed generation container) -> pure (Map.insert containerId (Cleaning generation container) current, Right (generation, container))
             Just _ -> pure (current, Left "not_ready")
         case transition of
+          Left "not_found"
+            | Resume.resumeStoppedGeneration state /= Nothing -> do
+                workspace <- workspaceDirectory config containerId
+                removed <- try (removeWorkspace config workspace) :: IO (Either IOException ())
+                case removed of
+                  Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
+                  _ -> removeResumeArtifacts config containerId >>= either (const (pure (Left "destroy_failed"))) (const (pure (Right ())))
           Left code -> pure (Left code)
           Right (generation, container) -> do
             result <- try (restore (destroyOwned generation container)) :: IO (Either SomeException (Either String ()))

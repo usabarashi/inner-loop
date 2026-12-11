@@ -39,15 +39,17 @@ data ContainerResponse
   | ContainerFailed String
   deriving (Eq, Show)
 
-encodeContainerRequest :: ContainerRequest -> Value
+encodeContainerRequest :: ContainerRequest -> Either String Value
 encodeContainerRequest request =
   case request of
-    StartContainer tid -> object ["op" .= ("start" :: Text), "task_id" .= tid]
-    WaitContainer tid -> object ["op" .= ("wait" :: Text), "task_id" .= tid]
-    StopContainer tid -> object ["op" .= ("stop" :: Text), "task_id" .= tid]
-    DestroyContainer tid -> object ["op" .= ("destroy" :: Text), "task_id" .= tid]
-    ClaimResume tid aid expected -> object ["op" .= ("claim_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected]
-    FenceResume tid aid -> object ["op" .= ("fence_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid]
+    StartContainer tid -> Right (object ["op" .= ("start" :: Text), "task_id" .= tid])
+    WaitContainer tid -> Right (object ["op" .= ("wait" :: Text), "task_id" .= tid])
+    StopContainer tid -> Right (object ["op" .= ("stop" :: Text), "task_id" .= tid])
+    DestroyContainer tid -> Right (object ["op" .= ("destroy" :: Text), "task_id" .= tid])
+    ClaimResume tid aid expected
+      | expected < 1 -> Left "invalid expected generation"
+      | otherwise -> Right (object ["op" .= ("claim_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected])
+    FenceResume tid aid -> Right (object ["op" .= ("fence_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid])
 
 decodeContainerRequest :: Value -> Either String ContainerRequest
 decodeContainerRequest = parseEither parse

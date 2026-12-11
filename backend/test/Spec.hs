@@ -499,7 +499,7 @@ runTests = hspec $ do
           , ContainerFailed "failed"
           ]
     it "round-trips fixed requests" $
-      map (decodeContainerRequest . encodeContainerRequest) requests `shouldBe` map Right requests
+      map (\request -> encodeContainerRequest request >>= decodeContainerRequest) requests `shouldBe` map Right requests
     it "round-trips fixed responses" $
       map (either Left decodeContainerResponse . encodeContainerResponse) responses `shouldBe` map Right responses
     it "rejects invalid resume fields" $ do
@@ -507,6 +507,7 @@ runTests = hspec $ do
       decodeContainerRequest (object ["op" .= ("claim_resume" :: T.Text), "task_id" .= sampleTaskId, "attempt_id" .= attempt, "expected_generation" .= (0 :: Integer)]) `shouldSatisfy` isLeft
       decodeContainerRequest (object ["op" .= ("claim_resume" :: T.Text), "task_id" .= sampleTaskId, "attempt_id" .= attempt, "expected_generation" .= (1 :: Integer), "path" .= ("/tmp" :: T.Text)]) `shouldSatisfy` isLeft
       decodeContainerRequest (object ["op" .= ("fence_resume" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
+      encodeContainerRequest (ClaimResume sampleTaskId attempt 0) `shouldSatisfy` isLeft
     it "rejects unknown operations" $
       decodeContainerRequest (object ["op" .= ("exec" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
     it "rejects extra request fields" $
@@ -818,12 +819,14 @@ runTests = hspec $ do
     it "admits one resume claim after a stopped container" $ do
       containers <- newMVar Map.empty
       let resumable = actions
-            { helperClaimResume = \_ _ expected -> pure (if expected == 1 then Right () else Left "generation_mismatch")
+            { helperClaimResume = \_ aid expected -> pure (if expected == 1 && aid == sampleAttemptId then Right Claimed else Left "already_claimed")
             , helperFenceResume = \_ _ -> pure (Right (Just Claimed))
             }
       _ <- handleContainerRequest containers resumable (StartContainer sampleTaskId)
       handleContainerRequest containers resumable (StopContainer sampleTaskId)
         `shouldReturn` ContainerStopped
+      handleContainerRequest containers resumable (ClaimResume sampleTaskId sampleAttemptId 1)
+        `shouldReturn` ContainerResumeClaimed
       handleContainerRequest containers resumable (ClaimResume sampleTaskId sampleAttemptId 1)
         `shouldReturn` ContainerResumeClaimed
       handleContainerRequest containers resumable (ClaimResume sampleTaskId sampleAttemptId2 1)
@@ -856,6 +859,32 @@ runTests = hspec $ do
       handleContainerRequest containers failing (DestroyContainer sampleTaskId)
         `shouldReturn` ContainerFailed "not_ready"
       handleContainerRequest containers failing (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_ready"
+
+    it "serializes competing claims and preserves the winner" $ do
+      containers <- newMVar Map.empty
+      entered <- newEmptyMVar
+      release <- newEmptyMVar
+      let claims = actions
+            { helperClaimResume = \_ aid _ ->
+                if aid == sampleAttemptId
+                  then putMVar entered () >> takeMVar release >> pure (Left "already_claimed")
+                  else pure (Right Claimed)
+            }
+      _ <- handleContainerRequest containers claims (StartContainer sampleTaskId)
+      handleContainerRequest containers claims (StopContainer sampleTaskId)
+        `shouldReturn` ContainerStopped
+      firstDone <- newEmptyMVar
+      secondDone <- newEmptyMVar
+      _ <- forkIO (handleContainerRequest containers claims (ClaimResume sampleTaskId sampleAttemptId 1) >>= putMVar firstDone)
+      takeMVar entered
+      _ <- forkIO (handleContainerRequest containers claims (ClaimResume sampleTaskId sampleAttemptId2 1) >>= putMVar secondDone)
+      blocked <- timeout 200000 (takeMVar secondDone)
+      blocked `shouldBe` Nothing
+      putMVar release ()
+      takeMVar firstDone `shouldReturn` ContainerFailed "already_claimed"
+      takeMVar secondDone `shouldReturn` ContainerResumeClaimed
+      handleContainerRequest containers claims (DestroyContainer sampleTaskId)
         `shouldReturn` ContainerFailed "not_ready"
 
     it "reverts a rejected resume claim to stopped" $ do
@@ -970,7 +999,8 @@ runTests = hspec $ do
         helperStop actions "task-2" `shouldReturn` Right ()
         state <- readResumeState workspace "task-2"
         resumeStoppedGeneration (rightOrFail state) `shouldBe` Just 1
-        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right ()
+        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
+        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
         helperFenceResume actions runnerTaskId attempt `shouldReturn` Right (Just Claimed)
         helperClaimResume actions runnerTaskId fencedAttempt 1 `shouldReturn` Left "already_claimed"
         helperFenceResume actions runnerTaskId fencedAttempt `shouldReturn` Right Nothing
@@ -1028,6 +1058,146 @@ runTests = hspec $ do
         takeMVar destroyDone `shouldReturn` Left "not_ready"
         doesDirectoryExist taskDirectory `shouldReturn` True
         doesFileExist (resumePath workspace "task-2" <> ".lock") `shouldReturn` True
+
+    it "reserves the state directory name" $
+      withSystemTempDirectory "inner-loop-nspawn-state-name" $ \directory -> do
+        let workspace = directory </> "workspace"
+            attempt = rightOrFail (mkAttemptId "resume-1")
+        createDirectoryIfMissing True workspace
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = directory </> "systemd-nspawn"
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperStart actions (rightOrFail (mkTaskId "state")) `shouldReturn` Left "invalid_task_id"
+        helperClaimResume actions (rightOrFail (mkTaskId "state")) attempt 1 `shouldReturn` Left "invalid_task_id"
+        helperFenceResume actions (rightOrFail (mkTaskId "state")) attempt `shouldReturn` Left "invalid_task_id"
+        helperDestroy actions "state" `shouldReturn` Left "not_ready"
+
+    it "cleans residual resume state after launch artifacts are gone" $
+      withSystemTempDirectory "inner-loop-nspawn-orphan-cleanup" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+        createDirectoryIfMissing True (workspace </> "state")
+        createDirectoryIfMissing True taskDirectory
+        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
+        seeded `shouldBe` Right ()
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = directory </> "systemd-nspawn"
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        doesDirectoryExist taskDirectory `shouldReturn` False
+        readResumeState workspace "task-2" `shouldReturn` Right emptyResumeState
+        doesFileExist (resumePath workspace "task-2" <> ".lock") `shouldReturn` True
+
+  describe "nspawn resume restart admission" $ do
+    it "refuses destroy and replays the durable claim phase" $
+      withSystemTempDirectory "inner-loop-nspawn-restart-claim" $ \directory -> do
+        let workspace = directory </> "workspace"
+            attempt = rightOrFail (mkAttemptId "resume-1")
+            config = NspawnConfig
+              { nspawnExecutable = directory </> "systemd-nspawn"
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks
+              }
+        createDirectoryIfMissing True workspace
+        forM_ [("task-2", Claimed), ("task-3", Started)] $ \(task, phase) -> do
+          let taskId = rightOrFail (mkTaskId (T.pack task))
+              taskDirectory = workspace </> task
+          createDirectoryIfMissing True taskDirectory
+          stopped <- expectRight (stopVerified 1 emptyResumeState)
+          claimed <- expectRight (claimResume (attemptIdText attempt) 1 stopped)
+          let state = if phase == Started then rightOrFail (markStarted (attemptIdText attempt) 2 claimed) else claimed
+          seeded <- transitionResumeState workspace (taskIdText taskId) (const ((), state))
+          seeded `shouldBe` Right ()
+          actions <- nspawnActions config
+          containers <- newMVar Map.empty
+          handleContainerRequest containers actions (DestroyContainer taskId)
+            `shouldReturn` ContainerFailed "destroy_failed"
+          doesDirectoryExist taskDirectory `shouldReturn` True
+          expected <- pure (if phase == Started then ContainerResumeStarted else ContainerResumeClaimed)
+          handleContainerRequest containers actions (ClaimResume taskId attempt 1)
+            `shouldReturn` expected
+
+    it "never combines an admitted claim with a destroyed workspace" $
+      withSystemTempDirectory "inner-loop-nspawn-claim-destroy-race" $ \directory -> do
+        let workspace = directory </> "workspace"
+            attempt = rightOrFail (mkAttemptId "resume-1")
+            config = NspawnConfig
+              { nspawnExecutable = directory </> "systemd-nspawn"
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks
+              }
+        createDirectoryIfMissing True workspace
+        forM_ [1 .. 20 :: Int] $ \index -> do
+          let task = "task-" <> show index
+              taskId = rightOrFail (mkTaskId (T.pack task))
+              taskDirectory = workspace </> task
+          createDirectoryIfMissing True taskDirectory
+          stopped <- expectRight (stopVerified 1 emptyResumeState)
+          seeded <- transitionResumeState workspace (taskIdText taskId) (const ((), stopped))
+          seeded `shouldBe` Right ()
+          actions <- nspawnActions config
+          claimDone <- newEmptyMVar
+          destroyDone <- newEmptyMVar
+          _ <- forkIO (helperClaimResume actions taskId attempt 1 >>= putMVar claimDone)
+          _ <- forkIO (helperDestroy actions task >>= putMVar destroyDone)
+          claim <- takeMVar claimDone
+          destroy <- takeMVar destroyDone
+          case (claim, destroy) of
+            (Right Claimed, Right ()) -> expectationFailure "claim and destroy both succeeded"
+            (Left _, Left _) -> expectationFailure "claim and destroy both failed"
+            _ -> pure ()
+          claimed <- pure (case claim of Right Claimed -> True; _ -> False)
+          present <- doesDirectoryExist taskDirectory
+          when claimed (present `shouldBe` True)
+
+    it "rejects a claim after destroy wins" $
+      withSystemTempDirectory "inner-loop-nspawn-destroy-first" $ \directory -> do
+        let workspace = directory </> "workspace"
+            task = "task-2"
+            taskId = rightOrFail (mkTaskId (T.pack task))
+            taskDirectory = workspace </> task
+            attempt = rightOrFail (mkAttemptId "resume-1")
+            config = NspawnConfig
+              { nspawnExecutable = directory </> "systemd-nspawn"
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks
+              }
+        createDirectoryIfMissing True taskDirectory
+        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        seeded <- transitionResumeState workspace (taskIdText taskId) (const ((), stopped))
+        seeded `shouldBe` Right ()
+        actions <- nspawnActions config
+        containers <- newMVar Map.empty
+        handleContainerRequest containers actions (DestroyContainer taskId)
+          `shouldReturn` ContainerDestroyed
+        doesDirectoryExist taskDirectory `shouldReturn` False
+        handleContainerRequest containers actions (ClaimResume taskId attempt 1)
+          `shouldReturn` ContainerFailed "workspace_missing"
 
   describe "nspawn resume state failure" $ do
     it "reports a failed state write after stopping the container" $
@@ -1120,7 +1290,7 @@ runTests = hspec $ do
         actions <- nspawnActions config
         doesDirectoryExist taskDirectory `shouldReturn` True
         helperStart actions runnerTaskId `shouldReturn` Left "not_ready"
-        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right ()
+        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
         restarted <- nspawnActions config
         doesDirectoryExist taskDirectory `shouldReturn` True
         helperClaimResume restarted runnerTaskId otherAttempt 1 `shouldReturn` Left "already_claimed"
@@ -2027,7 +2197,7 @@ runTests = hspec $ do
         (do
            connection <- socket AF_UNIX Stream defaultProtocol
            connect connection (SockAddrUnix path)
-           NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+           NSB.sendAll connection (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId)))) <> "\n")
            response <- recvLine connection
            case encodeContainerResponse (ContainerStarted "container-1") of
              Left err -> expectationFailure err
@@ -2067,7 +2237,7 @@ runTests = hspec $ do
         (do
            connection <- socket AF_UNIX Stream defaultProtocol
            connect connection (SockAddrUnix path)
-           received <- timeout 2000000 (try (NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n") >> NSB.recv connection 4096))
+           received <- timeout 2000000 (try (NSB.sendAll connection (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId)))) <> "\n") >> NSB.recv connection 4096))
            case received of
              Just (Right bytes) -> bytes `shouldBe` BS.empty
              Just (Left err) | isResourceVanishedError err -> pure ()
@@ -2109,7 +2279,7 @@ runTests = hspec $ do
         let sendRequest request = do
               connection <- socket AF_UNIX Stream defaultProtocol
               connectRetry connection
-              NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest request)) <> "\n")
+              NSB.sendAll connection (BL.toStrict (encode (rightOrFail (encodeContainerRequest request))) <> "\n")
               response <- recvLine connection
               close connection
               pure response
@@ -2268,7 +2438,7 @@ runTests = hspec $ do
         (do
            first <- connectFresh
            second <- connectFresh
-           NSB.sendAll second (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+           NSB.sendAll second (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId)))) <> "\n")
            blocked <- timeout 200000 (NSB.recv second 4096)
            blocked `shouldBe` Nothing
            close first
@@ -2298,7 +2468,7 @@ runTests = hspec $ do
             requestOn request = do
               connection <- socket AF_UNIX Stream defaultProtocol
               connect connection (SockAddrUnix path)
-              NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest request)) <> "\n")
+              NSB.sendAll connection (BL.toStrict (encode (rightOrFail (encodeContainerRequest request))) <> "\n")
               response <- recvLine connection
               close connection
               pure response
@@ -2368,7 +2538,7 @@ runTests = hspec $ do
                   | otherwise -> throwIO err
         withServer config $ \(serverThread, serverDone) ->
           withConnection $ \connection -> do
-            NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+            NSB.sendAll connection (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId)))) <> "\n")
             timeout 2000000 (takeMVar started) >>= \entered -> entered `shouldSatisfy` isJust
             timedOut <- timeout 2000000 (killThread serverThread >> readMVar serverDone)
             case timedOut of
@@ -2380,7 +2550,7 @@ runTests = hspec $ do
             eof `shouldBe` Just BS.empty
         withServer (config { helperActions = actions }) $ \_ ->
           withConnection $ \client -> do
-            NSB.sendAll client (BL.toStrict (encode (encodeContainerRequest (StartContainer sampleTaskId))) <> "\n")
+            NSB.sendAll client (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId)))) <> "\n")
             response <- timeout 2000000 (recvLine client)
             case encodeContainerResponse (ContainerStarted "container-1") of
               Left err -> expectationFailure err
@@ -2990,9 +3160,23 @@ runTests = hspec $ do
       claimResume "attempt-a" 1 pendingState `shouldBe` Left ResumeStopPending
       retainsGeneration 1 pendingState `shouldBe` True
       blocksDestroy pendingState `shouldBe` True
+      beginStop 2 pendingState `shouldBe` Left ResumeStopPending
+      stopVerified 2 pendingState `shouldBe` Left ResumeStopPending
       stopped <- expectRight (stopVerified 1 pendingState)
       resumeStopPending stopped `shouldBe` Nothing
       claimResume "attempt-a" 1 stopped `shouldSatisfy` isRight
+
+    it "rejects a different generation while a stop is pending" $
+      withSystemTempDirectory "inner-loop-resume-pending-generation" $ \directory -> do
+        pendingState <- expectRight (beginStop 1 emptyResumeState)
+        seeded <- transitionResumeState directory "task-1" (const ((), pendingState))
+        seeded `shouldBe` Right ()
+        reloaded <- expectRight =<< readResumeState directory "task-1"
+        beginStop 2 reloaded `shouldBe` Left ResumeStopPending
+        stopVerified 2 reloaded `shouldBe` Left ResumeStopPending
+        afterRejected <- expectRight =<< readResumeState directory "task-1"
+        resumeStopPending afterRejected `shouldBe` Just 1
+        stopVerified 1 reloaded `shouldSatisfy` isRight
 
     it "reads legacy resume state without a pending stop" $
       withSystemTempDirectory "inner-loop-resume-legacy" $ \directory -> do

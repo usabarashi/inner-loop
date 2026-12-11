@@ -14,7 +14,7 @@ module InnerLoop.Container.Helper
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, threadDelay)
-import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, withMVar)
 import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM (TMVar, TVar, atomically, modifyTVar', newEmptyTMVarIO, newTVarIO, putTMVar, readTVarIO, takeTMVar)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, catch, finally, fromException, mask, onException, throwIO, try)
@@ -43,13 +43,18 @@ import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat), OpenMode
 import System.Posix.Types (CGid, CUid, Fd (..))
 import System.IO (SeekMode (AbsoluteSeek))
 import System.Timeout (timeout)
+import System.IO.Unsafe (unsafePerformIO)
+
+{-# NOINLINE claimGate #-}
+claimGate :: MVar ()
+claimGate = unsafePerformIO (newMVar ())
 
 data HelperActions = HelperActions
   { helperStart :: TaskId -> IO (Either String String)
   , helperWait :: String -> IO (Either String (Int, Maybe Int))
   , helperStop :: String -> IO (Either String ())
   , helperDestroy :: String -> IO (Either String ())
-  , helperClaimResume :: TaskId -> AttemptId -> Integer -> IO (Either String ())
+  , helperClaimResume :: TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
   , helperFenceResume :: TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))
   }
 
@@ -190,29 +195,31 @@ handleContainerRequest containers actions request =
             Right () -> do
               setState containers tid (Stopping containerId) (Stopped containerId)
               pure ContainerStopped
-    ClaimResume tid aid expected -> do
-      reserved <- modifyMVar containers $ \current ->
-        case Map.lookup tid current of
-          Just (Stopped containerId) -> pure (Map.insert tid (Resuming containerId) current, Right (containerId, Just (Stopped containerId)))
-          Just (Resuming _) -> pure (current, Left "already_claimed")
-          Just _ -> pure (current, Left "not_ready")
-          Nothing ->
-            let containerId = T.unpack (taskIdText tid)
-             in pure (Map.insert tid (Resuming containerId) current, Right (containerId, Nothing))
-      case reserved of
-        Left code -> pure (ContainerFailed code)
-        Right (containerId, previous) -> do
-          result <- safeAction (helperClaimResume actions tid aid expected)
-          case result of
-            Right () -> pure ContainerResumeClaimed
-            Left (ActionRejected code) -> do
-              modifyMVar_ containers $ \current ->
-                pure $ case Map.lookup tid current of
-                  Just (Resuming currentContainer) | currentContainer == containerId ->
-                    maybe (Map.delete tid current) (\state -> Map.insert tid state current) previous
-                  _ -> current
-              pure (ContainerFailed code)
-            Left ActionThrew -> pure (ContainerFailed "claim_failed")
+    ClaimResume tid aid expected ->
+      withMVar claimGate $ \_ -> do
+        reserved <- modifyMVar containers $ \current ->
+          case Map.lookup tid current of
+            Just (Stopped containerId) -> pure (Map.insert tid (Resuming containerId) current, Right (containerId, Just (Stopped containerId)))
+            Just state@(Resuming containerId) -> pure (current, Right (containerId, Just state))
+            Just _ -> pure (current, Left "not_ready")
+            Nothing ->
+              let containerId = T.unpack (taskIdText tid)
+               in pure (Map.insert tid (Resuming containerId) current, Right (containerId, Nothing))
+        case reserved of
+          Left code -> pure (ContainerFailed code)
+          Right (containerId, previous) -> do
+            result <- safeAction (helperClaimResume actions tid aid expected)
+            case result of
+              Right Claimed -> pure ContainerResumeClaimed
+              Right Started -> pure ContainerResumeStarted
+              Left (ActionRejected code) -> do
+                modifyMVar_ containers $ \current ->
+                  pure $ case Map.lookup tid current of
+                    Just (Resuming currentContainer) | currentContainer == containerId ->
+                      maybe (Map.delete tid current) (\state -> Map.insert tid state current) previous
+                    _ -> current
+                pure (ContainerFailed code)
+              Left ActionThrew -> pure (ContainerFailed "claim_failed")
     FenceResume tid aid -> do
       result <- safeAction (helperFenceResume actions tid aid)
       pure $ case result of

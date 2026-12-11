@@ -13,14 +13,17 @@ import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 
 sendContainerRequest :: FilePath -> ContainerRequest -> IO (Either String ContainerResponse)
-sendContainerRequest path request = do
-  result <- try (bracket (socket AF_UNIX Stream defaultProtocol) close $ \connection -> do
-    connect connection (SockAddrUnix path)
-    NSB.sendAll connection (BL.toStrict (encode (encodeContainerRequest request)) <> "\n")
-    collect connection BS.empty) :: IO (Either IOException BS.ByteString)
-  pure $ case result of
-    Left err -> Left (show err)
-    Right body -> eitherDecodeStrict' body >>= decodeContainerResponse
+sendContainerRequest path request =
+  case encodeContainerRequest request of
+    Left err -> pure (Left err)
+    Right value -> do
+      result <- try (bracket (socket AF_UNIX Stream defaultProtocol) close $ \connection -> do
+        connect connection (SockAddrUnix path)
+        NSB.sendAll connection (BL.toStrict (encode value) <> "\n")
+        collect connection BS.empty) :: IO (Either IOException BS.ByteString)
+      pure $ case result of
+        Left err -> Left (show err)
+        Right body -> eitherDecodeStrict' body >>= decodeContainerResponse
 
 collect :: Socket -> BS.ByteString -> IO BS.ByteString
 collect connection accumulated

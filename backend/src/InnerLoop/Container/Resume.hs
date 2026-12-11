@@ -110,6 +110,8 @@ data FenceDecision
 beginStop :: Integer -> ResumeState -> Either ResumeError ResumeState
 beginStop generation state
   | generation < 1 = Left ResumeGenerationMismatch
+  | Just pending <- resumeStopPending state
+  , pending /= generation = Left ResumeStopPending
   | any ((== Claimed) . claimPhase) (Map.elems (resumeClaims state)) = Left ResumeClaimActive
   | Just current <- resumeCurrentGeneration state
   , generation /= current = Left ResumeStaleGeneration
@@ -118,6 +120,8 @@ beginStop generation state
 stopVerified :: Integer -> ResumeState -> Either ResumeError ResumeState
 stopVerified generation state
   | generation < 1 = Left ResumeGenerationMismatch
+  | Just pending <- resumeStopPending state
+  , pending /= generation = Left ResumeStopPending
   | any ((== Claimed) . claimPhase) (Map.elems (resumeClaims state)) = Left ResumeClaimActive
   | Just current <- resumeCurrentGeneration state
   , generation /= current = Left ResumeStaleGeneration
