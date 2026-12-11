@@ -1594,8 +1594,14 @@ runTests = hspec $ do
         waitForFile (taskDirectory </> ".ready")
         waitForFile childFile
         childPid <- read <$> readFile childFile
-        exited <- timeout 3000000 (helperWait actions "task-2")
-        exited `shouldBe` Just (Right (0, Nothing))
+        let waitForExit = do
+              result <- helperWait actions "task-2"
+              case result of
+                Right (0, Nothing) -> pure ()
+                Left "not_ready" -> threadDelay 100000 >> waitForExit
+                _ -> expectationFailure ("unexpected wait result: " <> show result)
+        exited <- timeout 3000000 waitForExit
+        exited `shouldBe` Just ()
         processAlive childPid `shouldReturn` True
         helperStop actions "task-2" `shouldReturn` Right ()
         processAlive childPid `shouldReturn` False
