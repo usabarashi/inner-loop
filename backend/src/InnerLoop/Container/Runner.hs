@@ -3,13 +3,17 @@
 module InnerLoop.Container.Runner
   ( nspawnSpawn
   , nspawnStop
+  , nspawnResumeStatus
+  , nspawnClaimResume
+  , nspawnStartResume
   ) where
 
 import Control.Concurrent (threadDelay)
 import qualified Data.Text as T
 import InnerLoop.Container
 import InnerLoop.Container.Client (sendContainerRequest)
-import InnerLoop.Runner (RunnerSpawn, RunnerStop, RunnerTarget (..), RunnerTargetBackend (..))
+import InnerLoop.Container.Resume (ClaimPhase (..))
+import InnerLoop.Runner (RunnerResumeClaim, RunnerResumeStart, RunnerResumeStatus, RunnerSpawn, RunnerStop, RunnerTarget (..), RunnerTargetBackend (..))
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Exit (ExitCode (..))
 import System.IO (IOMode (ReadMode), openFile)
@@ -25,6 +29,35 @@ nspawnSpawn socket tid _workspace _spec = do
       pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) (waitFor socket tid) (ContainerProcess containerId)))
     Right (ContainerFailed code) -> pure (Left code)
     Right _ -> pure (Left "unexpected start response")
+
+nspawnResumeStatus :: FilePath -> RunnerResumeStatus
+nspawnResumeStatus socket tid = do
+  response <- sendContainerRequest socket (ResumeStatus tid)
+  pure $ case response of
+    Right (ContainerResumeStatus generation) -> Right generation
+    Right (ContainerFailed code) -> Left code
+    Left err -> Left err
+    _ -> Left "unexpected resume status response"
+
+nspawnClaimResume :: FilePath -> RunnerResumeClaim
+nspawnClaimResume socket tid aid expected = do
+  response <- sendContainerRequest socket (ClaimResume tid aid expected)
+  pure $ case response of
+    Right ContainerResumeClaimed -> Right Claimed
+    Right ContainerResumeStarted -> Right Started
+    Right (ContainerFailed code) -> Left code
+    Left err -> Left err
+    _ -> Left "unexpected resume claim response"
+
+nspawnStartResume :: FilePath -> RunnerResumeStart
+nspawnStartResume socket tid aid expected = do
+  response <- sendContainerRequest socket (StartResume tid aid expected)
+  pure $ case response of
+    Right ContainerResumeStarted ->
+      Right (RunnerTarget (T.unpack (taskIdText tid)) (waitFor socket tid) (ContainerProcess (T.unpack (taskIdText tid))))
+    Right (ContainerFailed code) -> Left code
+    Left err -> Left err
+    _ -> Left "unexpected resume start response"
 
 nspawnStop :: FilePath -> RunnerStop
 nspawnStop socket _ target = do

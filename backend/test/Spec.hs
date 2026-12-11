@@ -3637,6 +3637,15 @@ runTests = hspec $ do
         status <- getFileStatus (sessionRoot </> "task-1")
         fileMode status .&. 0o777 `shouldBe` 0o700
 
+    it "adopts an already started container target" $
+      withSystemTempDirectory "inner-loop-runner-adopt" $ \directory -> do
+        store <- newTaskStore
+        let config = (testRunnerConfig directory "unused" 5) { runnerStop = \_ _ -> pure () }
+            target = RunnerTarget "task-1" (pure ExitSuccess) (ContainerProcess "container-1")
+        runner <- newRunner config store
+        adoptTask runner sampleTaskId sampleAttemptId directory sampleSpec target `shouldReturn` Right ()
+        waitForTerminal store sampleTaskId `shouldReturn` Succeeded
+
     it "runs a fake Pi process to success" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
@@ -4189,6 +4198,9 @@ testRunnerConfig directory executable timeoutSeconds =
     , runnerWorkspaceRoot = directory
     , runnerSessionRoot = Nothing
     , runnerResumeSupported = False
+    , runnerResumeStatus = Nothing
+    , runnerResumeClaim = Nothing
+    , runnerResumeStart = Nothing
     }
 
 newTaskStore :: IO (TVar Store)

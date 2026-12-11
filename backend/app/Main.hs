@@ -12,7 +12,7 @@ import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnvWithPersistence, 
 import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawnWithSession, localStop, newRunnerWithPersistence, piArgumentsWithSession)
-import InnerLoop.Container.Runner (nspawnSpawn, nspawnStop)
+import InnerLoop.Container.Runner (nspawnClaimResume, nspawnResumeStatus, nspawnSpawn, nspawnStartResume, nspawnStop)
 import InnerLoop.Persistence (Persistence, loadPersistedStore, openPersistence, persistenceErrorText, queuedStartupAttempts, reconcilePendingResumes, reconcileStartup, recoverJournal)
 import InnerLoop.Store (Store, emptyStore, getTasks, loadTaskLogsInto, newLogWriter, storeErrorText)
 import InnerLoop.Types (attemptIdText, stateToText, taskId, taskIdText)
@@ -84,6 +84,9 @@ main = do
           , runnerLogRoot = logRoot
           , runnerSessionRoot = if localRunner then Just sessionRoot else Nothing
           , runnerResumeSupported = localRunner
+          , runnerResumeStatus = nspawnResumeStatus <$> helperSocket
+          , runnerResumeClaim = nspawnClaimResume <$> helperSocket
+          , runnerResumeStart = nspawnStartResume <$> helperSocket
           }
   runner <- newRunnerWithPersistence persistence runnerConfig store
   env <- newAppEnvWithPersistence persistence store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories))

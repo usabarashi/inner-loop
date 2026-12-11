@@ -17,6 +17,9 @@ module InnerLoop.Runner
   , localSpawnWithSession
   , RunnerStop
   , localStop
+  , RunnerResumeStatus
+  , RunnerResumeClaim
+  , RunnerResumeStart
   , Runner
   , runnerConfig
   , RunnerError (..)
@@ -24,6 +27,7 @@ module InnerLoop.Runner
   , newRunner
   , newRunnerWithPersistence
   , launchTask
+  , adoptTask
   , cancelTask
   , cancelAllTasks
   , runnerTasks
@@ -49,6 +53,7 @@ import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8With)
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
+import InnerLoop.Container.Resume (ClaimPhase)
 import InnerLoop.Persistence
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
@@ -57,7 +62,7 @@ import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirecto
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath (isAbsolute, makeRelative, splitDirectories, (</>))
-import System.IO (Handle, hClose, hSetBinaryMode)
+import System.IO (Handle, IOMode (ReadMode), hClose, hSetBinaryMode, openFile)
 import System.IO.Error (isDoesNotExistError, isEOFError)
 import System.Posix.Files (setFileMode)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
@@ -79,6 +84,12 @@ type RunnerSpawn = TaskId -> FilePath -> TaskSpec -> IO (Either String (Maybe Ha
 
 type RunnerStop = Int -> RunnerTarget -> IO ()
 
+type RunnerResumeStatus = TaskId -> IO (Either String (Maybe Integer))
+
+type RunnerResumeClaim = TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
+
+type RunnerResumeStart = TaskId -> AttemptId -> Integer -> IO (Either String RunnerTarget)
+
 memoizeWait :: IO ExitCode -> IO (IO ExitCode)
 memoizeWait action = do
   cached <- newMVar Nothing
@@ -99,6 +110,9 @@ data RunnerConfig = RunnerConfig
   , runnerWorkspaceRoot :: FilePath
   , runnerSessionRoot :: Maybe FilePath
   , runnerResumeSupported :: Bool
+  , runnerResumeStatus :: Maybe RunnerResumeStatus
+  , runnerResumeClaim :: Maybe RunnerResumeClaim
+  , runnerResumeStart :: Maybe RunnerResumeStart
   }
 
 data Runner = Runner
@@ -207,6 +221,9 @@ defaultRunnerConfig executable workspaceRoot =
     , runnerWorkspaceRoot = workspaceRoot
     , runnerSessionRoot = Nothing
     , runnerResumeSupported = False
+    , runnerResumeStatus = Nothing
+    , runnerResumeClaim = Nothing
+    , runnerResumeStart = Nothing
     }
 
 localSpawn :: FilePath -> (TaskSpec -> [String]) -> RunnerSpawn
@@ -286,7 +303,10 @@ newRunnerWithPersistence persistence config store = do
       }
 
 launchTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
-launchTask runner tid aid cwd spec = mask $ \restore -> do
+launchTask runner = launchTaskWithSpawn runner (runnerSpawn (runnerConfig runner))
+
+launchTaskWithSpawn :: Runner -> RunnerSpawn -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
+launchTaskWithSpawn runner spawn tid aid cwd spec = mask $ \restore -> do
   attempt <- readAttempt runner tid
   case attempt of
     Left err -> pure (Left err)
@@ -324,13 +344,24 @@ launchTask runner tid aid cwd spec = mask $ \restore -> do
                     Left err -> pure (Left err)
                     Right () -> do
                       forked <- try (forkIOWithUnmask $ \unmask ->
-                        (unmask (runQueued runner tid aid canonicalCwd spec cancelVar)
+                        (unmask (runQueued runner spawn tid aid canonicalCwd spec cancelVar)
                           `finally` cleanup runner tid)) :: IO (Either SomeException ThreadId)
                       case forked of
                         Left exception -> do
                           atomically $ modifyTVar' (runnerCancels runner) (Map.delete tid)
                           throwIO exception
                         Right _ -> pure (Right ())
+
+adoptTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> RunnerTarget -> IO (Either RunnerError ())
+adoptTask runner tid aid cwd spec target = do
+  opened <- try (do
+    outHandle <- openFile "/dev/null" ReadMode
+    errHandle <- openFile "/dev/null" ReadMode
+    pure (outHandle, errHandle)) :: IO (Either IOException (Handle, Handle))
+  case opened of
+    Left err -> pure (Left (RunnerSpawnFailure tid (show err)))
+    Right (outHandle, errHandle) ->
+      launchTaskWithSpawn runner (\_ _ _ -> pure (Right (Just outHandle, Just errHandle, target))) tid aid cwd spec
 
 cancelTask :: Runner -> TaskId -> IO (Either RunnerError ())
 cancelTask runner tid = do
@@ -362,14 +393,14 @@ validateWorkingDirectory config cwd = do
         Left exception -> Left (RunnerInvalidWorkingDirectory cwd (show (exception :: SomeException)))
         Right value -> value
 
-runQueued :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
-runQueued runner tid aid cwd spec cancelVar =
+runQueued :: Runner -> RunnerSpawn -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
+runQueued runner spawn tid aid cwd spec cancelVar =
   bracket_ (waitQSem (runnerSlots runner)) (signalQSem (runnerSlots runner)) $ do
     attempt <- readAttempt runner tid
     case attempt of
       Right current
         | attemptId current == aid && attemptState current == Queued ->
-            runStarted runner tid aid cwd spec cancelVar
+            runStarted runner spawn tid aid cwd spec cancelVar
       _ -> pure ()
 
 dispatchWithRetry :: Runner -> UTCTime -> TaskId -> AttemptId -> IO Bool
@@ -382,8 +413,8 @@ dispatchWithRetry runner now tid aid = go
         Left (RunnerStoreFailure (StorePersistenceError _)) -> threadDelay 1000000 >> go
         Left _ -> pure False
 
-runStarted :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
-runStarted runner tid aid cwd spec cancelVar = do
+runStarted :: Runner -> RunnerSpawn -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
+runStarted runner spawn tid aid cwd spec cancelVar = do
   now <- getCurrentTime
   dispatched <- dispatchWithRetry runner now tid aid
   if dispatched then do
@@ -394,7 +425,7 @@ runStarted runner tid aid cwd spec cancelVar = do
           void $ appendLog runner tid failureTime RunnerStream ("runner working directory failed: " <> runnerErrorText err)
           void $ applyEvent runner failureTime tid aid (Fail StartupError)
         Right spawnCwd -> mask $ \restore -> do
-          spawned <- runnerSpawn (runnerConfig runner) tid spawnCwd spec
+          spawned <- spawn tid spawnCwd spec
           case spawned of
             Left message -> do
               failureTime <- getCurrentTime
