@@ -879,6 +879,27 @@ runTests = hspec $ do
       handleContainerRequest containers resumable (StartResume sampleTaskId sampleAttemptId2 1)
         `shouldReturn` ContainerFailed "not_ready"
 
+    it "keeps a claimed resume retryable after a pre-launch not_ready" $ do
+      containers <- newMVar Map.empty
+      calls <- newIORef (0 :: Int)
+      let flaky = actions
+            { helperClaimResume = \_ _ _ -> pure (Right Claimed)
+            , helperStartResume = \_ _ _ -> do
+                n <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
+                pure (if n == 1 then Left "not_ready" else Right "container-1")
+            }
+      _ <- handleContainerRequest containers flaky (StartContainer sampleTaskId)
+      handleContainerRequest containers flaky (StopContainer sampleTaskId)
+        `shouldReturn` ContainerStopped
+      handleContainerRequest containers flaky (ClaimResume sampleTaskId sampleAttemptId 1)
+        `shouldReturn` ContainerResumeClaimed
+      handleContainerRequest containers flaky (StartResume sampleTaskId sampleAttemptId 1)
+        `shouldReturn` ContainerFailed "not_ready"
+      handleContainerRequest containers flaky (StartResume sampleTaskId sampleAttemptId 1)
+        `shouldReturn` ContainerResumeStarted
+      handleContainerRequest containers flaky (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 0 Nothing
+
     it "reconciles a thrown claim against the durable phase" $ do
       containers <- newMVar Map.empty
       let claimed = actions
@@ -1105,26 +1126,28 @@ runTests = hspec $ do
             script = directory </> "systemd-nspawn"
             argsFile = directory </> "resume-args"
             attempt = rightOrFail (mkAttemptId "resume-1")
+            config = NspawnConfig
+              { nspawnExecutable = script
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks
+              }
         createDirectoryIfMissing True workspace
         writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " <> argsFile <> "\ntrap '' TERM\ntouch .ready\nexit 0\n")
         callProcess "chmod" ["755", script]
-        actions <- nspawnActions NspawnConfig
-          { nspawnExecutable = script
-          , nspawnRootfs = directory </> "rootfs"
-          , nspawnWorkspaceRoot = workspace
-          , nspawnPiPath = "/sw/bin/fake-pi"
-          , nspawnModel = "test/model"
-          , nspawnStore = "/nix/store"
-          , nspawnHooks = defaultNspawnHooks
-          }
+        actions <- nspawnActions config
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperStop actions "task-2" `shouldReturn` Right ()
         writePiSession workspace "task-2"
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
-        helperStartResume actions runnerTaskId attempt 1 `shouldReturn` Right "task-2"
+        restarted <- nspawnActions config
+        helperStartResume restarted runnerTaskId attempt 1 `shouldReturn` Right "task-2"
         let waitForExit = do
-              result <- helperWait actions "task-2"
+              result <- helperWait restarted "task-2"
               case result of
                 Right (0, Nothing) -> pure ()
                 Left "not_ready" -> threadDelay 100000 >> waitForExit

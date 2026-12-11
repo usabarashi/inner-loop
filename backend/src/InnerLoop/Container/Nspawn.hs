@@ -18,7 +18,7 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, finally, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.Bits ((.&.))
 import Data.List (isPrefixOf)
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -32,7 +32,7 @@ import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, 
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory, takeFileName)
-import System.IO (Handle)
+import System.IO (Handle, hPutStrLn, stderr)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Files (FileStatus, fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setFileMode, setOwnerAndGroup)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
@@ -365,6 +365,8 @@ startContainerWith mode config containers generations tid = mask $ \restore -> d
         case Map.lookup containerId current of
           Nothing
             | isFreshLaunch mode -> pure (Map.insert containerId (Reserved generation) current, Right ())
+          Nothing
+            | ResumeLaunch _ _ <- mode -> pure (Map.insert containerId (Reserved generation) current, Right ())
           Just (Active currentGeneration _)
             | ResumeLaunch _ expected <- mode
             , currentGeneration == expected -> pure (Map.insert containerId (Reserved generation) current, Right ())
@@ -518,12 +520,13 @@ startContainerWith mode config containers generations tid = mask $ \restore -> d
                     reaped <- runCleanup config containers containerId generation container
                     if reaped
                       then do
-                        case container of
-                          LiveContainer _ wait _ _ _ -> void (timeout 2000000 wait)
-                          RecoveredContainer _ _ -> pure ()
-                          FinishedContainer -> pure ()
-                        (removeTaskStateOrLaunchArtifacts mode config containerId generation >> removeIfGeneration containers containerId generation)
-                          `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
+                        waited <- case container of
+                          LiveContainer _ wait _ _ _ -> isJust <$> timeout 2000000 wait
+                          RecoveredContainer _ _ -> pure True
+                          FinishedContainer -> pure True
+                        when waited $
+                          (removeTaskStateOrLaunchArtifacts mode config containerId generation >> removeIfGeneration containers containerId generation)
+                            `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
                       else pure ()
               (do
                  when (hookSystemd (nspawnHooks config)) $
@@ -1001,7 +1004,7 @@ terminateGroup handle groupId = do
     Just value -> do
       sent <- try (signalProcess sigTERM (negate value)) :: IO (Either IOException ())
       case sent of
-        Left _ -> do
+        Left err -> do
           reaped <- timeout 2000000 (waitForProcess handle)
           alive <- groupAlive value
           pure (maybe False (const (alive == Just False)) reaped)
@@ -1013,17 +1016,18 @@ terminateGroup handle groupId = do
               case alive of
                 Just True -> killGroup value
                 Just False -> pure True
-                Nothing -> pure False
+                Nothing -> groupGone value
             Nothing -> do
               killed <- try (signalProcess sigKILL (negate value)) :: IO (Either IOException ())
               case killed of
-                Left _ -> do
+                Left err -> do
                   reaped <- timeout 2000000 (waitForProcess handle)
                   alive <- groupAlive value
                   pure (maybe False (const (alive == Just False)) reaped)
                 Right () -> do
-                  _ <- timeout 2000000 (waitForProcess handle)
-                  groupGone value
+                  reaped <- timeout 2000000 (waitForProcess handle)
+                  gone <- groupGone value
+                  pure (isJust reaped && gone)
   where
     groupAlive pid = do
       result <- try (signalProcess nullSignal (negate pid)) :: IO (Either IOException ())
@@ -1031,7 +1035,7 @@ terminateGroup handle groupId = do
         Right () -> Just True
         Left err | isDoesNotExistError err -> Just False
         Left _ -> Nothing
-    groupGone pid = go (20 :: Int)
+    groupGone pid = go (50 :: Int)
       where
         go 0 = pure False
         go remaining = do
@@ -1039,11 +1043,13 @@ terminateGroup handle groupId = do
           case alive of
             Just False -> pure True
             Just True -> threadDelay 100000 >> go (remaining - 1)
-            Nothing -> pure False
+            Nothing -> threadDelay 100000 >> go (remaining - 1)
     killGroup pid = do
       killed <- try (signalProcess sigKILL (negate pid)) :: IO (Either IOException ())
       case killed of
-        Left _ -> pure False
+        Left err
+          | isDoesNotExistError err -> groupGone pid
+          | otherwise -> pure False
         Right () -> groupGone pid
 minimalEnvironment :: IO [(String, String)]
 minimalEnvironment = pure [("PATH", "/run/current-system/sw/bin:/usr/bin:/bin")]
