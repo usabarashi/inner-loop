@@ -160,6 +160,7 @@ nspawnActions config = do
       , helperDestroy = destroyContainer config containers
       , helperClaimResume = claimResumeContainer config
       , helperStartResume = startResumeContainer config containers generations
+      , helperResumeStatus = resumeStatusContainer config
       , helperFenceResume = fenceResumeContainer config
       , helperClaimGate = claimGate
       , helperClaimStatus = claimStatusContainer config
@@ -335,6 +336,23 @@ recordGenerationAtLeast config generations target = do
 
 startContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> IO (Either String String)
 startContainer config containers generations tid = startContainerWith FreshLaunch config containers generations tid
+
+resumeStatusContainer :: NspawnConfig -> TaskId -> IO (Either String (Maybe Integer))
+resumeStatusContainer config tid
+  | reservedContainerId (T.unpack (taskIdText tid)) = pure (Left "invalid_task_id")
+  | otherwise = do
+      let root = nspawnWorkspaceRoot config
+          task = taskIdText tid
+      status <- try (getSymbolicLinkStatus (Resume.resumePath root task)) :: IO (Either IOException FileStatus)
+      case status of
+        Left err
+          | isDoesNotExistError err -> pure (Right Nothing)
+          | otherwise -> pure (Left "resume_state_unreadable")
+        Right _ -> Resume.withResumeTaskLock root task $ do
+          state <- Resume.readResumeState root task
+          pure $ case state of
+            Left _ -> Left "resume_state_unreadable"
+            Right value -> Right (Resume.resumeStoppedGeneration value)
 
 startResumeContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> AttemptId -> Integer -> IO (Either String String)
 startResumeContainer config containers generations tid aid expected

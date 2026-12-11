@@ -26,6 +26,7 @@ data ContainerRequest
   | DestroyContainer TaskId
   | ClaimResume TaskId AttemptId Integer
   | StartResume TaskId AttemptId Integer
+  | ResumeStatus TaskId
   | FenceResume TaskId AttemptId
   deriving (Eq, Show)
 
@@ -36,6 +37,7 @@ data ContainerResponse
   | ContainerDestroyed
   | ContainerResumeClaimed
   | ContainerResumeStarted
+  | ContainerResumeStatus (Maybe Integer)
   | ContainerFenced
   | ContainerFailed String
   deriving (Eq, Show)
@@ -53,6 +55,7 @@ encodeContainerRequest request =
     StartResume tid aid expected
       | expected < 1 -> Left "invalid expected generation"
       | otherwise -> Right (object ["op" .= ("start_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected])
+    ResumeStatus tid -> Right (object ["op" .= ("resume_status" :: Text), "task_id" .= tid])
     FenceResume tid aid -> Right (object ["op" .= ("fence_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid])
 
 decodeContainerRequest :: Value -> Either String ContainerRequest
@@ -78,6 +81,7 @@ decodeContainerRequest = parseEither parse
           expected <- value .: "expected_generation"
           unless (expected >= 1) (fail "invalid expected generation")
           pure (StartResume tid aid expected)
+        "resume_status" -> onlyKeys "request" ["op", "task_id"] value >> pure (ResumeStatus tid)
         "fence_resume" -> do
           onlyKeys "request" ["op", "task_id", "attempt_id"] value
           aid <- value .: "attempt_id"
@@ -101,6 +105,11 @@ encodeContainerResponse response =
     ContainerDestroyed -> Right (object ["op" .= ("destroyed" :: Text)])
     ContainerResumeClaimed -> Right (object ["op" .= ("resume_claimed" :: Text)])
     ContainerResumeStarted -> Right (object ["op" .= ("resume_started" :: Text)])
+    ContainerResumeStatus generation -> do
+      case generation of
+        Just value | value < 1 -> Left "invalid stopped generation"
+        _ -> Right ()
+      Right (object ["op" .= ("resume_status" :: Text), "stopped_generation" .= generation])
     ContainerFenced -> Right (object ["op" .= ("fenced" :: Text)])
     ContainerFailed message -> do
       validMessage message
@@ -146,6 +155,12 @@ decodeContainerResponse = parseEither parse
         "destroyed" -> onlyKeys "response" ["op"] value >> pure ContainerDestroyed
         "resume_claimed" -> onlyKeys "response" ["op"] value >> pure ContainerResumeClaimed
         "resume_started" -> onlyKeys "response" ["op"] value >> pure ContainerResumeStarted
+        "resume_status" -> do
+          onlyKeys "response" ["op", "stopped_generation"] value
+          generation <- value .:? "stopped_generation"
+          case generation of
+            Just value' | value' < 1 -> fail "invalid stopped generation"
+            _ -> pure (ContainerResumeStatus generation)
         "fenced" -> onlyKeys "response" ["op"] value >> pure ContainerFenced
         "failed" -> do
           onlyKeys "response" ["op", "message"] value
