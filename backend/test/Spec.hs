@@ -1177,6 +1177,7 @@ runTests = hspec $ do
         actions <- nspawnActions config
         helperStart actions runnerTaskId `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
+        helperResumeStatus actions runnerTaskId `shouldReturn` Right Nothing
         helperStop actions "task-2" `shouldReturn` Right ()
         helperResumeStatus actions runnerTaskId `shouldReturn` Right (Just 1)
         writePiSession workspace "task-2"
@@ -1715,6 +1716,7 @@ runTests = hspec $ do
         State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
         actions <- nspawnActions config
         doesDirectoryExist taskDirectory `shouldReturn` True
+        helperResumeStatus actions runnerTaskId `shouldReturn` Left "resume_state_unreadable"
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Left "resume_state_unreadable"
 
   describe "nspawn resume recovery" $ do
