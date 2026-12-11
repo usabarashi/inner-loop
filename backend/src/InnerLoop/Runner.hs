@@ -40,7 +40,7 @@ import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, kill
 import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, readMVar, tryPutMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM
-import Control.Exception (IOException, SomeException, bracket_, catch, finally, mask, onException, throwIO, try, uninterruptibleMask_)
+import Control.Exception (IOException, SomeException, bracketOnError, bracket_, catch, finally, mask, onException, throwIO, try, uninterruptibleMask_)
 import Control.Monad (foldM, void, when)
 import qualified Data.ByteString as BS
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -303,10 +303,10 @@ newRunnerWithPersistence persistence config store = do
       }
 
 launchTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
-launchTask runner = launchTaskWithSpawn runner (runnerSpawn (runnerConfig runner))
+launchTask runner = launchTaskWithSpawn runner (runnerSpawn (runnerConfig runner)) Nothing
 
-launchTaskWithSpawn :: Runner -> RunnerSpawn -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
-launchTaskWithSpawn runner spawn tid aid cwd spec = mask $ \restore -> do
+launchTaskWithSpawn :: Runner -> RunnerSpawn -> Maybe RunnerTarget -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
+launchTaskWithSpawn runner spawn prestarted tid aid cwd spec = mask $ \restore -> do
   attempt <- readAttempt runner tid
   case attempt of
     Left err -> pure (Left err)
@@ -344,7 +344,7 @@ launchTaskWithSpawn runner spawn tid aid cwd spec = mask $ \restore -> do
                     Left err -> pure (Left err)
                     Right () -> do
                       forked <- try (forkIOWithUnmask $ \unmask ->
-                        (unmask (runQueued runner spawn tid aid canonicalCwd spec cancelVar)
+                        (unmask (runQueued runner spawn prestarted tid aid canonicalCwd spec cancelVar)
                           `finally` cleanup runner tid)) :: IO (Either SomeException ThreadId)
                       case forked of
                         Left exception -> do
@@ -353,15 +353,22 @@ launchTaskWithSpawn runner spawn tid aid cwd spec = mask $ \restore -> do
                         Right _ -> pure (Right ())
 
 adoptTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> RunnerTarget -> IO (Either RunnerError ())
-adoptTask runner tid aid cwd spec target = do
-  opened <- try (do
-    outHandle <- openFile "/dev/null" ReadMode
-    errHandle <- openFile "/dev/null" ReadMode
-    pure (outHandle, errHandle)) :: IO (Either IOException (Handle, Handle))
-  case opened of
-    Left err -> pure (Left (RunnerSpawnFailure tid (show err)))
-    Right (outHandle, errHandle) ->
-      launchTaskWithSpawn runner (\_ _ _ -> pure (Right (Just outHandle, Just errHandle, target))) tid aid cwd spec
+adoptTask runner tid aid cwd spec target = mask $ \restore -> do
+  let stopTarget = runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
+      openStreams =
+        bracketOnError (openFile "/dev/null" ReadMode) hClose $ \outHandle ->
+          bracketOnError (openFile "/dev/null" ReadMode) hClose $ \errHandle ->
+            pure (outHandle, errHandle)
+      spawn _ _ _ = do
+        streams <- try openStreams :: IO (Either IOException (Handle, Handle))
+        pure $ case streams of
+          Left err -> Left (show err)
+          Right (outHandle, errHandle) -> Right (Just outHandle, Just errHandle, target)
+  result <- launchTaskWithSpawn runner spawn (Just target) tid aid cwd spec
+    `onException` stopTarget
+  case result of
+    Left err -> stopTarget >> pure (Left err)
+    Right () -> pure (Right ())
 
 cancelTask :: Runner -> TaskId -> IO (Either RunnerError ())
 cancelTask runner tid = do
@@ -393,15 +400,15 @@ validateWorkingDirectory config cwd = do
         Left exception -> Left (RunnerInvalidWorkingDirectory cwd (show (exception :: SomeException)))
         Right value -> value
 
-runQueued :: Runner -> RunnerSpawn -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
-runQueued runner spawn tid aid cwd spec cancelVar =
+runQueued :: Runner -> RunnerSpawn -> Maybe RunnerTarget -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
+runQueued runner spawn prestarted tid aid cwd spec cancelVar =
   bracket_ (waitQSem (runnerSlots runner)) (signalQSem (runnerSlots runner)) $ do
     attempt <- readAttempt runner tid
     case attempt of
       Right current
         | attemptId current == aid && attemptState current == Queued ->
-            runStarted runner spawn tid aid cwd spec cancelVar
-      _ -> pure ()
+            runStarted runner spawn prestarted tid aid cwd spec cancelVar
+      _ -> maybe (pure ()) (\target -> runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target) prestarted
 
 dispatchWithRetry :: Runner -> UTCTime -> TaskId -> AttemptId -> IO Bool
 dispatchWithRetry runner now tid aid = go
@@ -413,8 +420,9 @@ dispatchWithRetry runner now tid aid = go
         Left (RunnerStoreFailure (StorePersistenceError _)) -> threadDelay 1000000 >> go
         Left _ -> pure False
 
-runStarted :: Runner -> RunnerSpawn -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
-runStarted runner spawn tid aid cwd spec cancelVar = do
+runStarted :: Runner -> RunnerSpawn -> Maybe RunnerTarget -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
+runStarted runner spawn prestarted tid aid cwd spec cancelVar = do
+  let stopPrestarted = maybe (pure ()) (\target -> runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target) prestarted
   now <- getCurrentTime
   dispatched <- dispatchWithRetry runner now tid aid
   if dispatched then do
@@ -423,6 +431,7 @@ runStarted runner spawn tid aid cwd spec cancelVar = do
         Left err -> do
           failureTime <- getCurrentTime
           void $ appendLog runner tid failureTime RunnerStream ("runner working directory failed: " <> runnerErrorText err)
+          stopPrestarted
           void $ applyEvent runner failureTime tid aid (Fail StartupError)
         Right spawnCwd -> mask $ \restore -> do
           spawned <- spawn tid spawnCwd spec
@@ -430,6 +439,7 @@ runStarted runner spawn tid aid cwd spec cancelVar = do
             Left message -> do
               failureTime <- getCurrentTime
               void $ appendLog runner tid failureTime RunnerStream ("runner spawn failed: " <> T.pack message)
+              stopPrestarted
               void $ applyEvent runner failureTime tid aid (Fail StartupError)
             Right (Just outHandle, Just errHandle, target) -> do
               outThreadRef <- newIORef Nothing
@@ -533,7 +543,7 @@ runStarted runner spawn tid aid cwd spec cancelVar = do
               failureTime <- getCurrentTime
               void $ appendLog runner tid failureTime RunnerStream "runner spawn failed: missing process handles"
               void $ applyEvent runner failureTime tid aid (Fail StartupError)
-  else pure ()
+  else stopPrestarted
 
 applyEventWithExit :: Runner -> UTCTime -> TaskId -> AttemptId -> Int -> TaskEvent -> IO (Either RunnerError ())
 applyEventWithExit runner now tid aid exitCode event = do
