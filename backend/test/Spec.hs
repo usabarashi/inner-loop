@@ -1321,6 +1321,30 @@ runTests = hspec $ do
         doesDirectoryExist taskDirectory `shouldReturn` True
         helperClaimResume restarted runnerTaskId attempt 1 `shouldReturn` Left "stop_pending"
 
+  describe "nspawn resume unreadable state" $ do
+    it "fails closed when resume state is unreadable after restart" $
+      withSystemTempDirectory "inner-loop-nspawn-unreadable" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            attempt = rightOrFail (mkAttemptId "resume-1")
+            config = NspawnConfig
+              { nspawnExecutable = directory </> "systemd-nspawn"
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
+              }
+        createDirectoryIfMissing True (workspace </> "state")
+        createDirectoryIfMissing True taskDirectory
+        createDirectory (resumePath workspace "task-2")
+        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
+        State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
+        actions <- nspawnActions config
+        doesDirectoryExist taskDirectory `shouldReturn` True
+        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Left "resume_state_unreadable"
+
   describe "nspawn resume recovery" $ do
     it "preserves a pending stop and refuses resume after restart" $
       withSystemTempDirectory "inner-loop-nspawn-pending-recovery" $ \directory -> do
