@@ -8,19 +8,25 @@ module InnerLoop.Container.Resume
   , emptyResumeState
   , ResumeError (..)
   , FenceDecision (..)
+  , beginStop
   , stopVerified
   , claimResume
   , markStarted
   , fenceResume
   , transitionResumeState
   , transitionResumeStateWith
+  , transitionResumeStateIO
+  , removeResumeState
+  , removeResumeStateLocked
+  , retainsGeneration
+  , blocksDestroy
   , withResumeTaskLock
   , resumePath
   , readResumeState
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.MVar (MVar, newMVar, withMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Control.Exception (IOException, bracket, catch, onException, try)
 import Data.Aeson (FromJSON, ToJSON, eitherDecodeStrict', encode)
 import qualified Data.ByteString as BS
@@ -32,7 +38,7 @@ import qualified Data.Set as Set
 import Data.Text (Text, unpack)
 import GHC.Generics (Generic)
 import InnerLoop.Container.State (ensureStateDirectory)
-import System.Directory (renameFile)
+import System.Directory (doesFileExist, removeFile, renameFile)
 import System.FilePath ((</>))
 import System.IO (SeekMode (AbsoluteSeek), hClose, hFlush)
 import System.IO.Error (ioeGetErrorType, isDoesNotExistError)
@@ -71,6 +77,7 @@ instance FromJSON ResumeClaim
 data ResumeState = ResumeState
   { resumeCurrentGeneration :: Maybe Integer
   , resumeStoppedGeneration :: Maybe Integer
+  , resumeStopPending :: Maybe Integer
   , resumeClaims :: Map Text ResumeClaim
   , resumeFences :: Set Text
   }
@@ -80,7 +87,7 @@ instance ToJSON ResumeState
 instance FromJSON ResumeState
 
 emptyResumeState :: ResumeState
-emptyResumeState = ResumeState Nothing Nothing Map.empty Set.empty
+emptyResumeState = ResumeState Nothing Nothing Nothing Map.empty Set.empty
 
 data ResumeError
   = ResumeNotStopped
@@ -92,6 +99,7 @@ data ResumeError
   | ResumeClaimActive
   | ResumeStartBeforeClaim
   | ResumeStartGenerationMismatch
+  | ResumeStopPending
   deriving (Eq, Show)
 
 data FenceDecision
@@ -99,9 +107,21 @@ data FenceDecision
   | FenceInstalled
   deriving (Eq, Show)
 
+beginStop :: Integer -> ResumeState -> Either ResumeError ResumeState
+beginStop generation state
+  | generation < 1 = Left ResumeGenerationMismatch
+  | Just pending <- resumeStopPending state
+  , pending /= generation = Left ResumeStopPending
+  | any ((== Claimed) . claimPhase) (Map.elems (resumeClaims state)) = Left ResumeClaimActive
+  | Just current <- resumeCurrentGeneration state
+  , generation /= current = Left ResumeStaleGeneration
+  | otherwise = Right state {resumeStopPending = Just generation}
+
 stopVerified :: Integer -> ResumeState -> Either ResumeError ResumeState
 stopVerified generation state
   | generation < 1 = Left ResumeGenerationMismatch
+  | Just pending <- resumeStopPending state
+  , pending /= generation = Left ResumeStopPending
   | any ((== Claimed) . claimPhase) (Map.elems (resumeClaims state)) = Left ResumeClaimActive
   | Just current <- resumeCurrentGeneration state
   , generation /= current = Left ResumeStaleGeneration
@@ -110,10 +130,12 @@ stopVerified generation state
         state
           { resumeCurrentGeneration = Just generation
           , resumeStoppedGeneration = Just generation
+          , resumeStopPending = Nothing
           }
 
 claimResume :: Text -> Integer -> ResumeState -> Either ResumeError ResumeState
 claimResume attempt expected state
+  | resumeStopPending state /= Nothing = Left ResumeStopPending
   | Just existing <- Map.lookup attempt (resumeClaims state) =
       Left (if claimPhase existing == Started then ResumeAlreadyStarted else ResumeAlreadyClaimed)
   | Set.member attempt (resumeFences state) = Left ResumeFenced
@@ -166,29 +188,73 @@ transitionResumeState root taskId = transitionResumeStateWith root taskId (pure 
 
 transitionResumeStateWith :: FilePath -> Text -> IO () -> (ResumeState -> (a, ResumeState)) -> IO (Either String a)
 transitionResumeStateWith root taskId onContention step =
+  transitionResumeStateIOWith root taskId onContention $ \state -> pure (Right (step state))
+
+transitionResumeStateIO :: FilePath -> Text -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
+transitionResumeStateIO root taskId = transitionResumeStateIOWith root taskId (pure ())
+
+transitionResumeStateIOWith :: FilePath -> Text -> IO () -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
+transitionResumeStateIOWith root taskId onContention step =
   withResumeTaskLockWith root taskId onContention $ do
     current <- readResumeState root taskId
     case current of
-      Left err -> pure (Left err)
+      Left _ -> pure (Left "resume_state_unreadable")
       Right state -> do
-        let (result, next) = step state
-        case validateResumeState next of
+        stepped <- step state
+        case stepped of
           Left err -> pure (Left err)
-          Right valid ->
-            if valid == state
-              then syncResumeDirectories root >> pure (Right result)
-              else writeResumeState root taskId valid >> pure (Right result)
+          Right (result, next) ->
+            case validateResumeState next of
+              Left err -> pure (Left err)
+              Right valid ->
+                if valid == state
+                  then syncResumeDirectories root >> pure (Right result)
+                  else writeResumeState root taskId valid >> pure (Right result)
 
-{-# NOINLINE resumeLock #-}
-resumeLock :: MVar ()
-resumeLock = unsafePerformIO (newMVar ())
+retainsGeneration :: Integer -> ResumeState -> Bool
+retainsGeneration generation state =
+  maybe False (>= generation) (resumeCurrentGeneration state)
+    || resumeStoppedGeneration state == Just generation
+    || resumeStopPending state /= Nothing
+    || not (Map.null (resumeClaims state))
+    || not (Set.null (resumeFences state))
+
+blocksDestroy :: ResumeState -> Bool
+blocksDestroy state =
+  resumeStopPending state /= Nothing
+    || not (Map.null (resumeClaims state))
+    || not (Set.null (resumeFences state))
+
+removeResumeState :: FilePath -> Text -> IO ()
+removeResumeState root taskId = do
+  exists <- doesFileExist (resumePath root taskId)
+  if not exists
+    then pure ()
+    else withResumeTaskLock root taskId (removeResumeStateLocked root taskId)
+
+removeResumeStateLocked :: FilePath -> Text -> IO ()
+removeResumeStateLocked root taskId = do
+  result <- try (removeFile (resumePath root taskId)) :: IO (Either IOException ())
+  case result of
+    Left err | not (isDoesNotExistError err) -> ioError err
+    _ -> syncResumeDirectories root
+
+{-# NOINLINE resumeLocks #-}
+resumeLocks :: MVar (Map FilePath (MVar ()))
+resumeLocks = unsafePerformIO (newMVar Map.empty)
 
 withResumeTaskLock :: FilePath -> Text -> IO a -> IO a
 withResumeTaskLock root taskId = withResumeTaskLockWith root taskId (pure ())
 
 withResumeTaskLockWith :: FilePath -> Text -> IO () -> IO a -> IO a
-withResumeTaskLockWith root taskId onContention action =
-  withMVar resumeLock $ \_ ->
+withResumeTaskLockWith root taskId onContention action = do
+  gate <- modifyMVar resumeLocks $ \locks ->
+    case Map.lookup path locks of
+      Just value -> pure (locks, value)
+      Nothing -> do
+        value <- newMVar ()
+        pure (Map.insert path value locks, value)
+  withMVar gate $ \_ ->
     bracket acquire release (const action)
   where
     path = resumePath root taskId <> ".lock"
@@ -228,6 +294,7 @@ validateResumeState state
   | maybe False (< 1) current = Left "invalid current generation"
   | not stoppedValid = Left "invalid stopped generation"
   | not currentSuccessor = Left "current generation has no claim"
+  | not pendingValid = Left "invalid pending stop"
   | not claimsValid = Left "invalid resume claim"
   | not (Set.null (Set.intersection (resumeFences state) (Map.keysSet (resumeClaims state)))) =
       Left "fenced attempt has a resume claim"
@@ -235,6 +302,9 @@ validateResumeState state
   where
     current = resumeCurrentGeneration state
     stopped = resumeStoppedGeneration state
+    pendingValid = case resumeStopPending state of
+      Nothing -> True
+      Just generation -> generation >= 1 && maybe True (== generation) current
     stoppedValid = case stopped of
       Nothing -> True
       Just generation -> generation >= 1 && current == Just generation

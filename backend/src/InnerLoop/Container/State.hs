@@ -11,6 +11,10 @@ module InnerLoop.Container.State
   , readLaunchRecord
   , listLaunchRecords
   , removeLaunchRecord
+  , generationPath
+  , globalGenerationPath
+  , readGenerationRecord
+  , writeGenerationRecord
   , exitPath
   , writeExitRecord
   , readExitRecord
@@ -32,9 +36,12 @@ import Data.Text (Text, unpack)
 import GHC.Generics (Generic)
 import qualified System.Directory as Directory
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeFile, renameFile)
-import System.FilePath ((</>), takeExtension)
+import System.FilePath ((</>), takeDirectory, takeExtension)
+import Text.Read (readMaybe)
 import System.Posix.Files (setFileMode)
 import System.IO (IOMode (WriteMode), hClose, hFlush, openBinaryFile)
+import System.Posix.IO (OpenFileFlags (directory), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import System.Posix.Unistd (fileSynchronise)
 
 
 data LaunchPhase = Creating | Running
@@ -128,6 +135,45 @@ readExitRecord path = do
       pure $ case values of
         [result, code, status, invocation] -> Just (result, code, status, invocation)
         _ -> Nothing
+
+generationPath :: FilePath -> Text -> FilePath
+generationPath root taskId = root </> "state" </> (unpack taskId <> ".generation")
+
+globalGenerationPath :: FilePath -> FilePath
+globalGenerationPath root = root </> "state" </> "generation"
+
+readGenerationRecord :: FilePath -> IO (Either String (Maybe Integer))
+readGenerationRecord path = do
+  exists <- doesFileExist path
+  if not exists
+    then pure (Right Nothing)
+    else do
+      value <- readFile path
+      pure $ case readMaybe value of
+        Just generation | generation >= 1 -> Right (Just generation)
+        _ -> Left "invalid generation record"
+
+writeGenerationRecord :: FilePath -> Integer -> IO ()
+writeGenerationRecord path generation = do
+  let temporary = path <> ".tmp"
+  writeFile temporary (show generation)
+  syncFile temporary
+  renameFile temporary path
+  syncDirectory (takeDirectory path)
+
+syncFile :: FilePath -> IO ()
+syncFile path =
+  bracket
+    (openFd path ReadOnly defaultFileFlags)
+    closeFd
+    fileSynchronise
+
+syncDirectory :: FilePath -> IO ()
+syncDirectory path =
+  bracket
+    (openFd path ReadOnly defaultFileFlags {directory = True})
+    closeFd
+    fileSynchronise
 
 acceptedPath :: FilePath -> Text -> FilePath
 acceptedPath root taskId = root </> "state" </> unpack taskId <> ".accepted"
