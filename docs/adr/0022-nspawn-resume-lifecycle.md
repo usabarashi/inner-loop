@@ -6,9 +6,10 @@
 - Deciders: User (on acceptance)
 
 > This ADR proposes a lifecycle and retention design. The helper claim and
-> fence admission primitives are implemented, and initial nspawn launches now
-> retain a per-task Pi session directory selected by session ID. nspawn resume
-> remains disabled, and retention TTL cleanup is not implemented.
+> fence admission primitives are implemented, initial nspawn launches now
+> retain a per-task Pi session directory selected by session ID, and resume
+> claims require exactly one matching retained session. nspawn resume remains
+> disabled, and retention TTL cleanup is not implemented.
 
 ## Context
 

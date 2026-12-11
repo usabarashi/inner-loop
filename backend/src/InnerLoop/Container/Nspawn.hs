@@ -25,6 +25,7 @@ import qualified Data.Text as T
 import InnerLoop.Container.Helper (HelperActions (..))
 import qualified InnerLoop.Container.Resume as Resume
 import qualified InnerLoop.Container.State as State
+import qualified InnerLoop.PiSession as PiSession
 import InnerLoop.Container.Unit (UnitPresence (..), readUnitSnapshot, runSync, startUnit, stopUnit, unitPresence, waitUnitExit)
 import InnerLoop.Types (AttemptId, TaskId, attemptIdText, taskIdText)
 import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, removeDirectory, removeDirectoryRecursive, removeFile)
@@ -172,12 +173,15 @@ claimResumeContainer config tid aid expected
         Nothing -> do
           workspace <- workspaceDirectory config (T.unpack (taskIdText tid))
           exists <- doesDirectoryExist workspace
-          pure $
-            if not exists
-              then Left "workspace_missing"
-              else case Resume.claimResume (attemptIdText aid) expected state of
-                Left err -> Left (resumeErrorCode err)
-                Right next -> Right (Resume.Claimed, next)
+          if not exists
+            then pure (Left "workspace_missing")
+            else case Resume.claimResume (attemptIdText aid) expected state of
+              Left err -> pure (Left (resumeErrorCode err))
+              Right next -> do
+                session <- PiSession.selectPiSessionFile (sessionDirectory config (T.unpack (taskIdText tid))) (taskIdText tid) "/workspace"
+                pure $ case session of
+                  Left err -> Left (sessionErrorCode err)
+                  Right _ -> Right (Resume.Claimed, next)
 
 claimStatusContainer :: NspawnConfig -> TaskId -> AttemptId -> IO (Either String (Maybe Resume.ClaimPhase))
 claimStatusContainer config tid aid
@@ -232,6 +236,12 @@ removeResumeArtifacts :: NspawnConfig -> String -> IO (Either String ())
 removeResumeArtifacts config containerId = do
   result <- try (Resume.removeResumeStateLocked (nspawnWorkspaceRoot config) (T.pack containerId)) :: IO (Either IOException ())
   pure (either (const (Left "destroy_failed")) (const (Right ())) result)
+
+sessionErrorCode :: PiSession.PiSessionError -> String
+sessionErrorCode err = case err of
+  PiSession.PiSessionMissing -> "session_missing"
+  PiSession.PiSessionAmbiguous -> "session_ambiguous"
+  PiSession.PiSessionInvalid -> "session_invalid"
 
 resumeErrorCode :: Resume.ResumeError -> String
 resumeErrorCode err = case err of

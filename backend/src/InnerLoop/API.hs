@@ -28,7 +28,7 @@ import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, registerDelay, retry, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
-import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', encode, object, withObject, (.:), (.:?), (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject, (.:), (.:?), (.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
@@ -45,6 +45,7 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import InnerLoop.Persistence
+import InnerLoop.PiSession
 import InnerLoop.Repository
 import InnerLoop.Runner
 import InnerLoop.StateMachine (TaskEvent (..))
@@ -55,10 +56,6 @@ import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status40
 import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, responseLBS, setRequestBodyChunks)
 import Servant
 import System.FilePath ((</>), takeExtension)
-import System.IO (Handle, hClose)
-import System.Posix.Files (FileStatus, getFdStatus, isRegularFile)
-import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, fdToHandle, openFd)
-import System.Posix.Types (Fd)
 import System.Posix.User (getEffectiveUserID)
 import Text.Read (readMaybe)
 
@@ -136,20 +133,6 @@ instance ToJSON CancelTaskResponse where
       , "attempt_id" .= cancelledAttemptId response
       , "state" .= cancelledState response
       ]
-
-data PiSessionHeader = PiSessionHeader
-  { piSessionHeaderType :: Text
-  , piSessionHeaderId :: Text
-  , piSessionHeaderCwd :: FilePath
-  }
-  deriving stock (Eq, Show)
-
-instance FromJSON PiSessionHeader where
-  parseJSON = withObject "PiSessionHeader" $ \objectValue ->
-    PiSessionHeader
-      <$> objectValue .: "type"
-      <*> objectValue .: "id"
-      <*> objectValue .: "cwd"
 
 data ResumeTaskResponse = ResumeTaskResponse
   { resumedTaskId :: TaskId
@@ -658,33 +641,6 @@ resumeSessionFile env tid cwd =
       piSessionHeaderType header == "session"
         && piSessionHeaderId header == taskIdText tid
         && piSessionHeaderCwd header == expectedCwd
-
-maxPiSessionHeaderBytes :: Int
-maxPiSessionHeaderBytes = 4096
-
-readPiSessionHeader :: FilePath -> IO (Maybe PiSessionHeader)
-readPiSessionHeader path = mask $ \restore -> do
-  opened <- try (openFd path ReadOnly defaultFileFlags { nonBlock = True, nofollow = True, cloexec = True }) :: IO (Either IOException Fd)
-  case opened of
-    Left _ -> pure Nothing
-    Right fd -> do
-      status <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
-      case status of
-        Left _ -> closeFd fd >> pure Nothing
-        Right value
-          | not (isRegularFile value) -> closeFd fd >> pure Nothing
-          | otherwise -> do
-              converted <- try (fdToHandle fd) :: IO (Either IOException Handle)
-              case converted of
-                Left _ -> closeFd fd >> pure Nothing
-                Right handle -> do
-                  result <- try (restore (BS.hGet handle maxPiSessionHeaderBytes) `finally` hClose handle) :: IO (Either IOException BS.ByteString)
-                  pure $ case result of
-                    Left _ -> Nothing
-                    Right bytes ->
-                      let (line, rest) = BS.break (== 10) bytes
-                       in if BS.null rest then Nothing else either (const Nothing) Just (eitherDecodeStrict' line)
-
 
 applyResumeTransition :: AppEnv -> UTCTime -> TaskId -> AttemptId -> AttemptId -> IO (Either StoreError ())
 applyResumeTransition env now tid predecessor aid =
