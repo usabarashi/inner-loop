@@ -807,7 +807,10 @@ terminateGroup handle groupId = do
     Just value -> do
       sent <- try (signalProcess sigTERM (negate value)) :: IO (Either IOException ())
       case sent of
-        Left _ -> pure False
+        Left _ -> do
+          reaped <- timeout 2000000 (waitForProcess handle)
+          gone <- not <$> groupAlive value
+          pure (maybe False (const gone) reaped)
         Right () -> do
           exited <- timeout 2000000 (waitForProcess handle)
           case exited of
@@ -817,7 +820,10 @@ terminateGroup handle groupId = do
             Nothing -> do
               killed <- try (signalProcess sigKILL (negate value)) :: IO (Either IOException ())
               case killed of
-                Left _ -> pure False
+                Left _ -> do
+                  reaped <- timeout 2000000 (waitForProcess handle)
+                  gone <- not <$> groupAlive value
+                  pure (maybe False (const gone) reaped)
                 Right () -> do
                   _ <- timeout 2000000 (waitForProcess handle)
                   groupGone value

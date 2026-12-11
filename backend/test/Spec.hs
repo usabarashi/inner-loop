@@ -1260,7 +1260,7 @@ runTests = hspec $ do
         State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 2)
         helperStop actions "task-2" `shouldReturn` Right ()
         helperClaimResume actions runnerTaskId (rightOrFail (mkAttemptId "stale-1")) 1 `shouldReturn` Left "generation_mismatch"
-        helperDestroy actions "task-2" `shouldReturn` Right ()
+        helperClaimResume actions runnerTaskId (rightOrFail (mkAttemptId "current-2")) 2 `shouldReturn` Right Claimed
 
     it "keeps generation high-water under concurrent starts" $
       withSystemTempDirectory "inner-loop-nspawn-generation-race" $ \directory -> do
@@ -1285,6 +1285,18 @@ runTests = hspec $ do
         takeMVar first `shouldReturn` Right "task-2"
         takeMVar second `shouldReturn` Right "task-3"
         State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 2)
+        restarted <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperStart restarted (rightOrFail (mkTaskId "task-4")) `shouldReturn` Right "task-4"
+        State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 3)
+        helperDestroy restarted "task-4" `shouldReturn` Right ()
         helperDestroy actions "task-2" `shouldReturn` Right ()
         helperDestroy actions "task-3" `shouldReturn` Right ()
 
@@ -1582,6 +1594,9 @@ runTests = hspec $ do
         waitForFile (taskDirectory </> ".ready")
         waitForFile childFile
         childPid <- read <$> readFile childFile
+        exited <- timeout 3000000 (helperWait actions "task-2")
+        exited `shouldBe` Just (Right (0, Nothing))
+        processAlive childPid `shouldReturn` True
         helperStop actions "task-2" `shouldReturn` Right ()
         processAlive childPid `shouldReturn` False
         helperDestroy actions "task-2" `shouldReturn` Right ()
