@@ -28,6 +28,7 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0007](./0007-remote-mcp-authentication.md) | Remote MCP authentication boundary | Proposed | (c) |
 | [0008](./0008-egress-isolation.md) | Task egress isolation | Proposed | (d) |
 | [0009](./0009-metadata-and-log-storage.md) | Metadata and log storage | Proposed | (e) |
+| [0010](./0010-pi-optchat-evaluation.md) | pi-optchat evaluation | Proposed | (g) |
 | [0011](./0011-repository-access-boundary.md) | Repository access boundary | Proposed | Repository preparation |
 | [0012](./0012-session-identity.md) | Session identity and read boundary | Accepted | (e) |
 | [0013](./0013-startup-restart-policy.md) | Startup restart policy | Accepted | (e) |
