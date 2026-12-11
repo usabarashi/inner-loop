@@ -37,7 +37,7 @@ import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
 import qualified PersistenceSpec
-import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, removeDirectoryRecursive, removeFile)
+import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, removeDirectoryRecursive)
 import System.Environment (getArgs, getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..), exitWith)
 import qualified System.Posix.Env as Posix
@@ -557,6 +557,7 @@ runTests = hspec $ do
             , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperClaimGate = testClaimGate
+              , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
             }
         failedStart =
@@ -633,6 +634,7 @@ runTests = hspec $ do
                   pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperClaimGate = testClaimGate
+              , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
               }
       _ <- handleContainerRequest containers serialized (StartContainer sampleTaskId)
@@ -694,6 +696,7 @@ runTests = hspec $ do
               , helperDestroy = \_ -> modifyIORef' destroys (+ 1) >> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperClaimGate = testClaimGate
+              , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
               }
       handleContainerRequest containers invalidFirst (StartContainer sampleTaskId)
@@ -844,6 +847,32 @@ runTests = hspec $ do
         `shouldReturn` ContainerFailed "not_ready"
       handleContainerRequest containers resumable (FenceResume sampleTaskId sampleAttemptId)
         `shouldReturn` ContainerResumeClaimed
+    it "reconciles a thrown claim against the durable phase" $ do
+      containers <- newMVar Map.empty
+      let claimed = actions
+            { helperClaimResume = \_ _ _ -> ioError (userError "claim failed")
+            , helperClaimStatus = \_ _ -> pure (Right (Just Claimed))
+            }
+          unclaimed = actions
+            { helperClaimResume = \_ _ _ -> ioError (userError "claim failed")
+            , helperClaimStatus = \_ _ -> pure (Right Nothing)
+            }
+      _ <- handleContainerRequest containers claimed (StartContainer sampleTaskId)
+      handleContainerRequest containers claimed (StopContainer sampleTaskId)
+        `shouldReturn` ContainerStopped
+      handleContainerRequest containers claimed (ClaimResume sampleTaskId sampleAttemptId 1)
+        `shouldReturn` ContainerResumeClaimed
+      handleContainerRequest containers claimed (DestroyContainer sampleTaskId)
+        `shouldReturn` ContainerFailed "not_ready"
+      other <- newMVar Map.empty
+      _ <- handleContainerRequest other unclaimed (StartContainer sampleTaskId)
+      handleContainerRequest other unclaimed (StopContainer sampleTaskId)
+        `shouldReturn` ContainerStopped
+      handleContainerRequest other unclaimed (ClaimResume sampleTaskId sampleAttemptId 1)
+        `shouldReturn` ContainerFailed "claim_failed"
+      handleContainerRequest other unclaimed (DestroyContainer sampleTaskId)
+        `shouldReturn` ContainerDestroyed
+
     it "keeps a running task when stop preflight fails" $ do
       containers <- newMVar Map.empty
       let failing = actions { helperStop = \_ -> pure (Left "stop_preflight_failed") }
@@ -866,7 +895,7 @@ runTests = hspec $ do
       handleContainerRequest containers failing (DestroyContainer sampleTaskId)
         `shouldReturn` ContainerFailed "not_ready"
       handleContainerRequest containers failing (WaitContainer sampleTaskId)
-        `shouldReturn` ContainerFailed "not_ready"
+        `shouldReturn` ContainerExited 0 Nothing
 
     it "serializes competing claims and preserves the winner" $ do
       containers <- newMVar Map.empty
@@ -1206,16 +1235,64 @@ runTests = hspec $ do
         handleContainerRequest containers actions (ClaimResume taskId attempt 1)
           `shouldReturn` ContainerFailed "workspace_missing"
 
+    it "does not reuse a generation after destroy" $
+      withSystemTempDirectory "inner-loop-nspawn-generation" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        waitForFile (taskDirectory </> ".ready")
+        helperStop actions "task-2" `shouldReturn` Right ()
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 2)
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+
   describe "nspawn resume state failure" $ do
+    it "retries stop after a pending-state write failure" $
+      withSystemTempDirectory "inner-loop-nspawn-stop-retry" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperStart actions runnerTaskId `shouldReturn` Right "task-2"
+        waitForFile (taskDirectory </> ".ready")
+        createDirectory (resumePath workspace "task-2" <> ".tmp")
+        helperStop actions "task-2" `shouldReturn` Left "stop_preflight_failed"
+        removeDirectoryRecursive (resumePath workspace "task-2" <> ".tmp")
+        helperStop actions "task-2" `shouldReturn` Right ()
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+
     it "reports a failed state write after stopping the container" $
       withSystemTempDirectory "inner-loop-nspawn-state-failure" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
             attempt = rightOrFail (mkAttemptId "resume-1")
-            sabotage = do
-              removeFile (resumePath workspace "task-2")
-              createDirectory (resumePath workspace "task-2")
+            sabotage = createDirectory (resumePath workspace "task-2" <> ".tmp")
             config = NspawnConfig
               { nspawnExecutable = script
               , nspawnRootfs = directory </> "rootfs"
@@ -1242,7 +1319,7 @@ runTests = hspec $ do
         State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
         restarted <- nspawnActions config
         doesDirectoryExist taskDirectory `shouldReturn` True
-        helperClaimResume restarted runnerTaskId attempt 1 `shouldReturn` Left "resume_state_unreadable"
+        helperClaimResume restarted runnerTaskId attempt 1 `shouldReturn` Left "stop_pending"
 
   describe "nspawn resume recovery" $ do
     it "preserves a pending stop and refuses resume after restart" $
@@ -1269,6 +1346,31 @@ runTests = hspec $ do
         actions <- nspawnActions config
         doesDirectoryExist taskDirectory `shouldReturn` True
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Left "stop_pending"
+
+    it "cleans a retained stopped workspace after restart when the unit is absent" $
+      withSystemTempDirectory "inner-loop-nspawn-retained-destroy" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            config = NspawnConfig
+              { nspawnExecutable = directory </> "systemd-nspawn"
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
+              }
+        createDirectoryIfMissing True (workspace </> "state")
+        createDirectoryIfMissing True taskDirectory
+        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
+        State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
+        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
+        seeded `shouldBe` Right ()
+        actions <- nspawnActions config
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        doesDirectoryExist taskDirectory `shouldReturn` False
+        readResumeState workspace "task-2" `shouldReturn` Right emptyResumeState
 
     it "preserves stopped and claimed workspaces across helper restarts" $
       withSystemTempDirectory "inner-loop-nspawn-recovery" $ \directory -> do
@@ -1508,6 +1610,7 @@ runTests = hspec $ do
               , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperClaimGate = testClaimGate
+              , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
               }
           step action = case action of
@@ -2185,6 +2288,7 @@ runTests = hspec $ do
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperClaimGate = testClaimGate
+              , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
                 }
             config =
@@ -2228,6 +2332,7 @@ runTests = hspec $ do
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperClaimGate = testClaimGate
+              , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
                 }
             config =
@@ -2271,6 +2376,7 @@ runTests = hspec $ do
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperClaimGate = testClaimGate
+              , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
                 }
             config =
@@ -2325,7 +2431,7 @@ runTests = hspec $ do
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
                 , helperListeningFd = Nothing
-                , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ _ -> pure (Left "not_stopped")) (\_ _ -> pure (Right Nothing)) testClaimGate
+                , helperActions = HelperActions (\_ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ _ -> pure (Left "not_stopped")) (\_ _ -> pure (Right Nothing)) testClaimGate (\_ _ -> pure (Right Nothing))
                 }
         serveContainerHelper config `shouldThrow` (\(_ :: IOException) -> True)
         doesFileExist (directory </> "helper.sock") `shouldReturn` False
@@ -2339,6 +2445,7 @@ runTests = hspec $ do
             , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
               , helperClaimGate = testClaimGate
+              , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
             }
     it "returns invalid_request for malformed JSON" $

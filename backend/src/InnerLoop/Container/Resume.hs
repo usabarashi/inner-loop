@@ -26,7 +26,7 @@ module InnerLoop.Container.Resume
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.MVar (MVar, newMVar, withMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Control.Exception (IOException, bracket, catch, onException, try)
 import Data.Aeson (FromJSON, ToJSON, eitherDecodeStrict', encode)
 import qualified Data.ByteString as BS
@@ -239,16 +239,22 @@ removeResumeStateLocked root taskId = do
     Left err | not (isDoesNotExistError err) -> ioError err
     _ -> syncResumeDirectories root
 
-{-# NOINLINE resumeLock #-}
-resumeLock :: MVar ()
-resumeLock = unsafePerformIO (newMVar ())
+{-# NOINLINE resumeLocks #-}
+resumeLocks :: MVar (Map FilePath (MVar ()))
+resumeLocks = unsafePerformIO (newMVar Map.empty)
 
 withResumeTaskLock :: FilePath -> Text -> IO a -> IO a
 withResumeTaskLock root taskId = withResumeTaskLockWith root taskId (pure ())
 
 withResumeTaskLockWith :: FilePath -> Text -> IO () -> IO a -> IO a
-withResumeTaskLockWith root taskId onContention action =
-  withMVar resumeLock $ \_ ->
+withResumeTaskLockWith root taskId onContention action = do
+  gate <- modifyMVar resumeLocks $ \locks ->
+    case Map.lookup path locks of
+      Just value -> pure (locks, value)
+      Nothing -> do
+        value <- newMVar ()
+        pure (Map.insert path value locks, value)
+  withMVar gate $ \_ ->
     bracket acquire release (const action)
   where
     path = resumePath root taskId <> ".lock"

@@ -52,6 +52,7 @@ data HelperActions = HelperActions
   , helperClaimResume :: TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
   , helperFenceResume :: TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))
   , helperClaimGate :: MVar ()
+  , helperClaimStatus :: TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))
   }
 
 parseId :: String -> Either String CUInt
@@ -168,6 +169,7 @@ handleContainerRequest containers actions request =
           Stopping containerId -> waitFor containerId
           Stopped containerId -> waitFor containerId
           Resuming _ -> pure (ContainerFailed "not_ready")
+          Unknown containerId -> waitFor containerId
           _ -> pure (ContainerFailed "not_ready")
         Nothing -> pure (ContainerFailed "not_found")
     StopContainer tid -> do
@@ -215,7 +217,19 @@ handleContainerRequest containers actions request =
                       maybe (Map.delete tid current) (\state -> Map.insert tid state current) previous
                     _ -> current
                 pure (ContainerFailed code)
-              Left ActionThrew -> pure (ContainerFailed "claim_failed")
+              Left ActionThrew -> do
+                status <- safeAction (helperClaimStatus actions tid aid)
+                case status of
+                  Right (Just Claimed) -> pure ContainerResumeClaimed
+                  Right (Just Started) -> pure ContainerResumeStarted
+                  Right Nothing -> do
+                    modifyMVar_ containers $ \current ->
+                      pure $ case Map.lookup tid current of
+                        Just (Resuming currentContainer) | currentContainer == containerId ->
+                          maybe (Map.delete tid current) (\state -> Map.insert tid state current) previous
+                        _ -> current
+                    pure (ContainerFailed "claim_failed")
+                  Left _ -> pure (ContainerFailed "claim_failed")
     FenceResume tid aid -> do
       result <- safeAction (helperFenceResume actions tid aid)
       pure $ case result of

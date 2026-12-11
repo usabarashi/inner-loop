@@ -11,6 +11,10 @@ module InnerLoop.Container.State
   , readLaunchRecord
   , listLaunchRecords
   , removeLaunchRecord
+  , generationPath
+  , globalGenerationPath
+  , readGenerationRecord
+  , writeGenerationRecord
   , exitPath
   , writeExitRecord
   , readExitRecord
@@ -33,6 +37,7 @@ import GHC.Generics (Generic)
 import qualified System.Directory as Directory
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeFile, renameFile)
 import System.FilePath ((</>), takeExtension)
+import Text.Read (readMaybe)
 import System.Posix.Files (setFileMode)
 import System.IO (IOMode (WriteMode), hClose, hFlush, openBinaryFile)
 
@@ -128,6 +133,29 @@ readExitRecord path = do
       pure $ case values of
         [result, code, status, invocation] -> Just (result, code, status, invocation)
         _ -> Nothing
+
+generationPath :: FilePath -> Text -> FilePath
+generationPath root taskId = root </> "state" </> (unpack taskId <> ".generation")
+
+globalGenerationPath :: FilePath -> FilePath
+globalGenerationPath root = root </> "state" </> "generation"
+
+readGenerationRecord :: FilePath -> IO (Either String (Maybe Integer))
+readGenerationRecord path = do
+  exists <- doesFileExist path
+  if not exists
+    then pure (Right Nothing)
+    else do
+      value <- readFile path
+      pure $ case readMaybe value of
+        Just generation | generation >= 1 -> Right (Just generation)
+        _ -> Left "invalid generation record"
+
+writeGenerationRecord :: FilePath -> Integer -> IO ()
+writeGenerationRecord path generation = do
+  let temporary = path <> ".tmp"
+  writeFile temporary (show generation)
+  renameFile temporary path
 
 acceptedPath :: FilePath -> Text -> FilePath
 acceptedPath root taskId = root </> "state" </> unpack taskId <> ".accepted"
