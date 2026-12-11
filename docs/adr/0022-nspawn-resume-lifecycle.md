@@ -74,6 +74,7 @@ machine. A proposed transition set is:
 | Stopping | stop timeout or failure | Unknown | Retained; resume refused |
 | Stopped (generation N) | resume(expected N, attempt A) | Resuming | Reused |
 | Resuming | new container started | Running (generation N+1) | Reused, one writer |
+| Resuming | new generation exits before Started | Failed | Retained; no reissue |
 | Resuming | start outcome unknown | Unknown | Retained; no retry or delete |
 | Stopped | cleanup | Deleting | Deleted |
 | Unknown | cleanup after verification | Deleting | Deleted only if no writer |
@@ -101,6 +102,12 @@ a start but before recording `Started`, recovery must not reissue the start.
 It reconciles from the generation-specific evidence or retains the unknown
 state. A `202` may acknowledge `Started`; it does not promise that the
 generation is still running later.
+
+If the helper observes the new generation exit before it can record `Started`,
+it records a durable generation-specific exit result for `(A, N+1)` and does
+not reissue the start. The API reconciles that evidence as a failed attempt,
+not as `Started`. If the exit cannot be tied to `(A, N+1)`, the outcome is
+`Unknown`.
 
 The helper also supports an atomic `FenceResume(attempt)` operation. A fence
 prevents a delayed or duplicated resume request for that attempt from claiming
@@ -167,6 +174,13 @@ The proposed admission order is:
 4. The API clears the marker and reports the accepted attempt only after the
    helper reports `Started`. Reporting the claim alone is not sufficient.
 
+A helper reply that reports only `Claimed` is a launch outcome that is still
+unknown. The API leaves the appended attempt pending with its
+`resume_launch` marker, does not return `202`, refuses retry and deletion,
+and returns `409 resume_launch_unknown`. It does not start a container or
+clear the marker. If generation-specific exit evidence later settles the
+attempt as failed, the API fails it without reissuing the start.
+
 A definitive rejection of one request is not necessarily an attempt-wide
 rejection: a delayed duplicate could pass the same preflight later. The API may
 fail the appended attempt only after a durable, attempt-wide rejection that
@@ -230,7 +244,13 @@ The retention default, TTL, and the operator-facing cleanup surface remain open.
   delayed duplicate could still pass; the attempt is failed only after
   `FencedUnclaimed` or a durable attempt-wide rejection.
 - **Claim versus start:** a helper reply that reports only `Claimed` does not
-  clear the marker or produce a successful API response.
+  clear the marker or produce a successful API response; the API leaves the
+  attempt pending and returns `409 resume_launch_unknown`.
+- **Exit before Started:** if the helper observes the new generation exit before
+  `Started`, it records generation-specific exit evidence; the API fails the
+  attempt and does not reissue the start.
+- **Untied exit evidence:** exit evidence that cannot be tied to the claimed
+  attempt and generation leaves the attempt `Unknown`, not failed.
 - **API crash after append:** the pending marker is reconciled fence-first,
   without dispatching a second attempt or issuing another resume request.
 - **Helper crash after claim:** recovery uses the durable claimed/started record
