@@ -46,7 +46,7 @@ import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
-import System.Posix.Files (fileMode, getFileStatus)
+import System.Posix.Files (fileMode, getFileStatus, setFileMode)
 import System.Posix.Process (getProcessGroupIDOf)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
 import System.IO.Unsafe (unsafePerformIO)
@@ -966,13 +966,14 @@ runTests = hspec $ do
           }
         started <- helperStart actions runnerTaskId
         started `shouldBe` Right "task-2"
-        let sessionTaskDirectory = taskDirectory </> "sessions"
+        let sessionTaskDirectory = workspace </> "sessions" </> "task-2"
         doesDirectoryExist sessionTaskDirectory `shouldReturn` True
         sessionStatus <- getFileStatus sessionTaskDirectory
         fileMode sessionStatus .&. 0o777 `shouldBe` 0o700
         waitForFile (taskDirectory </> ".ready")
         waitForFile argsFile
         canonicalTask <- canonicalizePath taskDirectory
+        canonicalSession <- canonicalizePath sessionTaskDirectory
         lines <$> readFile argsFile `shouldReturn`
           [ "--quiet"
           , "--settings=no"
@@ -988,7 +989,7 @@ runTests = hspec $ do
           , "--bind"
           , canonicalTask <> ":/workspace"
           , "--bind"
-          , canonicalTask </> "sessions" <> ":/sessions"
+          , canonicalSession <> ":/sessions"
           , "--chdir"
           , "/workspace"
           , "--"
@@ -1762,6 +1763,139 @@ runTests = hspec $ do
       parseTimeout (show (maxTimeoutSeconds + 1)) `shouldSatisfy` isLeft
       parseTimeout "" `shouldSatisfy` isLeft
       parseTimeout "18446744073709551617" `shouldSatisfy` isLeft
+
+  describe "nspawn session retention safety" $ do
+    it "rejects a pre-existing session directory without modifying it" $
+      withSystemTempDirectory "inner-loop-nspawn-session" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            sessionTaskDirectory = workspace </> "sessions" </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True sessionTaskDirectory
+        writeFile (sessionTaskDirectory </> "existing") "keep"
+        setFileMode sessionTaskDirectory 0o755
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperStart actions runnerTaskId `shouldReturn` Left "workspace_create_failed"
+        doesDirectoryExist taskDirectory `shouldReturn` False
+        doesFileExist (sessionTaskDirectory </> "existing") `shouldReturn` True
+        status <- getFileStatus sessionTaskDirectory
+        fileMode status .&. 0o777 `shouldBe` 0o755
+
+    it "rejects a symlinked session directory without modifying its target" $
+      withSystemTempDirectory "inner-loop-nspawn-session-link" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            sessionRoot = workspace </> "sessions"
+            target = directory </> "target"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True sessionRoot
+        createDirectory target
+        setFileMode target 0o755
+        createDirectoryLink target (sessionRoot </> "task-2")
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperStart actions runnerTaskId `shouldReturn` Left "workspace_create_failed"
+        doesDirectoryExist taskDirectory `shouldReturn` False
+        status <- getFileStatus target
+        fileMode status .&. 0o777 `shouldBe` 0o755
+
+  describe "nspawn session cleanup safety" $ do
+    it "removes a retained session when the workspace is already absent" $
+      withSystemTempDirectory "inner-loop-nspawn-session-cleanup" $ \directory -> do
+        let workspace = directory </> "workspace"
+            sessionRoot = workspace </> "sessions"
+            sessionTaskDirectory = sessionRoot </> "task-2"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True sessionTaskDirectory
+        setFileMode sessionRoot 0o700
+        setFileMode sessionTaskDirectory 0o700
+        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
+        seeded `shouldBe` Right ()
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+        doesDirectoryExist sessionTaskDirectory `shouldReturn` False
+
+    it "rejects a symlinked session root during cleanup" $
+      withSystemTempDirectory "inner-loop-nspawn-session-link-cleanup" $ \directory -> do
+        let workspace = directory </> "workspace"
+            sessionRoot = workspace </> "sessions"
+            target = directory </> "target"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True workspace
+        createDirectoryIfMissing True (target </> "task-2")
+        writeFile (target </> "task-2" </> "keep") "keep"
+        setFileMode target 0o755
+        createDirectoryLink target sessionRoot
+        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
+        seeded `shouldBe` Right ()
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperDestroy actions "task-2" `shouldReturn` Left "destroy_failed"
+        doesFileExist (target </> "task-2" </> "keep") `shouldReturn` True
+
+    it "preserves a legacy launch record whose task id is now reserved" $
+      withSystemTempDirectory "inner-loop-nspawn-session-legacy" $ \directory -> do
+        let workspace = directory </> "workspace"
+            recordPath = State.statePath workspace "sessions"
+            accepted = State.acceptedPath workspace "sessions-1"
+            sessionFile = workspace </> "sessions" </> "task-2" </> "session.jsonl"
+        createDirectoryIfMissing True (workspace </> "state")
+        createDirectoryIfMissing True (takeDirectory sessionFile)
+        writeFile sessionFile "{}"
+        State.writeLaunchRecord recordPath (State.LaunchRecord "sessions" "sessions" 1 State.Creating "inner-loop-sessions-1" Nothing Nothing)
+        State.writeAcceptedRecord accepted
+        _ <- nspawnActions NspawnConfig
+          { nspawnExecutable = directory </> "systemd-nspawn"
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
+          }
+        doesFileExist sessionFile `shouldReturn` True
+        doesFileExist accepted `shouldReturn` True
+        State.readLaunchRecord recordPath `shouldReturn` Right (State.LaunchRecord "sessions" "sessions" 1 State.Creating "inner-loop-sessions-1" Nothing Nothing)
 
   describe "nspawn workspace creation failure" $ do
     it "returns a fixed failure when the workspace parent is not a directory" $

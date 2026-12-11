@@ -27,7 +27,7 @@ import qualified InnerLoop.Container.Resume as Resume
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Container.Unit (UnitPresence (..), readUnitSnapshot, runSync, startUnit, stopUnit, unitPresence, waitUnitExit)
 import InnerLoop.Types (AttemptId, TaskId, attemptIdText, taskIdText)
-import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, removeDirectory, removeDirectoryRecursive)
+import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, removeDirectory, removeDirectoryRecursive, removeFile)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory, takeFileName)
@@ -158,7 +158,7 @@ nspawnActions config = do
       }
 
 reservedContainerId :: String -> Bool
-reservedContainerId value = value == "state"
+reservedContainerId value = value == "state" || value == "sessions"
 
 claimResumeContainer :: NspawnConfig -> TaskId -> AttemptId -> Integer -> IO (Either String Resume.ClaimPhase)
 claimResumeContainer config tid aid expected
@@ -277,10 +277,12 @@ recoverContainers config containers generations = do
             State.RemoveFinishedLaunch
               | retained -> preserve
               | otherwise -> do
-                  workspace <- workspaceDirectory config task
-                  _ <- try (removeDirectoryRecursive workspace) :: IO (Either IOException ())
-                  State.removeLaunchRecord path
-                  State.removeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (State.launchTaskId record <> "-" <> T.pack (show generation)))
+                  removed <- try (removeTaskState config task) :: IO (Either IOException ())
+                  case removed of
+                    Left err | not (isDoesNotExistError err) -> pure ()
+                    _ -> do
+                      State.removeLaunchRecord path
+                      State.removeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (State.launchTaskId record <> "-" <> T.pack (show generation)))
 
 allocateGeneration :: NspawnConfig -> IORef Integer -> IO Integer
 allocateGeneration config generations = do
@@ -326,15 +328,14 @@ startContainer config containers generations tid = mask $ \restore -> do
               reaped <- runCleanup config containers containerId pendingGeneration currentContainer
               if reaped
                 then do
-                  pendingWorkspace <- workspaceDirectory config (T.unpack (taskIdText tid))
-                  removeDirectoryRecursive pendingWorkspace `finally` removeIfGeneration containers containerId pendingGeneration
+                  removeTaskState config containerId `finally` removeIfGeneration containers containerId pendingGeneration
                   startContainer config containers generations tid
                 else pure (Left "cleanup_pending")
         Left (Right Nothing) -> pure (Left "already_started")
         Right () -> do
           prepareWorkspace config directory
             `onException` removeIfGeneration containers containerId generation
-          prepareSessionDirectory config directory
+          prepareSessionDirectory config containerId
             `onException` do
               _ <- try (removeWorkspace config directory) :: IO (Either IOException ())
               removeIfGeneration containers containerId generation
@@ -343,7 +344,7 @@ startContainer config containers generations tid = mask $ \restore -> do
                     State.removeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (taskIdText tid <> "-" <> T.pack (show generation)))
                     State.removeLaunchRecord (State.statePath (nspawnWorkspaceRoot config) (taskIdText tid))
                 )
-                  `finally` (removeWorkspace config directory `catch` \(err :: IOException) -> unless (isDoesNotExistError err) (throwIO err))
+                  `finally` (removeTaskState config containerId `catch` \(err :: IOException) -> unless (isDoesNotExistError err) (throwIO err))
                   `finally` removeIfGeneration containers containerId generation
           (restore (maybe (pure ()) id (hookBeforeSpawn (nspawnHooks config))))
             `onException` cleanupSpawnFailure
@@ -368,7 +369,7 @@ startContainer config containers generations tid = mask $ \restore -> do
                 , "--bind"
                 , directory <> ":/workspace"
                 , "--bind"
-                , sessionDirectory directory <> ":/sessions"
+                , sessionDirectory config containerId <> ":/sessions"
                 , "--chdir"
                 , "/workspace"
                 , "--"
@@ -459,7 +460,7 @@ startContainer config containers generations tid = mask $ \restore -> do
                         case container of
                           LiveContainer _ wait _ _ _ -> void (timeout 2000000 wait)
                           RecoveredContainer _ _ -> pure ()
-                        (removeWorkspace config directory >> removeIfGeneration containers containerId generation)
+                        (removeTaskState config containerId >> removeIfGeneration containers containerId generation)
                           `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
                       else pure ()
               (do
@@ -553,30 +554,91 @@ applyOwnership config uid path =
     Nothing | uid == 0 -> setOwnerAndGroup path workspaceUid workspaceGid
     Nothing -> pure ()
 
-prepareSessionDirectory :: NspawnConfig -> FilePath -> IO ()
-prepareSessionDirectory config taskDirectory = do
+prepareSessionRoot :: NspawnConfig -> IO FilePath
+prepareSessionRoot config = do
   uid <- getEffectiveUserID
-  let path = sessionDirectory taskDirectory
+  let path = sessionRootPath config
   status <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
   case status of
     Right value
-      | isDirectory value -> configureSessionDirectory uid path
+      | isDirectory value -> do
+          when (uid == 0 && fileOwner value /= 0) (throwIO WorkspaceOwnershipFailed)
+          modeSet <- try (setFileMode path 0o700) :: IO (Either IOException ())
+          either (const (throwIO WorkspaceOwnershipFailed)) pure modeSet
       | otherwise -> throwIO WorkspaceCreateFailed
     Left err
       | isDoesNotExistError err -> do
           created <- try (createDirectory path) :: IO (Either IOException ())
           case created of
             Left createErr
-              | isAlreadyExistsError createErr -> prepareSessionDirectory config taskDirectory
+              | isAlreadyExistsError createErr -> void (prepareSessionRoot config)
               | otherwise -> throwIO WorkspaceCreateFailed
-            Right () -> configureSessionDirectory uid path
+            Right () -> do
+              modeSet <- try (setFileMode path 0o700) :: IO (Either IOException ())
+              case modeSet of
+                Left _ -> removeDirectory path >> throwIO WorkspaceOwnershipFailed
+                Right () -> pure ()
+              when (uid == 0) $ do
+                owned <- try (setOwnerAndGroup path 0 0) :: IO (Either IOException ())
+                either (const (removeDirectory path >> throwIO WorkspaceOwnershipFailed)) pure owned
       | otherwise -> throwIO WorkspaceCreateFailed
+  pure path
+
+prepareSessionDirectory :: NspawnConfig -> String -> IO ()
+prepareSessionDirectory config containerId = do
+  uid <- getEffectiveUserID
+  root <- prepareSessionRoot config
+  let path = root </> containerId
+  created <- try (createDirectory path) :: IO (Either IOException ())
+  case created of
+    Left err
+      | isAlreadyExistsError err -> throwIO WorkspaceCreateFailed
+      | otherwise -> throwIO WorkspaceCreateFailed
+    Right () -> do
+      configured <- try (do
+        setFileMode path 0o700
+        applyOwnership config uid path) :: IO (Either IOException ())
+      case configured of
+        Left _ -> do
+          _ <- try (removeDirectoryRecursive path) :: IO (Either IOException ())
+          throwIO WorkspaceOwnershipFailed
+        Right () -> pure ()
+
+removeSessionDirectory :: NspawnConfig -> String -> IO ()
+removeSessionDirectory config containerId = do
+  uid <- getEffectiveUserID
+  let root = sessionRootPath config
+      path = root </> containerId
+  rootStatus <- try (getSymbolicLinkStatus root) :: IO (Either IOException FileStatus)
+  case rootStatus of
+    Left err | isDoesNotExistError err -> pure ()
+    Left _ -> ioError (userError "cannot inspect session root")
+    Right value
+      | not (isDirectory value) || isSymbolicLink value -> ioError (userError "session root is not a directory")
+      | uid == 0 && fileOwner value /= 0 -> ioError (userError "session root is not root-owned")
+      | fileMode value .&. 0o022 /= 0 -> ioError (userError "session root is writable by others")
+      | otherwise -> removeLeaf path
   where
-    configureSessionDirectory uid path = do
-      modeSet <- try (setFileMode path 0o700) :: IO (Either IOException ())
-      either (const (throwIO WorkspaceOwnershipFailed)) pure modeSet
-      owned <- try (applyOwnership config uid path) :: IO (Either IOException ())
-      either (const (throwIO WorkspaceOwnershipFailed)) pure owned
+    removeLeaf path = do
+      status <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
+      case status of
+        Left err | isDoesNotExistError err -> pure ()
+        Left _ -> ioError (userError "cannot inspect session directory")
+        Right value
+          | isDirectory value && not (isSymbolicLink value) -> removeDirectoryRecursive path
+          | otherwise -> removeFile path
+
+removeTaskState :: NspawnConfig -> String -> IO ()
+removeTaskState config containerId
+  | reservedContainerId containerId = ioError (userError "reserved task id")
+  | otherwise = do
+      workspace <- workspaceDirectory config containerId
+      workspaceResult <- try (removeWorkspace config workspace) :: IO (Either IOException ())
+      sessionResult <- try (removeSessionDirectory config containerId) :: IO (Either IOException ())
+      case (workspaceResult, sessionResult) of
+        (Left err, _) | not (isDoesNotExistError err) -> throwIO err
+        (_, Left err) | not (isDoesNotExistError err) -> throwIO err
+        _ -> pure ()
 
 removeWorkspace :: NspawnConfig -> FilePath -> IO ()
 removeWorkspace config path = maybe (removeDirectoryRecursive path) ($ path) (hookRemoveWorkspace (nspawnHooks config))
@@ -604,8 +666,11 @@ requireRootOwnedParent path = do
 workspaceDirectory :: NspawnConfig -> String -> IO FilePath
 workspaceDirectory config containerId = pure (nspawnWorkspaceRoot config </> containerId)
 
-sessionDirectory :: FilePath -> FilePath
-sessionDirectory taskDirectory = taskDirectory </> "sessions"
+sessionRootPath :: NspawnConfig -> FilePath
+sessionRootPath config = nspawnWorkspaceRoot config </> "sessions"
+
+sessionDirectory :: NspawnConfig -> String -> FilePath
+sessionDirectory config containerId = sessionRootPath config </> containerId
 
 workspaceUid :: CUid
 workspaceUid = 1000
@@ -694,8 +759,7 @@ destroyContainer config containers containerId
         case transition of
           Left "not_found"
             | Resume.resumeStoppedGeneration state /= Nothing -> do
-                workspace <- workspaceDirectory config containerId
-                removed <- try (removeWorkspace config workspace) :: IO (Either IOException ())
+                removed <- try (removeTaskState config containerId) :: IO (Either IOException ())
                 case removed of
                   Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
                   _ -> removeResumeArtifacts config containerId >>= either (const (pure (Left "destroy_failed"))) (const (pure (Right ())))
@@ -737,8 +801,7 @@ destroyContainer config containers containerId
         Nothing -> pure (Left "destroy_failed")
         Just _ -> removeStopped generation
     removeStopped generation = do
-      workspace <- workspaceDirectory config containerId
-      removed <- try (removeWorkspace config workspace) :: IO (Either IOException ())
+      removed <- try (removeTaskState config containerId) :: IO (Either IOException ())
       case removed of
         Left err | not (isDoesNotExistError err) -> pure (Left "destroy_failed")
         _ -> do
