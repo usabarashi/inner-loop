@@ -900,6 +900,32 @@ runTests = hspec $ do
       handleContainerRequest containers flaky (WaitContainer sampleTaskId)
         `shouldReturn` ContainerExited 0 Nothing
 
+    it "serializes competing resume starts" $ do
+      containers <- newMVar Map.empty
+      entered <- newEmptyMVar
+      release <- newEmptyMVar
+      let starts = actions
+            { helperClaimResume = \_ _ _ -> pure (Right Claimed)
+            , helperStartResume = \_ _ _ -> putMVar entered () >> takeMVar release >> pure (Right "container-1")
+            }
+      _ <- handleContainerRequest containers starts (StartContainer sampleTaskId)
+      handleContainerRequest containers starts (StopContainer sampleTaskId)
+        `shouldReturn` ContainerStopped
+      handleContainerRequest containers starts (ClaimResume sampleTaskId sampleAttemptId 1)
+        `shouldReturn` ContainerResumeClaimed
+      firstDone <- newEmptyMVar
+      secondDone <- newEmptyMVar
+      _ <- forkIO (handleContainerRequest containers starts (StartResume sampleTaskId sampleAttemptId 1) >>= putMVar firstDone)
+      takeMVar entered
+      _ <- forkIO (handleContainerRequest containers starts (StartResume sampleTaskId sampleAttemptId2 1) >>= putMVar secondDone)
+      blocked <- timeout 200000 (takeMVar secondDone)
+      blocked `shouldBe` Nothing
+      putMVar release ()
+      takeMVar firstDone `shouldReturn` ContainerResumeStarted
+      takeMVar secondDone `shouldReturn` ContainerFailed "not_ready"
+      handleContainerRequest containers starts (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 0 Nothing
+
     it "reconciles a thrown claim against the durable phase" $ do
       containers <- newMVar Map.empty
       let claimed = actions
@@ -1164,6 +1190,44 @@ runTests = hspec $ do
             second `shouldSatisfy` isInfixOf "--session-id task-2"
             second `shouldSatisfy` isInfixOf ("sessions" </> "task-2" <> ":/sessions")
           _ -> expectationFailure (show invocations)
+
+    it "starts a claimed resume from a recovered DestroyFailed slot" $
+      withSystemTempDirectory "inner-loop-nspawn-recovered-resume" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            script = directory </> "systemd-nspawn"
+            attempt = rightOrFail (mkAttemptId "resume-1")
+            config = NspawnConfig
+              { nspawnExecutable = script
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
+              }
+        createDirectoryIfMissing True (workspace </> "state")
+        createDirectoryIfMissing True taskDirectory
+        writePiSession workspace "task-2"
+        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
+        State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
+        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
+        seeded `shouldBe` Right ()
+        writeFile script "#!/bin/sh\ntouch .ready\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions config
+        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
+        helperStartResume actions runnerTaskId attempt 1 `shouldReturn` Right "task-2"
+        let waitForExit = do
+              result <- helperWait actions "task-2"
+              case result of
+                Right (0, Nothing) -> pure ()
+                Left "not_ready" -> threadDelay 100000 >> waitForExit
+                _ -> expectationFailure ("unexpected wait result: " <> show result)
+        timeout 3000000 waitForExit `shouldReturn` Just ()
+        state <- expectRight =<< readResumeState workspace "task-2"
+        fmap claimPhase (Map.lookup "resume-1" (resumeClaims state)) `shouldBe` Just Started
 
     it "serializes destroy behind a claim transition" $
       withSystemTempDirectory "inner-loop-nspawn-claim-destroy" $ \directory -> do
@@ -1574,15 +1638,16 @@ runTests = hspec $ do
             recordSpawn _ = do
               n <- atomicModifyIORef' spawnCount (\value -> (value + 1, value + 1))
               waitForPids n
-        actions <- nspawnActions NspawnConfig
-          { nspawnExecutable = script
-          , nspawnRootfs = directory </> "rootfs"
-          , nspawnWorkspaceRoot = workspace
-          , nspawnPiPath = "/sw/bin/fake-pi"
-          , nspawnModel = "test/model"
-          , nspawnStore = "/nix/store"
-          , nspawnHooks = defaultNspawnHooks { hookAfterSpawn = Just recordSpawn }
-          }
+            config = NspawnConfig
+              { nspawnExecutable = script
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks { hookAfterSpawn = Just recordSpawn }
+              }
+        actions <- nspawnActions config
         initial <- try (helperStart actions runnerTaskId) :: IO (Either SomeException (Either String String))
         case initial of
           Left err -> expectationFailure ("initial launch threw: " <> show err)
@@ -1611,6 +1676,11 @@ runTests = hspec $ do
                 processAlive secondPid `shouldReturn` False
               _ -> expectationFailure ("invalid recorded pids: " <> show pids)
           _ -> expectationFailure ("expected two launch pids: " <> show pids)
+        doesFileExist (launchMarkerPath workspace "task-2") `shouldReturn` True
+        restarted <- nspawnActions config
+        helperStartResume restarted runnerTaskId attempt 1 `shouldReturn` Left "launch_unknown"
+        pidsAfterRestart <- lines <$> readFile pidFile
+        length pidsAfterRestart `shouldBe` 2
 
   describe "nspawn resume unreadable state" $ do
     it "fails closed when resume state is unreadable after restart" $

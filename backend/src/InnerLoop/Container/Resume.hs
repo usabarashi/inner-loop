@@ -22,6 +22,10 @@ module InnerLoop.Container.Resume
   , blocksDestroy
   , withResumeTaskLock
   , resumePath
+  , launchMarkerPath
+  , hasLaunchMarker
+  , writeLaunchMarker
+  , removeLaunchMarker
   , readResumeState
   ) where
 
@@ -238,6 +242,32 @@ removeResumeStateLocked root taskId = do
   case result of
     Left err | not (isDoesNotExistError err) -> ioError err
     _ -> syncResumeDirectories root
+  removeLaunchMarker root taskId
+
+launchMarkerPath :: FilePath -> Text -> FilePath
+launchMarkerPath root taskId = root </> "state" </> (unpack taskId <> ".resume-launch")
+
+hasLaunchMarker :: FilePath -> Text -> IO Bool
+hasLaunchMarker root taskId = doesFileExist (launchMarkerPath root taskId)
+
+writeLaunchMarker :: FilePath -> Text -> IO ()
+writeLaunchMarker root taskId = do
+  ensureStateDirectory root
+  let path = launchMarkerPath root taskId
+      temporary = path <> ".tmp"
+  bracket
+    (openFd temporary WriteOnly defaultFileFlags {creat = Just 0o600, trunc = True})
+    closeFd
+    fileSynchronise
+  renameFile temporary path
+  syncResumeDirectories root
+
+removeLaunchMarker :: FilePath -> Text -> IO ()
+removeLaunchMarker root taskId = do
+  result <- try (removeFile (launchMarkerPath root taskId)) :: IO (Either IOException ())
+  case result of
+    Left err | not (isDoesNotExistError err) -> ioError err
+    _ -> pure ()
 
 {-# NOINLINE resumeLocks #-}
 resumeLocks :: MVar (Map FilePath (MVar ()))

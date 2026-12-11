@@ -349,7 +349,26 @@ startResumeContainer config containers generations tid aid expected
             Just claim
               | Resume.claimPhase claim == Resume.Started -> pure (Left "already_started")
               | Resume.claimStoppedGeneration claim /= expected -> pure (Left "generation_mismatch")
-              | otherwise -> startContainerWith (ResumeLaunch aid expected) config containers generations tid
+              | otherwise -> do
+                  let task = taskIdText tid
+                  marked <- Resume.hasLaunchMarker (nspawnWorkspaceRoot config) task
+                  if marked
+                    then pure (Left "launch_unknown")
+                    else do
+                      written <- try (Resume.writeLaunchMarker (nspawnWorkspaceRoot config) task) :: IO (Either IOException ())
+                      case written of
+                        Left _ -> pure (Left "launch_marker_failed")
+                        Right () -> do
+                          result <- startContainerWith (ResumeLaunch aid expected) config containers generations tid
+                          case result of
+                            Right containerId -> do
+                              _ <- try (Resume.removeLaunchMarker (nspawnWorkspaceRoot config) task) :: IO (Either IOException ())
+                              pure (Right containerId)
+                            Left code
+                              | code `elem` ["not_ready", "invalid_workspace", "workspace_missing", "cleanup_pending", "invalid_task_id"] -> do
+                                  _ <- try (Resume.removeLaunchMarker (nspawnWorkspaceRoot config) task) :: IO (Either IOException ())
+                                  pure (Left code)
+                              | otherwise -> pure (Left code)
 
 startContainerWith :: LaunchMode -> NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> IO (Either String String)
 startContainerWith mode config containers generations tid = mask $ \restore -> do
@@ -371,6 +390,9 @@ startContainerWith mode config containers generations tid = mask $ \restore -> d
             | ResumeLaunch _ expected <- mode
             , currentGeneration == expected -> pure (Map.insert containerId (Reserved generation) current, Right ())
           Just (CleanupPending pendingGeneration pendingContainer) -> pure (current, Left (Right (Just (pendingGeneration, pendingContainer))))
+          Just (DestroyFailed currentGeneration _)
+            | ResumeLaunch _ expected <- mode
+            , currentGeneration == expected -> pure (Map.insert containerId (Reserved generation) current, Right ())
           Just (DestroyFailed _ _) -> pure (current, Left (Left "not_ready"))
           Just _ -> pure (current, Left (Right Nothing))
       case reserved of
@@ -524,9 +546,11 @@ startContainerWith mode config containers generations tid = mask $ \restore -> d
                           LiveContainer _ wait _ _ _ -> isJust <$> timeout 2000000 wait
                           RecoveredContainer _ _ -> pure True
                           FinishedContainer -> pure True
-                        when waited $
-                          (removeTaskStateOrLaunchArtifacts mode config containerId generation >> removeIfGeneration containers containerId generation)
-                            `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
+                        if waited
+                          then
+                            (removeTaskStateOrLaunchArtifacts mode config containerId generation >> removeIfGeneration containers containerId generation)
+                              `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
+                          else setCleanupPending containers containerId generation container
                       else pure ()
               (do
                  when (hookSystemd (nspawnHooks config)) $
