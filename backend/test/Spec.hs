@@ -525,6 +525,7 @@ runTests = hspec $ do
       encodeContainerRequest (ClaimResume sampleTaskId attempt 0) `shouldSatisfy` isLeft
       encodeContainerRequest (StartResume sampleTaskId attempt 0) `shouldSatisfy` isLeft
       decodeContainerResponse (object ["op" .= ("resume_status" :: T.Text), "stopped_generation" .= (0 :: Integer)]) `shouldSatisfy` isLeft
+      encodeContainerResponse (ContainerResumeStatus (Just 0)) `shouldSatisfy` isLeft
     it "rejects unknown operations" $
       decodeContainerRequest (object ["op" .= ("exec" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
     it "rejects extra request fields" $

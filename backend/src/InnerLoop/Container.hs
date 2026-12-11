@@ -105,7 +105,11 @@ encodeContainerResponse response =
     ContainerDestroyed -> Right (object ["op" .= ("destroyed" :: Text)])
     ContainerResumeClaimed -> Right (object ["op" .= ("resume_claimed" :: Text)])
     ContainerResumeStarted -> Right (object ["op" .= ("resume_started" :: Text)])
-    ContainerResumeStatus generation -> Right (object ["op" .= ("resume_status" :: Text), "stopped_generation" .= generation])
+    ContainerResumeStatus generation -> do
+      case generation of
+        Just value | value < 1 -> Left "invalid stopped generation"
+        _ -> Right ()
+      Right (object ["op" .= ("resume_status" :: Text), "stopped_generation" .= generation])
     ContainerFenced -> Right (object ["op" .= ("fenced" :: Text)])
     ContainerFailed message -> do
       validMessage message
