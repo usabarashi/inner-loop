@@ -8,6 +8,9 @@ on:
       - 'docs/**'
   pull_request:
     types: [opened, synchronize, reopened, labeled]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   workflow_dispatch:
 
 concurrency:
