@@ -39,6 +39,7 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0018](./0018-web-task-resume.md) | Web task resume | Accepted | (f) |
 | [0019](./0019-web-task-creation.md) | Web task creation | Accepted | (f) |
 | [0020](./0020-elm-client-generation-evaluation.md) | Elm client generation evaluation | Proposed | (f) |
+| [0021](./0021-nspawn-resume-spike.md) | nspawn resume spike | Proposed | (e) |
 
 Add later ADRs when a phase needs them.
 
