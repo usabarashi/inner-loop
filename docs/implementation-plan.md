@@ -396,6 +396,7 @@ inner-loop/
 | MCP integration | MCP → real HTTP API → fake Pi | Built API + fake Pi | Mac | M1 |
 | Manual smoke | MCP Inspector → real Pi | Written procedure | User's Mac | M1 |
 | VM test | Container create/destroy/task run | `nixosTest` | Mac (linux-builder / VM) | M2 |
+| Direct bind isolation | Direct nspawn exposes only the task workspace, not a sibling | `nixosTest` | Linux | M2 |
 | Both architectures | Module evaluation and build | `nix flake check` / real server | Mac + server | M2 / M3 |
 | Real connection | Infrastructure ingress / public-agent OAuth | Manual + logs | Server | M3 |
 | Egress isolation | Allow, deny, credential injection, no secrets | `nixosTest` + infrastructure | Mac + server | M4 |
