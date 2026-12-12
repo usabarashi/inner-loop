@@ -89,6 +89,30 @@ executable trace-replay
   default-language: GHC2021
   ghc-options: -Wall -threaded
 
+test-suite startup-spec
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: StartupSpec.hs
+  build-depends:
+      base
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , hspec
+    , inner-loop-api
+    , network
+    , process
+    , stm
+    , temporary
+    , text
+    , time
+    , unix
+  build-tool-depends:
+      inner-loop-api:inner-loop-server
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
 test-suite api-spec
   type: exitcode-stdio-1.0
   hs-source-dirs: test

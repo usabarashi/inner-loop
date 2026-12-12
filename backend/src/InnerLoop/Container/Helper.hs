@@ -22,6 +22,7 @@ import Control.Monad (forever, void, when)
 import Data.Aeson (eitherDecodeStrict', encode)
 import Data.Bits ((.&.))
 import Data.Char (isDigit)
+import Data.Text (Text)
 import Text.Read (readMaybe)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -45,12 +46,12 @@ import System.IO (SeekMode (AbsoluteSeek))
 import System.Timeout (timeout)
 
 data HelperActions = HelperActions
-  { helperStart :: TaskId -> IO (Either String String)
+  { helperStart :: TaskId -> Text -> IO (Either String String)
   , helperWait :: String -> IO (Either String (Int, Maybe Int))
   , helperStop :: String -> IO (Either String ())
   , helperDestroy :: String -> IO (Either String ())
   , helperClaimResume :: TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
-  , helperStartResume :: TaskId -> AttemptId -> Integer -> IO (Either String String)
+  , helperStartResume :: TaskId -> AttemptId -> Integer -> Text -> IO (Either String String)
   , helperResumeStatus :: TaskId -> IO (Either String (Maybe Integer))
   , helperFenceResume :: TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))
   , helperClaimGate :: MVar ()
@@ -126,7 +127,7 @@ safeAction action = do
 handleContainerRequest :: MVar (Map TaskId ContainerState) -> HelperActions -> ContainerRequest -> IO ContainerResponse
 handleContainerRequest containers actions request =
   case request of
-    StartContainer tid -> mask $ \restore -> do
+    StartContainer tid prompt -> mask $ \restore -> do
       reserved <- modifyMVar containers $ \current ->
         case Map.lookup tid current of
           Nothing -> pure (Map.insert tid Starting current, Right ())
@@ -135,7 +136,7 @@ handleContainerRequest containers actions request =
       case reserved of
         Left code -> pure (ContainerFailed code)
         Right () -> do
-          result <- restore (helperStart actions tid)
+          result <- restore (helperStart actions tid prompt)
           case result of
             Left code
               | code `elem` ["workspace_exists", "workspace_create_failed", "workspace_ownership_failed", "invalid_workspace", "invalid_task_id", "not_ready"] ->
@@ -232,12 +233,12 @@ handleContainerRequest containers actions request =
                         _ -> current
                     pure (ContainerFailed "claim_failed")
                   Left _ -> pure (ContainerFailed "claim_failed")
-    StartResume tid aid expected ->
+    StartResume tid aid expected prompt ->
       withMVar (helperClaimGate actions) $ \_ -> do
         current <- readState containers tid
         case current of
           Just (Resuming containerId) -> do
-            result <- safeAction (helperStartResume actions tid aid expected)
+            result <- safeAction (helperStartResume actions tid aid expected prompt)
             case result of
               Right startedId -> do
                 published <- publishRunning containers tid (Resuming containerId) (Running startedId)

@@ -607,7 +607,7 @@ resumePrepared env tid aid client now = do
                                     cleanup
                                     pure (Left (status500, "internal_error", "internal server error"))
 
-resumeNspawnPrepared :: AppEnv -> Task -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> (TaskId -> IO (Either String (Maybe Integer))) -> (TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)) -> (TaskId -> AttemptId -> Integer -> IO (Either String RunnerTarget)) -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumeNspawnPrepared :: AppEnv -> Task -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> (TaskId -> IO (Either String (Maybe Integer))) -> (TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)) -> (TaskId -> AttemptId -> Integer -> Text -> IO (Either String RunnerTarget)) -> IO (Either (Status, Text, Text) ResumeTaskResponse)
 resumeNspawnPrepared env task tid aid client now status claim start = mask $ \restore -> do
   slotOwned <- newIORef False
   let releaseSlot = do
@@ -646,7 +646,7 @@ resumeNspawnPrepared env task tid aid client now status claim start = mask $ \re
                       cleanup >> pure (Left (status, message, "resume claim rejected"))
                   | otherwise -> releaseSlot >> pure (Left (status409, "resume_claim_unknown", "resume claim outcome is unknown"))
                 Right _ -> do
-                  started <- restore (start tid aid expected) `onException` releaseSlot
+                  started <- restore (start tid aid expected resumePromptText) `onException` releaseSlot
                   case started of
                     Left code
                       | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] -> do
@@ -660,6 +660,9 @@ resumeNspawnPrepared env task tid aid client now status claim start = mask $ \re
                         Right (Right ()) -> do
                           writeIORef slotOwned False
                           pure (Right (ResumeTaskResponse tid aid Queued))
+                        Right (Left (RunnerAdoptionStopped _)) -> do
+                          releaseSlot
+                          pure (Left (status409, "resume_launch_unknown", "resume adoption outcome is unknown"))
                         Right (Left _) -> do
                           cleanup
                           pure (Left (status500, "internal_error", "internal server error"))

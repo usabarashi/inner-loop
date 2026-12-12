@@ -336,6 +336,15 @@ spec = describe "HTTP API" $ do
     errorBody <- decodeBody resumed
     errorCode errorBody `shouldBe` "resume_unavailable"
 
+  it "rejects nspawn resume when runner support is disabled" $ withNspawnResumeApiWith False $ \env -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    resumed <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+    simpleStatus resumed `shouldBe` status501
+    errorBody <- decodeBody resumed
+    errorCode errorBody `shouldBe` "resume_unavailable"
+
   it "rejects resume of an interrupted task without verified cleanup" $ withResumeApi $ \env _ _ releasePath -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
     StartTaskResponse tid <- decodeBody response
@@ -905,7 +914,7 @@ withNspawnResumeSlotApi action =
             , runnerResumeSupported = True
             , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
-            , runnerResumeStart = Just (\_ _ _ -> modifyIORef' starts (+ 1) >> pure (Right target))
+            , runnerResumeStart = Just (\_ _ _ _ -> modifyIORef' starts (+ 1) >> pure (Right target))
             , runnerSlotWaitHook = Just (putMVar slotWait ())
             }
     runner <- newRunner config store
@@ -932,7 +941,7 @@ withNspawnResumeShutdownApi action =
             , runnerResumeSupported = True
             , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
-            , runnerResumeStart = Just (\_ _ _ -> putMVar started () >> takeMVar release >> pure (Right target))
+            , runnerResumeStart = Just (\_ _ _ _ -> putMVar started () >> takeMVar release >> pure (Right target))
             }
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
@@ -954,7 +963,7 @@ withNspawnResumeClaimFailureApi action =
             , runnerResumeSupported = True
             , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
             , runnerResumeClaim = Just (\_ _ _ -> pure (Left "transport closed"))
-            , runnerResumeStart = Just (\_ _ _ -> pure (Left "unexpected start"))
+            , runnerResumeStart = Just (\_ _ _ _ -> pure (Left "unexpected start"))
             }
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
@@ -976,14 +985,17 @@ withNspawnResumeStartFailureApi action =
             , runnerResumeSupported = True
             , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
-            , runnerResumeStart = Just (\_ _ _ -> pure (Left "start_failed"))
+            , runnerResumeStart = Just (\_ _ _ _ -> pure (Left "start_failed"))
             }
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
     action env
 
 withNspawnResumeApi :: (AppEnv -> IO a) -> IO a
-withNspawnResumeApi action =
+withNspawnResumeApi = withNspawnResumeApiWith True
+
+withNspawnResumeApiWith :: Bool -> (AppEnv -> IO a) -> IO a
+withNspawnResumeApiWith supported action =
   withSystemTempDirectory "inner-loop-api-nspawn-resume" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
@@ -997,10 +1009,10 @@ withNspawnResumeApi action =
             { runnerLogRoot = directory </> "logs"
             , runnerMaxConcurrency = 1
             , runnerStop = \_ _ -> pure ()
-            , runnerResumeSupported = True
+            , runnerResumeSupported = supported
             , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
-            , runnerResumeStart = Just (\_ _ _ -> pure (Right target))
+            , runnerResumeStart = Just (\_ _ _ _ -> pure (Right target))
             }
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))

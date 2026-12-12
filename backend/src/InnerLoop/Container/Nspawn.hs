@@ -149,8 +149,8 @@ nspawnActions config = do
   recoverContainers config containers generations
   pure
     HelperActions
-      { helperStart = \tid ->
-          ( (startContainer config containers generations tid `catch` \WorkspaceExists -> pure (Left "workspace_exists"))
+      { helperStart = \tid prompt ->
+          ( (startContainer config containers generations tid prompt `catch` \WorkspaceExists -> pure (Left "workspace_exists"))
               `catch` \WorkspaceCreateFailed -> pure (Left "workspace_create_failed")
           )
             `catch` \WorkspaceOwnershipFailed -> pure (Left "workspace_ownership_failed")
@@ -334,8 +334,8 @@ recordGenerationAtLeast config generations target = do
     Left _ -> throwIO WorkspaceCreateFailed
     Right value -> pure value
 
-startContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> IO (Either String String)
-startContainer config containers generations tid = startContainerWith FreshLaunch config containers generations tid
+startContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> T.Text -> IO (Either String String)
+startContainer config containers generations tid prompt = startContainerWith FreshLaunch config containers generations tid prompt
 
 resumeStatusContainer :: NspawnConfig -> TaskId -> IO (Either String (Maybe Integer))
 resumeStatusContainer config tid
@@ -354,8 +354,8 @@ resumeStatusContainer config tid
             Left _ -> Left "resume_state_unreadable"
             Right value -> Right (Resume.resumeStoppedGeneration value)
 
-startResumeContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> AttemptId -> Integer -> IO (Either String String)
-startResumeContainer config containers generations tid aid expected
+startResumeContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> AttemptId -> Integer -> T.Text -> IO (Either String String)
+startResumeContainer config containers generations tid aid expected prompt
   | reservedContainerId (T.unpack (taskIdText tid)) = pure (Left "invalid_task_id")
   | otherwise = do
       state <- Resume.readResumeState (nspawnWorkspaceRoot config) (taskIdText tid)
@@ -377,7 +377,7 @@ startResumeContainer config containers generations tid aid expected
                       case written of
                         Left _ -> pure (Left "launch_marker_failed")
                         Right () -> do
-                          result <- startContainerWith (ResumeLaunch aid expected) config containers generations tid
+                          result <- startContainerWith (ResumeLaunch aid expected) config containers generations tid prompt
                           case result of
                             Right containerId -> do
                               _ <- try (Resume.removeLaunchMarker (nspawnWorkspaceRoot config) task) :: IO (Either IOException ())
@@ -388,8 +388,8 @@ startResumeContainer config containers generations tid aid expected
                                   pure (Left code)
                               | otherwise -> pure (Left code)
 
-startContainerWith :: LaunchMode -> NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> IO (Either String String)
-startContainerWith mode config containers generations tid = mask $ \restore -> do
+startContainerWith :: LaunchMode -> NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> T.Text -> IO (Either String String)
+startContainerWith mode config containers generations tid prompt = mask $ \restore -> do
   when (hookSystemd (nspawnHooks config) && isNothing (State.launchUnitName (taskIdText tid) 1)) (throwIO InvalidTaskId)
   workspace <- restore (workspacePath tid)
   case workspace of
@@ -428,7 +428,7 @@ startContainerWith mode config containers generations tid = mask $ \restore -> d
               if reaped
                 then do
                   removeTaskStateOrLaunchArtifacts mode config containerId pendingGeneration `finally` removeIfGeneration containers containerId pendingGeneration
-                  startContainerWith mode config containers generations tid
+                  startContainerWith mode config containers generations tid prompt
                 else pure (Left "cleanup_pending")
         Left (Right Nothing) -> pure (Left "already_started")
         Right () -> do
@@ -489,6 +489,8 @@ startContainerWith mode config containers generations tid = mask $ \restore -> d
                 , T.unpack (taskIdText tid)
                 , "--model"
                 , nspawnModel config
+                , "--"
+                , T.unpack prompt
                 ]
               unitNameMaybe = State.launchUnitName (taskIdText tid) generation
               command = nspawnExecutable config : args

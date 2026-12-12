@@ -20,12 +20,12 @@ import Data.Text (Text)
 import InnerLoop.Types (AttemptId, TaskId)
 
 data ContainerRequest
-  = StartContainer TaskId
+  = StartContainer TaskId Text
   | WaitContainer TaskId
   | StopContainer TaskId
   | DestroyContainer TaskId
   | ClaimResume TaskId AttemptId Integer
-  | StartResume TaskId AttemptId Integer
+  | StartResume TaskId AttemptId Integer Text
   | ResumeStatus TaskId
   | FenceResume TaskId AttemptId
   deriving (Eq, Show)
@@ -45,16 +45,16 @@ data ContainerResponse
 encodeContainerRequest :: ContainerRequest -> Either String Value
 encodeContainerRequest request =
   case request of
-    StartContainer tid -> Right (object ["op" .= ("start" :: Text), "task_id" .= tid])
+    StartContainer tid prompt -> Right (object ["op" .= ("start" :: Text), "task_id" .= tid, "prompt" .= prompt])
     WaitContainer tid -> Right (object ["op" .= ("wait" :: Text), "task_id" .= tid])
     StopContainer tid -> Right (object ["op" .= ("stop" :: Text), "task_id" .= tid])
     DestroyContainer tid -> Right (object ["op" .= ("destroy" :: Text), "task_id" .= tid])
     ClaimResume tid aid expected
       | expected < 1 -> Left "invalid expected generation"
       | otherwise -> Right (object ["op" .= ("claim_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected])
-    StartResume tid aid expected
+    StartResume tid aid expected prompt
       | expected < 1 -> Left "invalid expected generation"
-      | otherwise -> Right (object ["op" .= ("start_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected])
+      | otherwise -> Right (object ["op" .= ("start_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected, "prompt" .= prompt])
     ResumeStatus tid -> Right (object ["op" .= ("resume_status" :: Text), "task_id" .= tid])
     FenceResume tid aid -> Right (object ["op" .= ("fence_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid])
 
@@ -65,7 +65,10 @@ decodeContainerRequest = parseEither parse
       operation <- value .: "op" :: Parser Text
       tid <- value .: "task_id"
       case operation of
-        "start" -> onlyKeys "request" ["op", "task_id"] value >> pure (StartContainer tid)
+        "start" -> do
+          onlyKeys "request" ["op", "task_id", "prompt"] value
+          prompt <- value .: "prompt"
+          pure (StartContainer tid prompt)
         "wait" -> onlyKeys "request" ["op", "task_id"] value >> pure (WaitContainer tid)
         "stop" -> onlyKeys "request" ["op", "task_id"] value >> pure (StopContainer tid)
         "destroy" -> onlyKeys "request" ["op", "task_id"] value >> pure (DestroyContainer tid)
@@ -76,11 +79,12 @@ decodeContainerRequest = parseEither parse
           unless (expected >= 1) (fail "invalid expected generation")
           pure (ClaimResume tid aid expected)
         "start_resume" -> do
-          onlyKeys "request" ["op", "task_id", "attempt_id", "expected_generation"] value
+          onlyKeys "request" ["op", "task_id", "attempt_id", "expected_generation", "prompt"] value
           aid <- value .: "attempt_id"
           expected <- value .: "expected_generation"
+          prompt <- value .: "prompt"
           unless (expected >= 1) (fail "invalid expected generation")
-          pure (StartResume tid aid expected)
+          pure (StartResume tid aid expected prompt)
         "resume_status" -> onlyKeys "request" ["op", "task_id"] value >> pure (ResumeStatus tid)
         "fence_resume" -> do
           onlyKeys "request" ["op", "task_id", "attempt_id"] value
