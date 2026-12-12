@@ -1,0 +1,104 @@
+{ pkgs, package, rootfs }:
+let
+  testRootfs = pkgs.runCommand "inner-loop-api-resume-rootfs" { } ''
+    cp -r ${rootfs} $out
+    chmod -R u+w $out
+    rm -f $out/bin/pi
+    cat > $out/bin/pi <<'EOP'
+#!${pkgs.bash}/bin/bash
+set -eu
+session_dir=""
+session_id=""
+prompt=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --session-dir) session_dir="$2"; shift 2 ;;
+    --session-id) session_id="$2"; shift 2 ;;
+    --) shift; prompt="$*"; break ;;
+    *) shift ;;
+  esac
+done
+[ -n "$session_dir" ] && [ -n "$session_id" ] || exit 2
+if [ -n "$session_dir" ] && [ -n "$session_id" ]; then
+  session_file="$session_dir/session.jsonl"
+  if [ -f "$session_file" ]; then
+    content=$(<"$session_file")
+    if [[ "$content" == *conversation-marker* && "$content" == *"\"id\":\"$session_id\""* ]]; then
+      if [[ "$prompt" != *"Continue the previous task"* ]]; then
+        exit 4
+      fi
+      : > .resume-marker-seen
+    else
+      exit 3
+    fi
+  else
+    printf '{"type":"session","version":3,"id":"%s","cwd":"/workspace"}\n' "$session_id" > "$session_file"
+    printf '{"type":"message","content":"conversation-marker"}\n' >> "$session_file"
+  fi
+fi
+/bin/sleep 1
+exit 0
+EOP
+    chmod +x $out/bin/pi
+  '';
+in
+pkgs.testers.nixosTest {
+  name = "inner-loop-api-nspawn-resume";
+  nodes.machine = { ... }: {
+    imports = [ ../module.nix ];
+    services.inner-loop = {
+      enable = true;
+      inherit package;
+      runner = "nspawn";
+      piPath = "/bin/pi";
+      model = "test/model";
+      home = "/var/lib/inner-loop-test-home";
+      containerHelper = { enable = true; rootfs = testRootfs; };
+    };
+  };
+  testScript = ''
+    import json
+    import shlex
+    import time
+
+    machine.wait_for_unit("inner-loop-container-helper.socket")
+    machine.wait_for_unit("inner-loop.service")
+    machine.wait_for_open_port(8080)
+
+    def post(path, body):
+        return machine.succeed(
+            "${pkgs.curl}/bin/curl --fail-with-body -sS -X POST http://127.0.0.1:8080" + path + " "
+            "-H 'Content-Type: application/json' -H 'X-Inner-Loop-Client: nixos-test' "
+            "--data " + shlex.quote(body))
+
+    def task_state(task_id):
+        return machine.succeed(
+            "${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/v1/tasks/" + task_id
+            + " | ${pkgs.jq}/bin/jq -r .state").strip()
+
+    def wait_for_terminal(task_id):
+        state = ""
+        for _ in range(600):
+            state = task_state(task_id)
+            if state in ("succeeded", "failed", "cancelled"):
+                return state
+            time.sleep(0.1)
+        raise AssertionError("task did not reach a terminal state: " + state)
+
+    response = json.loads(post("/v1/tasks", '{"prompt":"first"}'))
+    task_id = response["task_id"]
+    assert wait_for_terminal(task_id) == "succeeded", task_state(task_id)
+
+    workspace = "/var/lib/inner-loop-helper/" + task_id + "/workspace"
+    session_file = "/var/lib/inner-loop-helper/" + task_id + "/sessions/session.jsonl"
+    machine.succeed("test -f " + shlex.quote(session_file))
+    machine.succeed("grep -q conversation-marker " + shlex.quote(session_file))
+    machine.succeed("test ! -e " + shlex.quote(workspace + "/.resume-marker-seen"))
+
+    response = json.loads(post("/v1/tasks/" + task_id + "/resume", "{}"))
+    assert response["task_id"] == task_id, response
+    assert response["state"] == "queued", response
+    assert wait_for_terminal(task_id) == "succeeded", task_state(task_id)
+    machine.succeed("test -f " + shlex.quote(workspace + "/.resume-marker-seen"))
+  '';
+}
