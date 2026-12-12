@@ -91,14 +91,14 @@ pkgs.testers.nixosTest {
         print("api journal: " + machine.succeed("journalctl -u inner-loop --no-pager -n 100"))
         print("helper journal: " + machine.succeed("journalctl -u inner-loop-container-helper --no-pager -n 100"))
         task_root = "/var/lib/inner-loop-helper/" + task_id
-        print("task tree: " + machine.succeed("find " + shlex.quote(task_root) + " -maxdepth 2 -printf '%M %u:%g %p\\n'"))
-        stderr_path = task_root + "/workspace/pi-stderr"
+        print("task tree: " + machine.succeed("find " + shlex.quote("/var/lib/inner-loop-helper") + " -maxdepth 3 -path *" + task_id + "* -printf '%M %u:%g %p\\n'"))
+        stderr_path = task_root + "/pi-stderr"
         if machine.execute("test -f " + shlex.quote(stderr_path))[0] == 0:
             print("pi stderr: " + machine.succeed("cat " + shlex.quote(stderr_path)))
     assert state == "succeeded", state
 
-    workspace = "/var/lib/inner-loop-helper/" + task_id + "/workspace"
-    session_file = "/var/lib/inner-loop-helper/" + task_id + "/sessions/session.jsonl"
+    workspace = "/var/lib/inner-loop-helper/" + task_id
+    session_file = "/var/lib/inner-loop-helper/sessions/" + task_id + "/session.jsonl"
     machine.succeed("test -f " + shlex.quote(session_file))
     machine.succeed("grep -q conversation-marker " + shlex.quote(session_file))
     machine.succeed("test ! -e " + shlex.quote(workspace + "/.resume-marker-seen"))
