@@ -309,6 +309,24 @@ spec = describe "HTTP API" $ do
         length (NE.toList (taskAttempts task)) `shouldBe` 2
         attemptStep (currentAttempt task) `shouldBe` Just "resume_launch"
 
+  it "preserves an in-flight nspawn resume through shutdown" $ withNspawnResumeShutdownApi $ \env started -> do
+    first <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse firstId <- decodeBody first
+    waitForTerminal env firstId `shouldReturn` "succeeded"
+    resumed <- newEmptyMVar
+    _ <- forkIO (void (try (postPath env ("/v1/tasks/" <> taskIdText firstId <> "/resume") (object [])) :: IO (Either IOException SResponse)) >> putMVar resumed ())
+    takeMVar started
+    shutdownApp env
+    stored <- readTVarIO (envStore env)
+    case getTask firstId stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        length (NE.toList (taskAttempts task)) `shouldBe` 2
+        attemptState (currentAttempt task) `shouldBe` Queued
+        attemptStep (currentAttempt task) `shouldBe` Just "resume_launch"
+    _ <- timeout 3000000 (takeMVar resumed)
+    pure ()
+
   it "rejects resume on a runner that does not support it" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
     StartTaskResponse tid <- decodeBody response
@@ -893,6 +911,32 @@ withNspawnResumeSlotApi action =
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
     action env starts readyPath slotWait
+
+withNspawnResumeShutdownApi :: (AppEnv -> MVar () -> IO a) -> IO a
+withNspawnResumeShutdownApi action =
+  withSystemTempDirectory "inner-loop-api-nspawn-shutdown" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+    createDirectoryIfMissing True workspace
+    writeFile piPath "#!/bin/sh\nexit 0\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    started <- newEmptyMVar
+    release <- newEmptyMVar
+    let target = RunnerTarget "container-1" (pure ExitSuccess) (ContainerProcess "container-1")
+        config =
+          (defaultRunnerConfig piPath workspace)
+            { runnerLogRoot = directory </> "logs"
+            , runnerMaxConcurrency = 1
+            , runnerStop = \_ _ -> pure ()
+            , runnerResumeSupported = True
+            , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
+            , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
+            , runnerResumeStart = Just (\_ _ _ -> putMVar started () >> takeMVar release >> pure (Right target))
+            }
+    runner <- newRunner config store
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    action env started
 
 withNspawnResumeClaimFailureApi :: (AppEnv -> IO a) -> IO a
 withNspawnResumeClaimFailureApi action =
