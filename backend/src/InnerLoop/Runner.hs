@@ -20,6 +20,7 @@ module InnerLoop.Runner
   , RunnerResumeStatus
   , RunnerResumeClaim
   , RunnerResumeStart
+  , helperResumeConfigured
   , Runner
   , runnerConfig
   , RunnerError (..)
@@ -92,6 +93,12 @@ type RunnerResumeStatus = TaskId -> IO (Either String (Maybe Integer))
 type RunnerResumeClaim = TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
 
 type RunnerResumeStart = TaskId -> AttemptId -> Integer -> IO (Either String RunnerTarget)
+
+helperResumeConfigured :: RunnerConfig -> Bool
+helperResumeConfigured config =
+  isJust (runnerResumeStatus config)
+    && isJust (runnerResumeClaim config)
+    && isJust (runnerResumeStart config)
 
 memoizeWait :: IO ExitCode -> IO (IO ExitCode)
 memoizeWait action = do
@@ -981,7 +988,7 @@ cancelAllTasks runner = do
     cancel task =
       let attempt = currentAttempt task
           unresolvedHelperResume =
-            isJust (runnerResumeStart (runnerConfig runner))
+            helperResumeConfigured (runnerConfig runner)
               && attemptState attempt == Queued
               && attemptStep attempt == Just resumeLaunchStep
        in if unresolvedHelperResume

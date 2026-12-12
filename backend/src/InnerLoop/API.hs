@@ -566,9 +566,11 @@ resumePrepared env tid aid client now = do
           live <- runnerHasLiveTask (envRunner env) tid
           if live
             then pure (Left (status409, "task_not_resumable", "task is not resumable"))
-            else case (runnerResumeStatus (runnerConfig (envRunner env)), runnerResumeClaim (runnerConfig (envRunner env)), runnerResumeStart (runnerConfig (envRunner env))) of
-              (Just status, Just claim, Just start) -> resumeNspawnPrepared env task tid aid client now status claim start
-              _ -> do
+            else if helperResumeConfigured (runnerConfig (envRunner env)) then
+              case (runnerResumeStatus (runnerConfig (envRunner env)), runnerResumeClaim (runnerConfig (envRunner env)), runnerResumeStart (runnerConfig (envRunner env))) of
+                (Just status, Just claim, Just start) -> resumeNspawnPrepared env task tid aid client now status claim start
+                _ -> pure (Left (status500, "internal_error", "internal server error"))
+            else do
                 let cwd = resumeWorkspace env task
                 workspaceExists <- doesDirectoryExist cwd
                 if not workspaceExists

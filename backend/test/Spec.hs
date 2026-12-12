@@ -3721,7 +3721,12 @@ runTests = hspec $ do
       withSystemTempDirectory "inner-loop-runner-shutdown-resume" $ \directory -> do
         let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
         store <- newTVarIO storeValue
-        let config = (testRunnerConfig directory "unused" 5) { runnerResumeStart = Just (\_ _ _ -> pure (Left "not_used")) }
+        let config =
+              (testRunnerConfig directory "unused" 5)
+                { runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
+                , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
+                , runnerResumeStart = Just (\_ _ _ -> pure (Left "not_used"))
+                }
         runner <- newRunner config store
         cancelAllTasks runner
         current <- readTVarIO store
@@ -3730,6 +3735,18 @@ runTests = hspec $ do
           Right task -> do
             attemptState (currentAttempt task) `shouldBe` Queued
             attemptStep (currentAttempt task) `shouldBe` Just resumeLaunchStep
+
+    it "cancels a local pending resume when helper hooks are partial" $
+      withSystemTempDirectory "inner-loop-runner-shutdown-partial" $ \directory -> do
+        let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
+            config = (testRunnerConfig directory "unused" 5) { runnerResumeStart = Just (\_ _ _ -> pure (Left "not_used")) }
+        store <- newTVarIO storeValue
+        runner <- newRunner config store
+        cancelAllTasks runner
+        current <- readTVarIO store
+        case getTask sampleTaskId current of
+          Left err -> expectationFailure (show err)
+          Right task -> attemptState (currentAttempt task) `shouldBe` Cancelled
 
     it "runs a fake Pi process to success" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
