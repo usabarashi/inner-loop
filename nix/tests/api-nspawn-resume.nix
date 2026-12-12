@@ -19,22 +19,18 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ -n "$session_dir" ] && [ -n "$session_id" ] || exit 2
-if [ -n "$session_dir" ] && [ -n "$session_id" ]; then
-  session_file="$session_dir/session.jsonl"
-  if [ -f "$session_file" ]; then
-    content=$(<"$session_file")
-    if [[ "$content" == *conversation-marker* && "$content" == *"\"id\":\"$session_id\""* ]]; then
-      if [[ "$prompt" != *"Continue the previous task"* ]]; then
-        exit 4
-      fi
-      : > .resume-marker-seen
-    else
-      exit 3
-    fi
-  else
-    printf '{"type":"session","version":3,"id":"%s","cwd":"/workspace"}\n' "$session_id" > "$session_file"
-    printf '{"type":"message","content":"conversation-marker"}\n' >> "$session_file"
-  fi
+session_file="$session_dir/session.jsonl"
+if [[ "$prompt" == *"Continue the previous task"* ]]; then
+  [ -f "$session_file" ] || exit 6
+  [ ! -e /tmp/inner-loop-container-marker ] || exit 5
+  content=$(<"$session_file")
+  [[ "$content" == *conversation-marker* && "$content" == *"\"id\":\"$session_id\""* ]] || exit 3
+  : > .resume-marker-seen
+else
+  [ ! -e "$session_file" ] || exit 7
+  printf '{"type":"session","version":3,"id":"%s","cwd":"/workspace"}\n' "$session_id" > "$session_file"
+  printf '{"type":"message","content":"conversation-marker"}\n' >> "$session_file"
+  : > /tmp/inner-loop-container-marker
 fi
 /bin/sleep 1
 exit 0
