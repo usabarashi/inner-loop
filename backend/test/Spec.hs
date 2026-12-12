@@ -28,10 +28,11 @@ import InnerLoop.Config
 import InnerLoop.Container
 import InnerLoop.Container.Helper
 import InnerLoop.Container.Nspawn
+import InnerLoop.Container.Runner (nspawnFenceResume)
 import InnerLoop.Container.Resume
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Container.Unit
-import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask, reconcileStartup, setJournalSyncFailure)
+import InnerLoop.Persistence (PendingResumeDisposition (..), closePersistence, loadPersistedStore, openPersistence, persistTask, reconcilePendingResumesWith, reconcileStartup, setJournalSyncFailure, withMetadata)
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
@@ -2998,6 +2999,92 @@ runTests = hspec $ do
            close connection
           )
           `finally` killThread serverThread
+
+  describe "startup resume reconciliation" $ do
+    it "fails a pending resume through the helper fence socket" $
+      withSystemTempDirectory "inner-loop-startup-fence" $ \directory -> do
+        let socketPath = directory </> "h"
+            databasePath = directory </> "state.db"
+        uid <- fromIntegral <$> getEffectiveUserID
+        let actions =
+              HelperActions
+                { helperStart = \_ -> pure (Right "container-1")
+                , helperWait = \_ -> pure (Right (0, Nothing))
+                , helperStop = \_ -> pure (Right ())
+                , helperDestroy = \_ -> pure (Right ())
+                , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
+                , helperStartResume = \_ _ _ -> pure (Left "not_ready")
+                , helperResumeStatus = \_ -> pure (Right Nothing)
+                , helperClaimGate = testClaimGate
+                , helperClaimStatus = \_ _ -> pure (Right Nothing)
+                , helperFenceResume = \_ _ -> pure (Right Nothing)
+                }
+            config =
+              HelperConfig
+                { helperSocketPath = socketPath
+                , helperAllowedUid = uid
+                , helperSocketOwner = Nothing
+                , helperRequireProtectedDirectory = False
+                , helperMaxConnections = 16
+                , helperRequestTimeoutMicros = 2000000
+                , helperListeningFd = Nothing
+                , helperActions = actions
+                }
+        serverThread <- forkIO (serveContainerHelper config)
+        waitForFile socketPath
+        opened <- openPersistence databasePath
+        persistence <- either (\err -> expectationFailure (show err) >> fail "unreachable") pure opened
+        let base = rightOrFail (insertTask sampleTask emptyStore)
+            dispatched = rightOrFail (applyTaskEvent t1 sampleTaskId Dispatch base)
+            ready = rightOrFail (applyTaskEvent t1 sampleTaskId AgentReady dispatched)
+            terminal = rightOrFail (applyTaskEvent t2 sampleTaskId Complete ready)
+        store <- newTVarIO terminal
+        let oldAttempt = attemptId (currentAttempt sampleTask)
+            resumedAttempt = rightOrFail (mkAttemptId "attempt-resume")
+        appended <-
+          withMetadata persistence store $ \current ->
+            (, sampleTaskId) <$> resumeTaskExpectedPending t2 sampleTaskId oldAttempt resumedAttempt current
+        appended `shouldBe` Right ()
+        outcomes <- reconcilePendingResumesWith persistence store (Just (nspawnFenceResume socketPath))
+        outcomes `shouldBe` Right [(sampleTaskId, PendingResumeFailed)]
+        after <- readTVarIO store
+        case getTask sampleTaskId after of
+          Left err -> expectationFailure (show err)
+          Right task -> do
+            attemptState (currentAttempt task) `shouldBe` Failed
+            attemptStep (currentAttempt task) `shouldBe` Nothing
+        closePersistence persistence
+        killThread serverThread
+
+    it "retains a pending resume when the helper socket is unreachable" $
+      withSystemTempDirectory "inner-loop-startup-resume" $ \directory -> do
+        let databasePath = directory </> "state.db"
+        opened <- openPersistence databasePath
+        persistence <- either (\err -> expectationFailure (show err) >> fail "unreachable") pure opened
+        let base = rightOrFail (insertTask sampleTask emptyStore)
+            dispatched = rightOrFail (applyTaskEvent t1 sampleTaskId Dispatch base)
+            ready = rightOrFail (applyTaskEvent t1 sampleTaskId AgentReady dispatched)
+            terminal = rightOrFail (applyTaskEvent t2 sampleTaskId Complete ready)
+        store <- newTVarIO terminal
+        let oldAttempt = attemptId (currentAttempt sampleTask)
+            resumedAttempt = rightOrFail (mkAttemptId "attempt-resume")
+        appended <-
+          withMetadata persistence store $ \current ->
+            (, sampleTaskId) <$> resumeTaskExpectedPending t2 sampleTaskId oldAttempt resumedAttempt current
+        appended `shouldBe` Right ()
+        outcomes <- reconcilePendingResumesWith persistence store (Just (nspawnFenceResume (directory </> "s")))
+        case outcomes of
+          Left err -> expectationFailure (show err)
+          Right values -> case values of
+            [(tid, PendingResumeUnconfirmed _)] -> tid `shouldBe` sampleTaskId
+            _ -> expectationFailure ("unexpected outcomes: " <> show values)
+        after <- readTVarIO store
+        case getTask sampleTaskId after of
+          Left err -> expectationFailure (show err)
+          Right task -> do
+            attemptState (currentAttempt task) `shouldBe` Queued
+            attemptStep (currentAttempt task) `shouldBe` Just resumeLaunchStep
+        closePersistence persistence
 
   describe "container helper socket protection" $ do
     it "refuses to replace a live helper socket" $

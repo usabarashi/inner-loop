@@ -12,6 +12,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import qualified Data.Text as T
+import InnerLoop.Container.Resume (ClaimPhase (..))
 import InnerLoop.Persistence
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
@@ -139,6 +140,57 @@ spec = describe "metadata persistence" $ do
       Right task -> do
         lengthAttempts task `shouldBe` 2
         attemptState (currentAttempt task) `shouldBe` Failed
+
+  it "fences and fails an unclaimed pending resume on restart" $ withDatabase $ \persistence -> do
+    store <- newTVarIO (rightOrFail (insertTask terminalTask emptyStore))
+    let oldAttempt = attemptId (currentAttempt terminalTask)
+        resumedAttempt = rightOrFail (mkAttemptId "attempt-resume")
+    appended <-
+      withMetadata persistence store $ \current ->
+        (, taskId terminalTask) <$> resumeTaskExpectedPending t2 (taskId terminalTask) oldAttempt resumedAttempt current
+    appended `shouldBe` Right ()
+    outcomes <- reconcilePendingResumesWith persistence store (Just (\_ _ -> pure (Right Nothing)))
+    outcomes `shouldBe` Right [(taskId terminalTask, PendingResumeFailed)]
+    after <- readTVarIO store
+    case getTask (taskId terminalTask) after of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        attemptState (currentAttempt task) `shouldBe` Failed
+        attemptStep (currentAttempt task) `shouldBe` Nothing
+
+  it "retains a claimed pending resume on restart" $ withDatabase $ \persistence -> do
+    store <- newTVarIO (rightOrFail (insertTask terminalTask emptyStore))
+    let oldAttempt = attemptId (currentAttempt terminalTask)
+        resumedAttempt = rightOrFail (mkAttemptId "attempt-resume")
+    appended <-
+      withMetadata persistence store $ \current ->
+        (, taskId terminalTask) <$> resumeTaskExpectedPending t2 (taskId terminalTask) oldAttempt resumedAttempt current
+    appended `shouldBe` Right ()
+    outcomes <- reconcilePendingResumesWith persistence store (Just (\_ _ -> pure (Right (Just Claimed))))
+    outcomes `shouldBe` Right [(taskId terminalTask, PendingResumeClaimed)]
+    after <- readTVarIO store
+    case getTask (taskId terminalTask) after of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        attemptState (currentAttempt task) `shouldBe` Queued
+        attemptStep (currentAttempt task) `shouldBe` Just resumeLaunchStep
+
+  it "retains a pending resume when fencing cannot be confirmed" $ withDatabase $ \persistence -> do
+    store <- newTVarIO (rightOrFail (insertTask terminalTask emptyStore))
+    let oldAttempt = attemptId (currentAttempt terminalTask)
+        resumedAttempt = rightOrFail (mkAttemptId "attempt-resume")
+    appended <-
+      withMetadata persistence store $ \current ->
+        (, taskId terminalTask) <$> resumeTaskExpectedPending t2 (taskId terminalTask) oldAttempt resumedAttempt current
+    appended `shouldBe` Right ()
+    outcomes <- reconcilePendingResumesWith persistence store (Just (\_ _ -> pure (Left "fence_failed")))
+    outcomes `shouldBe` Right [(taskId terminalTask, PendingResumeUnconfirmed "fence_failed")]
+    after <- readTVarIO store
+    case getTask (taskId terminalTask) after of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        attemptState (currentAttempt task) `shouldBe` Queued
+        attemptStep (currentAttempt task) `shouldBe` Just resumeLaunchStep
 
   it "preserves attempt history across a resume" $ withDatabase $ \persistence -> do
     let resumed = resumeOnce terminalTask

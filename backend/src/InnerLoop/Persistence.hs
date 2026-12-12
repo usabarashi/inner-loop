@@ -16,6 +16,8 @@ module InnerLoop.Persistence
   , recoverJournal
   , reconcileStartup
   , reconcilePendingResumes
+  , reconcilePendingResumesWith
+  , PendingResumeDisposition (..)
   , deletePersistedTask
   , setBeforePublishFailure
   , setAfterCommitFailure
@@ -40,6 +42,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (UTCTime, defaultTimeLocale, formatTime, getCurrentTime, parseTimeM)
+import InnerLoop.Container.Resume (ClaimPhase (..))
 import InnerLoop.StateMachine (TaskEvent (Fail, HostRestart))
 import InnerLoop.Store
 import InnerLoop.Types
@@ -848,12 +851,23 @@ reconcileStartup persistence storeVar = do
         Left err -> pure (Left (tid, err))
         Right () -> go now (tid : reconciled) rest
 
+data PendingResumeDisposition
+  = PendingResumeFailed
+  | PendingResumeClaimed
+  | PendingResumeStarted
+  | PendingResumeUnconfirmed String
+  deriving (Eq, Show)
+
 reconcilePendingResumes :: Persistence -> TVar Store -> IO (Either (TaskId, StoreError) [TaskId])
-reconcilePendingResumes persistence storeVar = do
+reconcilePendingResumes persistence storeVar =
+  fmap (fmap (map fst)) (reconcilePendingResumesWith persistence storeVar Nothing)
+
+reconcilePendingResumesWith :: Persistence -> TVar Store -> Maybe (TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))) -> IO (Either (TaskId, StoreError) [(TaskId, PendingResumeDisposition)])
+reconcilePendingResumesWith persistence storeVar fence = do
   now <- getCurrentTime
   tasks <- getTasks <$> readTVarIO storeVar
   let pending =
-        [ taskId task
+        [ (taskId task, attemptId (currentAttempt task))
         | task <- tasks
         , let attempt = currentAttempt task
         , attemptState attempt == Queued
@@ -862,11 +876,22 @@ reconcilePendingResumes persistence storeVar = do
   go now [] pending
   where
     go _ reconciled [] = pure (Right (reverse reconciled))
-    go now reconciled (tid : rest) = do
-      result <- withMetadata persistence storeVar $ \store -> (, tid) <$> applyTaskEvent now tid (Fail StartupError) store
-      case result of
-        Left err -> pure (Left (tid, err))
-        Right () -> go now (tid : reconciled) rest
+    go now reconciled ((tid, aid) : rest) = do
+      case fence of
+        Nothing -> failAttempt
+        Just observe -> do
+          fenced <- observe tid aid
+          case fenced of
+            Right Nothing -> failAttempt
+            Right (Just Claimed) -> go now ((tid, PendingResumeClaimed) : reconciled) rest
+            Right (Just Started) -> go now ((tid, PendingResumeStarted) : reconciled) rest
+            Left code -> go now ((tid, PendingResumeUnconfirmed code) : reconciled) rest
+      where
+        failAttempt = do
+          result <- withMetadata persistence storeVar $ \store -> (, tid) <$> applyTaskEvent now tid (Fail StartupError) store
+          case result of
+            Left err -> pure (Left (tid, err))
+            Right () -> go now ((tid, PendingResumeFailed) : reconciled) rest
 
 queuedStartupAttempts :: Store -> [(TaskId, AttemptId, TaskState)]
 queuedStartupAttempts store =

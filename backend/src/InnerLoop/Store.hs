@@ -182,12 +182,16 @@ applyTaskEvent now tid event store = do
       updateAttemptStateUnchecked now tid newState (eventReason event) cleared
 
 clearResumeMarker :: UTCTime -> TaskId -> TaskEvent -> Store -> Either StoreError Store
-clearResumeMarker now tid Dispatch store = do
-  task <- getTask tid store
-  if attemptStep (currentAttempt task) == Just resumeLaunchStep
-    then updateCurrentAttempt now tid (\attempt -> attempt {attemptStep = Nothing}) store
-    else Right store
-clearResumeMarker _ _ _ store = Right store
+clearResumeMarker now tid event store = case event of
+  Dispatch -> clear
+  Fail _ -> clear
+  _ -> Right store
+  where
+    clear = do
+      task <- getTask tid store
+      if attemptStep (currentAttempt task) == Just resumeLaunchStep
+        then updateCurrentAttempt now tid (\attempt -> attempt {attemptStep = Nothing}) store
+        else Right store
 
 applyTaskEventForAttempt :: UTCTime -> TaskId -> AttemptId -> TaskEvent -> Store -> Either StoreError Store
 applyTaskEventForAttempt now tid aid event store = do
