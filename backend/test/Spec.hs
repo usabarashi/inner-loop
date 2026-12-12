@@ -55,7 +55,7 @@ import System.Posix.User (getEffectiveUserID)
 import System.Process (ProcessHandle, StdStream (NoStream), callProcess, createProcess, getPid, getProcessExitCode, proc, std_err, std_out, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
-import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
+import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), accept, bind, close, connect, defaultProtocol, listen, socket)
 import qualified Network.Socket.ByteString as NSB
 import Test.Hspec
 
@@ -3056,6 +3056,21 @@ runTests = hspec $ do
         closePersistence persistence
         killThread serverThread
 
+    it "times out a fence when the helper accepts but does not respond" $
+      withSystemTempDirectory "inner-loop-startup-timeout" $ \directory -> do
+        let socketPath = directory </> "h"
+        listener <- socket AF_UNIX Stream defaultProtocol
+        bind listener (SockAddrUnix socketPath)
+        listen listener 1
+        serverThread <- forkIO $ do
+          (connection, _) <- accept listener
+          threadDelay 10000000
+          close connection
+        result <- nspawnFenceResume socketPath sampleTaskId sampleAttemptId
+        result `shouldBe` Left "fence_timeout"
+        killThread serverThread
+        close listener
+
     it "retains a pending resume when the helper socket is unreachable" $
       withSystemTempDirectory "inner-loop-startup-resume" $ \directory -> do
         let databasePath = directory </> "state.db"
@@ -3830,6 +3845,36 @@ runTests = hspec $ do
         store <- newTVarIO storeValue
         runner <- newRunner config store
         cancelAllTasks runner
+        current <- readTVarIO store
+        case getTask sampleTaskId current of
+          Left err -> expectationFailure (show err)
+          Right task -> attemptState (currentAttempt task) `shouldBe` Cancelled
+
+    it "rejects cancellation of an unresolved helper resume" $
+      withSystemTempDirectory "inner-loop-runner-cancel-helper-resume" $ \directory -> do
+        let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
+            config =
+              (testRunnerConfig directory "unused" 5)
+                { runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
+                , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
+                , runnerResumeStart = Just (\_ _ _ -> pure (Left "not_used"))
+                }
+        store <- newTVarIO storeValue
+        runner <- newRunner config store
+        cancelTask runner sampleTaskId `shouldReturn` Left (RunnerTaskNotCancellable sampleAttemptId Queued)
+        current <- readTVarIO store
+        case getTask sampleTaskId current of
+          Left err -> expectationFailure (show err)
+          Right task -> do
+            attemptState (currentAttempt task) `shouldBe` Queued
+            attemptStep (currentAttempt task) `shouldBe` Just resumeLaunchStep
+
+    it "still cancels a local queued resume" $
+      withSystemTempDirectory "inner-loop-runner-cancel-local-resume" $ \directory -> do
+        let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
+        store <- newTVarIO storeValue
+        runner <- newRunner (testRunnerConfig directory "unused" 5) store
+        cancelTask runner sampleTaskId `shouldReturn` Right ()
         current <- readTVarIO store
         case getTask sampleTaskId current of
           Left err -> expectationFailure (show err)

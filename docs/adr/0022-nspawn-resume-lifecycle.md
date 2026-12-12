@@ -248,9 +248,12 @@ same ordering: the fence result decides, not the lookup.
 
 A local runner has no helper fence source. Startup therefore retains a pending
 local resume as unconfirmed rather than failing it automatically; the warning
-requires an operator to cancel it. Fenced attempts continue to block workspace
-destroy until the retention cleanup path exists, and retained `Claimed` or
-`Started` attempts have no automatic reconciliation exit yet.
+requires an operator to cancel it. A retained helper resume is not cancellable
+as an ordinary queued task: cancellation is rejected until verified helper
+teardown exists, so the helper is never left running while the API reports the
+attempt cancelled. Fenced attempts continue to block workspace destroy until
+the retention cleanup path exists, and retained `Claimed` or `Started`
+attempts have no automatic reconciliation exit yet.
 
 An API crash after appending the attempt but before the helper reply follows
 the same fence-first path. If `FenceResume(A)` returns

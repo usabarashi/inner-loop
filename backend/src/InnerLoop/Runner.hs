@@ -433,7 +433,11 @@ cancelTask runner tid = do
   case attempt of
     Left err -> pure (Left err)
     Right current -> case attemptState current of
-      Queued -> cancelQueued runner tid (attemptId current)
+      Queued
+        | helperResumeConfigured (runnerConfig runner)
+        , attemptStep current == Just resumeLaunchStep ->
+            pure (Left (RunnerTaskNotCancellable (attemptId current) Queued))
+        | otherwise -> cancelQueued runner tid (attemptId current)
       Starting -> cancelLiveOrLocally runner tid (attemptId current)
       Running -> cancelLiveOrLocally runner tid (attemptId current)
       Cancelling -> cancelLiveOrLocally runner tid (attemptId current)
