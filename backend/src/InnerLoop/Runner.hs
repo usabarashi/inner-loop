@@ -92,7 +92,7 @@ type RunnerResumeStatus = TaskId -> IO (Either String (Maybe Integer))
 
 type RunnerResumeClaim = TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
 
-type RunnerResumeStart = TaskId -> AttemptId -> Integer -> IO (Either String RunnerTarget)
+type RunnerResumeStart = TaskId -> AttemptId -> Integer -> Text -> IO (Either String RunnerTarget)
 
 helperResumeConfigured :: RunnerConfig -> Bool
 helperResumeConfigured config =
@@ -151,6 +151,7 @@ data RunnerError
   | RunnerCancelConflict AttemptId TaskState
   | RunnerStoreFailure StoreError
   | RunnerSpawnFailure TaskId String
+  | RunnerAdoptionStopped String
   deriving stock (Eq, Show)
 
 runnerErrorText :: RunnerError -> Text
@@ -164,6 +165,7 @@ runnerErrorText err = case err of
   RunnerCancelConflict _ state -> "task is not cancellable: " <> stateToText state
   RunnerStoreFailure storeError -> storeErrorText storeError
   RunnerSpawnFailure tid message -> "cannot spawn " <> taskIdText tid <> ": " <> T.pack message
+  RunnerAdoptionStopped message -> "adoption failed after teardown: " <> T.pack message
 
 defaultPiModel :: String
 defaultPiModel = "opencode-go/deepseek-v4.1-flash"
@@ -403,11 +405,15 @@ adoptTaskReserved runner tid aid cwd spec target = mask $ \restore -> do
         pure $ case streams of
           Left err -> Left (show err)
           Right (outHandle, errHandle) -> Right (Just outHandle, Just errHandle, target)
-  result <- launchTaskWithSpawnReserved runner spawn (Just target) tid aid cwd spec
-    `onException` stopTarget
+  result <- try (launchTaskWithSpawnReserved runner spawn (Just target) tid aid cwd spec) :: IO (Either SomeException (Either RunnerError ()))
   case result of
-    Left err -> stopTarget >> pure (Left err)
-    Right () -> pure (Right ())
+    Left exception -> do
+      stopped <- try stopTarget :: IO (Either SomeException ())
+      case stopped of
+        Right () -> pure (Left (RunnerAdoptionStopped (show exception)))
+        Left _ -> throwIO exception
+    Right (Left err) -> stopTarget >> pure (Left err)
+    Right (Right ()) -> pure (Right ())
 
 acquireRunnerSlot :: Runner -> IO ()
 acquireRunnerSlot runner = mask $ \_ -> do

@@ -87,12 +87,12 @@ withStartupServer fenceResult action =
     release <- newEmptyMVar
     let actions =
           HelperActions
-            { helperStart = \_ -> pure (Left "unexpected_start")
+            { helperStart = \_ _ -> pure (Left "unexpected_start")
             , helperWait = \_ -> pure (Left "unexpected_wait")
             , helperStop = \_ -> pure (Left "unexpected_stop")
             , helperDestroy = \_ -> pure (Left "unexpected_destroy")
             , helperClaimResume = \_ _ _ -> pure (Left "unexpected_claim")
-            , helperStartResume = \_ _ _ -> modifyIORef' started (+ 1) >> pure (Left "unexpected_resume_start")
+            , helperStartResume = \_ _ _ _ -> modifyIORef' started (+ 1) >> pure (Left "unexpected_resume_start")
             , helperResumeStatus = \_ -> pure (Right Nothing)
             , helperFenceResume = \_ _ -> putMVar entered () >> takeMVar release >> pure fenceResult
             , helperClaimGate = gate

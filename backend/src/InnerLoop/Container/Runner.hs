@@ -15,14 +15,14 @@ import InnerLoop.Container
 import InnerLoop.Container.Client (sendContainerRequest)
 import InnerLoop.Container.Resume (ClaimPhase (..))
 import InnerLoop.Runner (RunnerResumeClaim, RunnerResumeStart, RunnerResumeStatus, RunnerSpawn, RunnerStop, RunnerTarget (..), RunnerTargetBackend (..))
-import InnerLoop.Types (AttemptId, TaskId, mkTaskId, taskIdText)
+import InnerLoop.Types (AttemptId, TaskId, TaskSpec (taskPrompt), mkTaskId, taskIdText)
 import System.Exit (ExitCode (..))
 import System.IO (IOMode (ReadMode), openFile)
 import System.Timeout (timeout)
 
 nspawnSpawn :: FilePath -> RunnerSpawn
-nspawnSpawn socket tid _workspace _spec = do
-  response <- sendContainerRequest socket (StartContainer tid)
+nspawnSpawn socket tid _workspace spec = do
+  response <- sendContainerRequest socket (StartContainer tid (taskPrompt spec))
   case response of
     Left err -> pure (Left err)
     Right (ContainerStarted containerId) -> do
@@ -67,8 +67,8 @@ fenceTimeoutMicros :: Int
 fenceTimeoutMicros = 5000000
 
 nspawnStartResume :: FilePath -> RunnerResumeStart
-nspawnStartResume socket tid aid expected = do
-  response <- sendContainerRequest socket (StartResume tid aid expected)
+nspawnStartResume socket tid aid expected prompt = do
+  response <- sendContainerRequest socket (StartResume tid aid expected prompt)
   pure $ case response of
     Right ContainerResumeStarted ->
       Right (RunnerTarget (T.unpack (taskIdText tid)) (waitFor socket tid) (ContainerProcess (T.unpack (taskIdText tid))))
