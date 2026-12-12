@@ -3717,6 +3717,19 @@ runTests = hspec $ do
         timeout 3000000 (takeMVar next) `shouldReturn` Just ()
         releaseRunnerSlot runner
 
+    it "preserves a pending resume attempt across shutdown" $
+      withSystemTempDirectory "inner-loop-runner-shutdown-resume" $ \directory -> do
+        let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
+        store <- newTVarIO storeValue
+        runner <- newRunner (testRunnerConfig directory "unused" 5) store
+        cancelAllTasks runner
+        current <- readTVarIO store
+        case getTask sampleTaskId current of
+          Left err -> expectationFailure (show err)
+          Right task -> do
+            attemptState (currentAttempt task) `shouldBe` Queued
+            attemptStep (currentAttempt task) `shouldBe` Just resumeLaunchStep
+
     it "runs a fake Pi process to success" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines

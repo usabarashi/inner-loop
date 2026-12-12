@@ -964,7 +964,13 @@ runnerHasLiveTask runner tid = atomically $ Map.member tid <$> readTVar (runnerC
 cancelAllTasks :: Runner -> IO ()
 cancelAllTasks runner = do
   tasks <- readTVarIO (runnerStore runner)
-  mapM_ (\task -> cancelTask runner (taskId task)) (getTasks tasks)
+  mapM_ cancel (getTasks tasks)
+  where
+    cancel task =
+      let attempt = currentAttempt task
+       in if attemptState attempt == Queued && attemptStep attempt == Just resumeLaunchStep
+            then pure ()
+            else void (cancelTask runner (taskId task))
 
 cleanup :: Runner -> TaskId -> IO ()
 cleanup runner tid =
