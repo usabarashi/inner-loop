@@ -90,7 +90,9 @@ pkgs.testers.nixosTest {
         print("task logs: " + machine.succeed("${pkgs.curl}/bin/curl -fsS 'http://127.0.0.1:8080/v1/tasks/" + task_id + "/logs?limit=100'"))
         print("api journal: " + machine.succeed("journalctl -u inner-loop --no-pager -n 100"))
         print("helper journal: " + machine.succeed("journalctl -u inner-loop-container-helper --no-pager -n 100"))
-        stderr_path = "/var/lib/inner-loop-helper/" + task_id + "/workspace/pi-stderr"
+        task_root = "/var/lib/inner-loop-helper/" + task_id
+        print("task tree: " + machine.succeed("find " + shlex.quote(task_root) + " -maxdepth 2 -printf '%M %u:%g %p\\n'"))
+        stderr_path = task_root + "/workspace/pi-stderr"
         if machine.execute("test -f " + shlex.quote(stderr_path))[0] == 0:
             print("pi stderr: " + machine.succeed("cat " + shlex.quote(stderr_path)))
     assert state == "succeeded", state
