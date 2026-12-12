@@ -23,7 +23,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
-import GHC.Conc (ThreadStatus (..), threadStatus)
+import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
 import InnerLoop.Config
 import InnerLoop.Container
 import InnerLoop.Container.Helper
@@ -3688,19 +3688,30 @@ runTests = hspec $ do
         store <- newTaskStore
         calls <- newIORef (0 :: Int)
         entered <- newEmptyMVar
+        nextEntered <- newEmptyMVar
         let hook = do
               n <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
               when (n == 2) (putMVar entered ())
+              when (n == 3) (putMVar nextEntered ())
             config = (testRunnerConfig directory "unused" 5) { runnerMaxConcurrency = 1, runnerSlotWaitHook = Just hook }
         runner <- newRunner config store
         acquireRunnerSlot runner
+        let waitBlocked thread = do
+              status <- threadStatus thread
+              case status of
+                ThreadBlocked BlockedOnMVar -> pure ()
+                _ -> threadDelay 10000 >> waitBlocked thread
         waiter <- newEmptyMVar
-        waiterThread <- forkIO (acquireRunnerSlot runner >> putMVar waiter ())
-        takeMVar entered
+        waiterDone <- newEmptyMVar
+        waiterThread <- forkFinally (acquireRunnerSlot runner >> putMVar waiter ()) (\_ -> putMVar waiterDone ())
+        timeout 3000000 (takeMVar entered) `shouldReturn` Just ()
+        timeout 3000000 (waitBlocked waiterThread) `shouldReturn` Just ()
         killThread waiterThread
+        timeout 3000000 (takeMVar waiterDone) `shouldReturn` Just ()
         next <- newEmptyMVar
-        _ <- forkIO (acquireRunnerSlot runner >> putMVar next ())
-        threadDelay 200000
+        nextThread <- forkIO (acquireRunnerSlot runner >> putMVar next ())
+        timeout 3000000 (takeMVar nextEntered) `shouldReturn` Just ()
+        timeout 3000000 (waitBlocked nextThread) `shouldReturn` Just ()
         tryReadMVar next `shouldReturn` Nothing
         releaseRunnerSlot runner
         timeout 3000000 (takeMVar next) `shouldReturn` Just ()
