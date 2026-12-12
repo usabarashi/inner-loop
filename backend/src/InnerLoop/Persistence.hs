@@ -15,7 +15,6 @@ module InnerLoop.Persistence
   , discardPersistedTask
   , recoverJournal
   , reconcileStartup
-  , reconcilePendingResumes
   , reconcilePendingResumesWith
   , PendingResumeDisposition (..)
   , deletePersistedTask
@@ -714,13 +713,29 @@ data MetadataJournalMode = MetadataRecovery | MetadataPendingInsert
   deriving stock (Eq)
 
 withMetadata :: Persistence -> TVar Store -> (Store -> Either StoreError (Store, TaskId)) -> IO (Either StoreError ())
-withMetadata = withMetadataJournal MetadataRecovery
+withMetadata persistence storeVar transition =
+  fmap (fmap (const ())) (withMetadataMaybe persistence storeVar (\store -> fmap (\(next, tid) -> Just (next, tid, ())) (transition store)))
 
 withMetadataPendingInsert :: Persistence -> TVar Store -> (Store -> Either StoreError (Store, TaskId)) -> IO (Either StoreError ())
 withMetadataPendingInsert = withMetadataJournal MetadataPendingInsert
 
+withMetadataResult :: Persistence -> TVar Store -> (Store -> Either StoreError (Store, TaskId, a)) -> IO (Either StoreError a)
+withMetadataResult persistence storeVar transition = do
+  result <- withMetadataMaybe persistence storeVar (\store -> fmap Just (transition store))
+  pure $ case result of
+    Left err -> Left err
+    Right (Just value) -> Right value
+    Right Nothing -> Left (StorePersistenceError "metadata transition unexpectedly skipped")
+
+withMetadataMaybe :: Persistence -> TVar Store -> (Store -> Either StoreError (Maybe (Store, TaskId, a))) -> IO (Either StoreError (Maybe a))
+withMetadataMaybe = withMetadataJournalMaybe MetadataRecovery
+
 withMetadataJournal :: MetadataJournalMode -> Persistence -> TVar Store -> (Store -> Either StoreError (Store, TaskId)) -> IO (Either StoreError ())
 withMetadataJournal mode persistence storeVar transition =
+  fmap (fmap (const ())) (withMetadataJournalMaybe mode persistence storeVar (\store -> fmap (\(next, tid) -> Just (next, tid, ())) (transition store)))
+
+withMetadataJournalMaybe :: MetadataJournalMode -> Persistence -> TVar Store -> (Store -> Either StoreError (Maybe (Store, TaskId, a))) -> IO (Either StoreError (Maybe a))
+withMetadataJournalMaybe mode persistence storeVar transition =
   withMVar (persistenceLock persistence) $ \_ -> mask $ \restore -> do
     broken <- readTVarIO (persistenceBroken persistence)
     if broken
@@ -729,7 +744,8 @@ withMetadataJournal mode persistence storeVar transition =
         current <- readTVarIO storeVar
         case transition current of
           Left err -> pure (Left err)
-          Right (next, tid) ->
+          Right Nothing -> pure (Right Nothing)
+          Right (Just (next, tid, value)) ->
             case getTask tid next of
               Left err -> pure (Left err)
               Right task ->
@@ -778,12 +794,12 @@ withMetadataJournal mode persistence storeVar transition =
                             case reconciled of
                               Just True -> do
                                 removeOnSuccess
-                                pure (Right ())
+                                pure (Right (Just value))
                               _ -> pure (Left (StorePersistenceError (persistenceErrorText err)))
                           Right () -> do
                             atomically $ modifyTVar' storeVar (publishTask task)
                             removeOnSuccess
-                            pure (Right ())
+                            pure (Right (Just value))
 
 confirmPendingInsert :: Persistence -> TaskId -> IO ()
 confirmPendingInsert persistence tid =
@@ -853,14 +869,11 @@ reconcileStartup persistence storeVar = do
 
 data PendingResumeDisposition
   = PendingResumeFailed
+  | PendingResumeSuperseded
   | PendingResumeClaimed
   | PendingResumeStarted
   | PendingResumeUnconfirmed String
   deriving (Eq, Show)
-
-reconcilePendingResumes :: Persistence -> TVar Store -> IO (Either (TaskId, StoreError) [TaskId])
-reconcilePendingResumes persistence storeVar =
-  fmap (fmap (map fst)) (reconcilePendingResumesWith persistence storeVar Nothing)
 
 reconcilePendingResumesWith :: Persistence -> TVar Store -> Maybe (TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))) -> IO (Either (TaskId, StoreError) [(TaskId, PendingResumeDisposition)])
 reconcilePendingResumesWith persistence storeVar fence = do
@@ -878,7 +891,7 @@ reconcilePendingResumesWith persistence storeVar fence = do
     go _ reconciled [] = pure (Right (reverse reconciled))
     go now reconciled ((tid, aid) : rest) = do
       case fence of
-        Nothing -> failAttempt
+        Nothing -> go now ((tid, PendingResumeUnconfirmed "helper_unavailable") : reconciled) rest
         Just observe -> do
           fenced <- observe tid aid
           case fenced of
@@ -888,10 +901,20 @@ reconcilePendingResumesWith persistence storeVar fence = do
             Left code -> go now ((tid, PendingResumeUnconfirmed code) : reconciled) rest
       where
         failAttempt = do
-          result <- withMetadata persistence storeVar $ \store -> (, tid) <$> applyTaskEvent now tid (Fail StartupError) store
+          result <- withMetadataMaybe persistence storeVar $ \store -> do
+            task <- getTask tid store
+            let current = currentAttempt task
+            if attemptId current == aid
+              && attemptState current == Queued
+              && attemptStep current == Just resumeLaunchStep
+              then do
+                next <- applyTaskEvent now tid (Fail StartupError) store
+                pure (Just (next, tid, PendingResumeFailed))
+              else pure Nothing
           case result of
             Left err -> pure (Left (tid, err))
-            Right () -> go now ((tid, PendingResumeFailed) : reconciled) rest
+            Right Nothing -> go now ((tid, PendingResumeSuperseded) : reconciled) rest
+            Right (Just disposition) -> go now ((tid, disposition) : reconciled) rest
 
 queuedStartupAttempts :: Store -> [(TaskId, AttemptId, TaskState)]
 queuedStartupAttempts store =

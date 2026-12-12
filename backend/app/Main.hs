@@ -68,6 +68,8 @@ main = do
             case disposition of
               PendingResumeFailed ->
                 hPutStrLn stderr ("warning: failed fenced pending resume task " <> T.unpack (taskIdText tid) <> " after restart")
+              PendingResumeSuperseded ->
+                hPutStrLn stderr ("warning: skipped superseded pending resume task " <> T.unpack (taskIdText tid))
               PendingResumeClaimed ->
                 hPutStrLn stderr ("warning: retained claimed pending resume task " <> T.unpack (taskIdText tid) <> " for manual reconciliation")
               PendingResumeStarted ->
