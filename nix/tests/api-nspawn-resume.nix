@@ -83,7 +83,13 @@ pkgs.testers.nixosTest {
 
     response = json.loads(post("/v1/tasks", '{"prompt":"first"}'))
     task_id = response["task_id"]
-    assert wait_for_terminal(task_id) == "succeeded", task_state(task_id)
+    state = wait_for_terminal(task_id)
+    if state != "succeeded":
+        print("task detail: " + machine.succeed("${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/v1/tasks/" + task_id))
+        print("task logs: " + machine.succeed("${pkgs.curl}/bin/curl -fsS 'http://127.0.0.1:8080/v1/tasks/" + task_id + "/logs?limit=100'"))
+        print("api journal: " + machine.succeed("journalctl -u inner-loop --no-pager -n 100"))
+        print("helper journal: " + machine.succeed("journalctl -u inner-loop-container-helper --no-pager -n 100"))
+    assert state == "succeeded", state
 
     workspace = "/var/lib/inner-loop-helper/" + task_id + "/workspace"
     session_file = "/var/lib/inner-loop-helper/" + task_id + "/sessions/session.jsonl"
