@@ -3683,6 +3683,29 @@ runTests = hspec $ do
         timeout 3000000 waitForStop `shouldReturn` Just ()
         readIORef stops `shouldReturn` 1
 
+    it "does not release an unacquired slot when a waiter is cancelled" $
+      withSystemTempDirectory "inner-loop-runner-slot" $ \directory -> do
+        store <- newTaskStore
+        calls <- newIORef (0 :: Int)
+        entered <- newEmptyMVar
+        let hook = do
+              n <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
+              when (n == 2) (putMVar entered ())
+            config = (testRunnerConfig directory "unused" 5) { runnerMaxConcurrency = 1, runnerSlotWaitHook = Just hook }
+        runner <- newRunner config store
+        acquireRunnerSlot runner
+        waiter <- newEmptyMVar
+        waiterThread <- forkIO (acquireRunnerSlot runner >> putMVar waiter ())
+        takeMVar entered
+        killThread waiterThread
+        next <- newEmptyMVar
+        _ <- forkIO (acquireRunnerSlot runner >> putMVar next ())
+        threadDelay 200000
+        tryReadMVar next `shouldReturn` Nothing
+        releaseRunnerSlot runner
+        timeout 3000000 (takeMVar next) `shouldReturn` Just ()
+        releaseRunnerSlot runner
+
     it "runs a fake Pi process to success" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
