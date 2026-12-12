@@ -32,7 +32,7 @@ import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
-import Control.Exception (IOException, finally, mask, onException, try)
+import Control.Exception (IOException, SomeException, finally, mask, onException, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -652,12 +652,13 @@ resumeNspawnPrepared env task tid aid client now status claim start = mask $ \re
                           cleanup >> pure (Left (status, message, "resume start rejected"))
                       | otherwise -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
                     Right target -> do
-                      adopted <- adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = resumePromptText }) target `onException` releaseSlot
+                      adopted <- try (adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = resumePromptText }) target) :: IO (Either SomeException (Either RunnerError ()))
                       case adopted of
-                        Right () -> do
+                        Left _ -> pure (Left (status409, "resume_launch_unknown", "resume adoption outcome is unknown"))
+                        Right (Right ()) -> do
                           writeIORef slotOwned False
                           pure (Right (ResumeTaskResponse tid aid Queued))
-                        Left _ -> do
+                        Right (Left _) -> do
                           cleanup
                           pure (Left (status500, "internal_error", "internal server error"))
 
