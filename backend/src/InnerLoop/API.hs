@@ -645,7 +645,7 @@ resumeNspawnPrepared env task tid aid client now status claim start = mask $ \re
                           cleanup >> pure (Left (status409, T.pack code, "resume start rejected"))
                       | otherwise -> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
                     Right target -> do
-                      adopted <- restore (adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = resumePromptText }) target) `onException` cleanup
+                      adopted <- adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = resumePromptText }) target `onException` cleanup
                       case adopted of
                         Right () -> do
                           writeIORef slotOwned False

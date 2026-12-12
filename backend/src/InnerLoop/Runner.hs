@@ -403,9 +403,9 @@ adoptTaskReserved runner tid aid cwd spec target = mask $ \restore -> do
     Right () -> pure (Right ())
 
 acquireRunnerSlot :: Runner -> IO ()
-acquireRunnerSlot runner = do
+acquireRunnerSlot runner = mask $ \restore -> do
   maybe (pure ()) id (runnerSlotWaitHook (runnerConfig runner))
-  waitQSem (runnerSlots runner)
+  restore (waitQSem (runnerSlots runner)) `onException` signalQSem (runnerSlots runner)
 
 releaseRunnerSlot :: Runner -> IO ()
 releaseRunnerSlot = signalQSem . runnerSlots

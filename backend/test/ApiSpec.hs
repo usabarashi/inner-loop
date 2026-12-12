@@ -270,11 +270,15 @@ spec = describe "HTTP API" $ do
     waitForFile readyPath
     resumed <- newEmptyMVar
     _ <- forkIO (postPath env ("/v1/tasks/" <> taskIdText firstId <> "/resume") (object []) >>= putMVar resumed)
-    takeMVar slotWait
-    readIORef starts `shouldReturn` 0
+    waited <- timeout 3000000 (takeMVar slotWait)
+    case waited of
+      Nothing -> expectationFailure "resume did not reach slot acquisition"
+      Just () -> readIORef starts `shouldReturn` 0
     _ <- postPath env ("/v1/tasks/" <> taskIdText secondId <> "/cancel") (object [])
-    response <- takeMVar resumed
-    simpleStatus response `shouldBe` accepted202
+    completed <- timeout 3000000 (takeMVar resumed)
+    case completed of
+      Nothing -> expectationFailure "resume did not complete after releasing the blocker"
+      Just response -> simpleStatus response `shouldBe` accepted202
     readIORef starts `shouldReturn` 1
     waitForTerminal env firstId `shouldReturn` "succeeded"
 
