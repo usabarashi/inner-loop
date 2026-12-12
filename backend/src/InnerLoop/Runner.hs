@@ -470,11 +470,23 @@ dispatchWithRetry runner now tid aid = go
         Left (RunnerStoreFailure (StorePersistenceError _)) -> threadDelay 1000000 >> go
         Left _ -> pure False
 
+dispatchWithRetryBounded :: Int -> Runner -> UTCTime -> TaskId -> AttemptId -> IO Bool
+dispatchWithRetryBounded remaining runner now tid aid
+  | remaining <= 0 = pure False
+  | otherwise = do
+      result <- applyEvent runner now tid aid Dispatch
+      case result of
+        Right () -> pure True
+        Left (RunnerStoreFailure (StorePersistenceError _)) -> threadDelay 1000000 >> dispatchWithRetryBounded (remaining - 1) runner now tid aid
+        Left _ -> pure False
+
 runStarted :: Runner -> RunnerSpawn -> Maybe RunnerTarget -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
 runStarted runner spawn prestarted tid aid cwd spec cancelVar = do
   let stopPrestarted = maybe (pure ()) (\target -> runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target) prestarted
   now <- getCurrentTime
-  dispatched <- dispatchWithRetry runner now tid aid
+  dispatched <- case prestarted of
+    Just _ -> dispatchWithRetryBounded 3 runner now tid aid
+    Nothing -> dispatchWithRetry runner now tid aid
   if dispatched then do
       revalidated <- validateWorkingDirectory (runnerConfig runner) cwd
       case revalidated of
@@ -968,7 +980,11 @@ cancelAllTasks runner = do
   where
     cancel task =
       let attempt = currentAttempt task
-       in if attemptState attempt == Queued && attemptStep attempt == Just resumeLaunchStep
+          unresolvedHelperResume =
+            isJust (runnerResumeStart (runnerConfig runner))
+              && attemptState attempt == Queued
+              && attemptStep attempt == Just resumeLaunchStep
+       in if unresolvedHelperResume
             then pure ()
             else void (cancelTask runner (taskId task))
 

@@ -3721,7 +3721,8 @@ runTests = hspec $ do
       withSystemTempDirectory "inner-loop-runner-shutdown-resume" $ \directory -> do
         let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
         store <- newTVarIO storeValue
-        runner <- newRunner (testRunnerConfig directory "unused" 5) store
+        let config = (testRunnerConfig directory "unused" 5) { runnerResumeStart = Just (\_ _ _ -> pure (Left "not_used")) }
+        runner <- newRunner config store
         cancelAllTasks runner
         current <- readTVarIO store
         case getTask sampleTaskId current of
