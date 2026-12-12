@@ -6,7 +6,8 @@ let
     rm -f $out/bin/pi
     cat > $out/bin/pi <<'EOP'
 #!${pkgs.bash}/bin/bash
-set -eu
+exec 2> /workspace/pi-stderr
+set -eux
 session_dir=""
 session_id=""
 prompt=""
@@ -89,6 +90,9 @@ pkgs.testers.nixosTest {
         print("task logs: " + machine.succeed("${pkgs.curl}/bin/curl -fsS 'http://127.0.0.1:8080/v1/tasks/" + task_id + "/logs?limit=100'"))
         print("api journal: " + machine.succeed("journalctl -u inner-loop --no-pager -n 100"))
         print("helper journal: " + machine.succeed("journalctl -u inner-loop-container-helper --no-pager -n 100"))
+        stderr_path = "/var/lib/inner-loop-helper/" + task_id + "/workspace/pi-stderr"
+        if machine.execute("test -f " + shlex.quote(stderr_path))[0] == 0:
+            print("pi stderr: " + machine.succeed("cat " + shlex.quote(stderr_path)))
     assert state == "succeeded", state
 
     workspace = "/var/lib/inner-loop-helper/" + task_id + "/workspace"
