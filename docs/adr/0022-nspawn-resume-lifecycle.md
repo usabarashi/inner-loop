@@ -11,11 +11,10 @@
 > require exactly one matching retained session, a claimed resume can start the
 > next generation, and the helper exposes the stopped generation for admission.
 > The API admission path and fence-first startup reconciliation are implemented,
-> but helper resume remains disabled in the server until the startup path is
-> exercised end to end through Main and the helper socket. A pending resume
-> whose fence wins is failed; a claimed or started pending resume is retained
-> for manual reconciliation, and an unconfirmed fence is retained without
-> retry. Retention TTL cleanup is not implemented.
+> and helper resume is enabled after an end-to-end server startup test. A pending
+> resume whose fence wins is failed; a claimed or started pending resume is
+> retained for manual reconciliation, and an unconfirmed fence is retained
+> without retry. Retention TTL cleanup is not implemented.
 
 ## Context
 
@@ -261,10 +260,10 @@ the same fence-first path. If `FenceResume(A)` returns
 `Claimed` or `Started`, the API reconciles that phase without relaunching.
 The API must not dispatch the attempt or issue a second resume request.
 
-The nspawn endpoint remains disabled until this ordering is exercised end to
-end through the server startup path. Automatic resume after an API or host
-restart remains disabled: reconciliation never reissues a resume start, and
-retains any pending attempt whose fence cannot be confirmed.
+The nspawn endpoint is enabled after this ordering is exercised end to end
+through the server startup path. Automatic resume after an API or host restart
+remains disabled: reconciliation never reissues a resume start, and retains any
+pending attempt whose fence cannot be confirmed.
 
 ### 5. Cleanup
 
@@ -354,8 +353,8 @@ The retention default, TTL, and the operator-facing cleanup surface remain open.
   unverifiable stop remains unavailable until cleanup is verified.
 - Pending resumes require a helper-side fence before the API can fail them,
   because a negative lookup does not exclude a delayed request.
-- The helper protocol has claim and fence admission primitives, and fence-first
-  startup reconciliation is implemented; the endpoint remains gated on an
+- The helper protocol has claim and fence admission primitives, fence-first
+  startup reconciliation is implemented, and the endpoint is enabled after an
   end-to-end startup test.
 - A fenced attempt or a pending stop has no automatic removal path in this
   slice; reclamation waits for the retention and operator cleanup surface.
