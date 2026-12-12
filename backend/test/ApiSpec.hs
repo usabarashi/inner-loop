@@ -252,6 +252,7 @@ spec = describe "HTTP API" $ do
     secondArgs `shouldSatisfy` isInfixOf expectedSession
     secondArgs `shouldSatisfy` isInfixOf "Continue the previous task from where it stopped."
     doesFileExist (sessionRoot </> T.unpack (taskIdText tid) </> "session.jsonl") `shouldReturn` True
+    doesFileExist (envWorkspaceRoot env </> ".session-marker-seen") `shouldReturn` True
 
   it "resumes an nspawn task through helper hooks" $ withNspawnResumeApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
@@ -1036,6 +1037,7 @@ withResumeApi action =
       , "while [ \"$#\" -gt 0 ]; do"
       , "  case \"$1\" in"
       , "    --session-dir) session=\"$2\"; shift 2 ;;"
+      , "    --session) session=$(dirname \"$2\"); session_id=$(basename \"$session\"); shift 2 ;;"
       , "    --session-id) session_id=\"$2\"; shift 2 ;;"
       , "    *) shift ;;"
       , "  esac"
@@ -1043,7 +1045,11 @@ withResumeApi action =
       , "if [ -n \"$session\" ]; then"
       , "  mkdir -p \"$session\""
       , "  cwd=$(pwd -P)"
+      , "  if [ -f \"$session/session.jsonl\" ] && grep -q conversation-marker \"$session/session.jsonl\"; then"
+      , "    touch \"$cwd/.session-marker-seen\""
+      , "  fi"
       , "  printf '{\"type\":\"session\",\"version\":3,\"id\":\"%s\",\"cwd\":\"%s\"}\\n' \"$session_id\" \"$cwd\" > \"$session/session.jsonl\""
+      , "  printf '{\"type\":\"message\",\"content\":\"conversation-marker\"}\\n' >> \"$session/session.jsonl\""
       , "fi"
       , "case \"$all_args\" in"
       , "  *Continue*) touch .resume-ready; while [ ! -f " <> releasePath <> " ]; do sleep 0.05; done ;;"
