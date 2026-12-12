@@ -294,6 +294,21 @@ spec = describe "HTTP API" $ do
     StartTaskResponse secondId <- decodeBody second
     timeout 3000000 (waitForTerminal env secondId) `shouldReturn` Just "succeeded"
 
+  it "preserves a pending attempt when the resume claim reply is lost" $ withNspawnResumeClaimFailureApi $ \env -> do
+    first <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse firstId <- decodeBody first
+    waitForTerminal env firstId `shouldReturn` "succeeded"
+    resumed <- postPath env ("/v1/tasks/" <> taskIdText firstId <> "/resume") (object [])
+    simpleStatus resumed `shouldBe` conflict409
+    errorBody <- decodeBody resumed
+    errorCode errorBody `shouldBe` "resume_claim_unknown"
+    stored <- readTVarIO (envStore env)
+    case getTask firstId stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        length (NE.toList (taskAttempts task)) `shouldBe` 2
+        attemptStep (currentAttempt task) `shouldBe` Just "resume_launch"
+
   it "rejects resume on a runner that does not support it" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
     StartTaskResponse tid <- decodeBody response
@@ -878,6 +893,28 @@ withNspawnResumeSlotApi action =
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
     action env starts readyPath slotWait
+
+withNspawnResumeClaimFailureApi :: (AppEnv -> IO a) -> IO a
+withNspawnResumeClaimFailureApi action =
+  withSystemTempDirectory "inner-loop-api-nspawn-claim-failure" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+    createDirectoryIfMissing True workspace
+    writeFile piPath "#!/bin/sh\nexit 0\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    let config =
+          (defaultRunnerConfig piPath workspace)
+            { runnerLogRoot = directory </> "logs"
+            , runnerMaxConcurrency = 1
+            , runnerResumeSupported = True
+            , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
+            , runnerResumeClaim = Just (\_ _ _ -> pure (Left "transport closed"))
+            , runnerResumeStart = Just (\_ _ _ -> pure (Left "unexpected start"))
+            }
+    runner <- newRunner config store
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    action env
 
 withNspawnResumeStartFailureApi :: (AppEnv -> IO a) -> IO a
 withNspawnResumeStartFailureApi action =

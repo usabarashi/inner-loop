@@ -10,8 +10,9 @@
 > retain a per-task Pi session directory selected by session ID, resume claims
 > require exactly one matching retained session, a claimed resume can start the
 > next generation, and the helper exposes the stopped generation for admission.
-> nspawn resume remains disabled at the API, and retention TTL cleanup is not
-> implemented.
+> The API admission path is implemented, but helper resume remains disabled in
+> the server until startup reconciliation fences pending claims and checks the
+> started generation; retention TTL cleanup is not implemented.
 
 ## Context
 
@@ -180,10 +181,13 @@ for reconciliation; until that reconciliation proves the attempt stopped, the
 slot count no longer represents the possible running container.
 
 An asynchronous interruption during start is treated as an unknown launch when
-the container may already exist; reconciliation must use the durable marker and
-generation evidence rather than the API request outcome. Slot acquisition can
-also block an HTTP resume request indefinitely while earlier work occupies the
-slot, so adapter timeouts must account for slot waiting separately.
+the container may already exist; it releases the slot but preserves the pending
+attempt and launch marker, and reconciliation must use generation evidence
+rather than the API request outcome. A claim whose reply is lost is likewise
+unknown: the attempt stays pending instead of being failed while the helper may
+hold a durable claim. Slot acquisition can also block an HTTP resume request
+indefinitely while earlier work occupies the slot, so adapter timeouts must
+account for slot waiting separately.
 
 The proposed admission order is:
 
