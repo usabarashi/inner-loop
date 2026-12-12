@@ -20,6 +20,7 @@ module InnerLoop.Runner
   , RunnerResumeStatus
   , RunnerResumeClaim
   , RunnerResumeStart
+  , helperResumeConfigured
   , Runner
   , runnerConfig
   , RunnerError (..)
@@ -28,6 +29,9 @@ module InnerLoop.Runner
   , newRunnerWithPersistence
   , launchTask
   , adoptTask
+  , adoptTaskReserved
+  , acquireRunnerSlot
+  , releaseRunnerSlot
   , cancelTask
   , cancelAllTasks
   , runnerTasks
@@ -90,6 +94,12 @@ type RunnerResumeClaim = TaskId -> AttemptId -> Integer -> IO (Either String Cla
 
 type RunnerResumeStart = TaskId -> AttemptId -> Integer -> IO (Either String RunnerTarget)
 
+helperResumeConfigured :: RunnerConfig -> Bool
+helperResumeConfigured config =
+  isJust (runnerResumeStatus config)
+    && isJust (runnerResumeClaim config)
+    && isJust (runnerResumeStart config)
+
 memoizeWait :: IO ExitCode -> IO (IO ExitCode)
 memoizeWait action = do
   cached <- newMVar Nothing
@@ -113,6 +123,7 @@ data RunnerConfig = RunnerConfig
   , runnerResumeStatus :: Maybe RunnerResumeStatus
   , runnerResumeClaim :: Maybe RunnerResumeClaim
   , runnerResumeStart :: Maybe RunnerResumeStart
+  , runnerSlotWaitHook :: Maybe (IO ())
   }
 
 data Runner = Runner
@@ -224,6 +235,7 @@ defaultRunnerConfig executable workspaceRoot =
     , runnerResumeStatus = Nothing
     , runnerResumeClaim = Nothing
     , runnerResumeStart = Nothing
+    , runnerSlotWaitHook = Nothing
     }
 
 localSpawn :: FilePath -> (TaskSpec -> [String]) -> RunnerSpawn
@@ -306,7 +318,13 @@ launchTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Eithe
 launchTask runner = launchTaskWithSpawn runner (runnerSpawn (runnerConfig runner)) Nothing
 
 launchTaskWithSpawn :: Runner -> RunnerSpawn -> Maybe RunnerTarget -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
-launchTaskWithSpawn runner spawn prestarted tid aid cwd spec = mask $ \restore -> do
+launchTaskWithSpawn = launchTaskWithSpawnMode False
+
+launchTaskWithSpawnReserved :: Runner -> RunnerSpawn -> Maybe RunnerTarget -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
+launchTaskWithSpawnReserved = launchTaskWithSpawnMode True
+
+launchTaskWithSpawnMode :: Bool -> Runner -> RunnerSpawn -> Maybe RunnerTarget -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
+launchTaskWithSpawnMode reserved runner spawn prestarted tid aid cwd spec = mask $ \restore -> do
   attempt <- readAttempt runner tid
   case attempt of
     Left err -> pure (Left err)
@@ -343,9 +361,12 @@ launchTaskWithSpawn runner spawn prestarted tid aid cwd spec = mask $ \restore -
                   case registration of
                     Left err -> pure (Left err)
                     Right () -> do
+                      let runWorker =
+                            if reserved
+                              then runAdopted runner spawn prestarted tid aid canonicalCwd spec cancelVar
+                              else runQueued runner spawn prestarted tid aid canonicalCwd spec cancelVar
                       forked <- try (forkIOWithUnmask $ \unmask ->
-                        (unmask (runQueued runner spawn prestarted tid aid canonicalCwd spec cancelVar)
-                          `finally` cleanup runner tid)) :: IO (Either SomeException ThreadId)
+                        (unmask runWorker `finally` cleanup runner tid)) :: IO (Either SomeException ThreadId)
                       case forked of
                         Left exception -> do
                           atomically $ modifyTVar' (runnerCancels runner) (Map.delete tid)
@@ -369,6 +390,42 @@ adoptTask runner tid aid cwd spec target = mask $ \restore -> do
   case result of
     Left err -> stopTarget >> pure (Left err)
     Right () -> pure (Right ())
+
+adoptTaskReserved :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> RunnerTarget -> IO (Either RunnerError ())
+adoptTaskReserved runner tid aid cwd spec target = mask $ \restore -> do
+  let stopTarget = runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
+      openStreams =
+        bracketOnError (openFile "/dev/null" ReadMode) hClose $ \outHandle ->
+          bracketOnError (openFile "/dev/null" ReadMode) hClose $ \errHandle ->
+            pure (outHandle, errHandle)
+      spawn _ _ _ = do
+        streams <- try openStreams :: IO (Either IOException (Handle, Handle))
+        pure $ case streams of
+          Left err -> Left (show err)
+          Right (outHandle, errHandle) -> Right (Just outHandle, Just errHandle, target)
+  result <- launchTaskWithSpawnReserved runner spawn (Just target) tid aid cwd spec
+    `onException` stopTarget
+  case result of
+    Left err -> stopTarget >> pure (Left err)
+    Right () -> pure (Right ())
+
+acquireRunnerSlot :: Runner -> IO ()
+acquireRunnerSlot runner = mask $ \_ -> do
+  maybe (pure ()) id (runnerSlotWaitHook (runnerConfig runner))
+  waitQSem (runnerSlots runner)
+
+releaseRunnerSlot :: Runner -> IO ()
+releaseRunnerSlot = signalQSem . runnerSlots
+
+runAdopted :: Runner -> RunnerSpawn -> Maybe RunnerTarget -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
+runAdopted runner spawn prestarted tid aid cwd spec cancelVar = do
+  attempt <- readAttempt runner tid
+  case attempt of
+    Right current
+      | attemptId current == aid && attemptState current == Queued ->
+          runStarted runner spawn prestarted tid aid cwd spec cancelVar `finally` releaseRunnerSlot runner
+    _ -> (maybe (pure ()) (\target -> runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target) prestarted)
+      `finally` releaseRunnerSlot runner
 
 cancelTask :: Runner -> TaskId -> IO (Either RunnerError ())
 cancelTask runner tid = do
@@ -420,11 +477,23 @@ dispatchWithRetry runner now tid aid = go
         Left (RunnerStoreFailure (StorePersistenceError _)) -> threadDelay 1000000 >> go
         Left _ -> pure False
 
+dispatchWithRetryBounded :: Int -> Runner -> UTCTime -> TaskId -> AttemptId -> IO Bool
+dispatchWithRetryBounded remaining runner now tid aid
+  | remaining <= 0 = pure False
+  | otherwise = do
+      result <- applyEvent runner now tid aid Dispatch
+      case result of
+        Right () -> pure True
+        Left (RunnerStoreFailure (StorePersistenceError _)) -> threadDelay 1000000 >> dispatchWithRetryBounded (remaining - 1) runner now tid aid
+        Left _ -> pure False
+
 runStarted :: Runner -> RunnerSpawn -> Maybe RunnerTarget -> TaskId -> AttemptId -> FilePath -> TaskSpec -> TMVar () -> IO ()
 runStarted runner spawn prestarted tid aid cwd spec cancelVar = do
   let stopPrestarted = maybe (pure ()) (\target -> runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target) prestarted
   now <- getCurrentTime
-  dispatched <- dispatchWithRetry runner now tid aid
+  dispatched <- case prestarted of
+    Just _ -> dispatchWithRetryBounded 3 runner now tid aid
+    Nothing -> dispatchWithRetry runner now tid aid
   if dispatched then do
       revalidated <- validateWorkingDirectory (runnerConfig runner) cwd
       case revalidated of
@@ -538,7 +607,7 @@ runStarted runner spawn prestarted tid aid cwd spec cancelVar = do
               restore runSpawned `onException` cleanupSpawned
             Right (outHandle, errHandle, target) -> do
               mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [outHandle, errHandle]
-              runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target
+              maybe (runnerStop (runnerConfig runner) (runnerTermGraceSeconds (runnerConfig runner)) target) (const stopPrestarted) prestarted
               void (runnerTargetWait target)
               failureTime <- getCurrentTime
               void $ appendLog runner tid failureTime RunnerStream "runner spawn failed: missing process handles"
@@ -914,7 +983,17 @@ runnerHasLiveTask runner tid = atomically $ Map.member tid <$> readTVar (runnerC
 cancelAllTasks :: Runner -> IO ()
 cancelAllTasks runner = do
   tasks <- readTVarIO (runnerStore runner)
-  mapM_ (\task -> cancelTask runner (taskId task)) (getTasks tasks)
+  mapM_ cancel (getTasks tasks)
+  where
+    cancel task =
+      let attempt = currentAttempt task
+          unresolvedHelperResume =
+            helperResumeConfigured (runnerConfig runner)
+              && attemptState attempt == Queued
+              && attemptStep attempt == Just resumeLaunchStep
+       in if unresolvedHelperResume
+            then pure ()
+            else void (cancelTask runner (taskId task))
 
 cleanup :: Runner -> TaskId -> IO ()
 cleanup runner tid =

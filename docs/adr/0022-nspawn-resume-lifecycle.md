@@ -10,8 +10,9 @@
 > retain a per-task Pi session directory selected by session ID, resume claims
 > require exactly one matching retained session, a claimed resume can start the
 > next generation, and the helper exposes the stopped generation for admission.
-> nspawn resume remains disabled at the API, and retention TTL cleanup is not
-> implemented.
+> The API admission path is implemented, but helper resume remains disabled in
+> the server until startup reconciliation fences pending claims and checks the
+> started generation; retention TTL cleanup is not implemented.
 
 ## Context
 
@@ -169,6 +170,27 @@ environment; the cause is unexplained.
 The API keeps the existing terminal-state and client checks. For nspawn it must
 delegate the final preflight and launch claim to the helper rather than reusing
 the local runner's host-path workspace and session checks.
+
+The API reserves a runner concurrency slot before asking the helper for
+status, claim, or start. Adoption transfers that slot to the worker, which
+releases it when the task finishes or is discarded, so an adopted container is
+not running outside `max_concurrency`. This reservation is strict for
+acknowledged starts. If the start outcome is unknown, the API releases the slot
+and returns a launch-unknown conflict while retaining the durable launch marker
+for reconciliation; until that reconciliation proves the attempt stopped, the
+slot count no longer represents the possible running container.
+
+An asynchronous interruption during start is treated as an unknown launch when
+the container may already exist; it releases the slot but preserves the pending
+attempt and launch marker, and reconciliation must use generation evidence
+rather than the API request outcome. Shutdown preserves only unresolved helper
+admissions; registered local queued resumes are still cancelled. For an adopted
+target, dispatch retries are bounded and teardown errors are not treated as
+confirmed. A claim whose reply is lost is likewise
+unknown: the attempt stays pending instead of being failed while the helper may
+hold a durable claim. Slot acquisition can also block an HTTP resume request
+indefinitely while earlier work occupies the slot, so adapter timeouts must
+account for slot waiting separately.
 
 The proposed admission order is:
 

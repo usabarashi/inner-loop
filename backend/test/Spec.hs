@@ -23,7 +23,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
-import GHC.Conc (ThreadStatus (..), threadStatus)
+import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
 import InnerLoop.Config
 import InnerLoop.Container
 import InnerLoop.Container.Helper
@@ -3683,6 +3683,71 @@ runTests = hspec $ do
         timeout 3000000 waitForStop `shouldReturn` Just ()
         readIORef stops `shouldReturn` 1
 
+    it "does not release an unacquired slot when a waiter is cancelled" $
+      withSystemTempDirectory "inner-loop-runner-slot" $ \directory -> do
+        store <- newTaskStore
+        calls <- newIORef (0 :: Int)
+        entered <- newEmptyMVar
+        nextEntered <- newEmptyMVar
+        let hook = do
+              n <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
+              when (n == 2) (putMVar entered ())
+              when (n == 3) (putMVar nextEntered ())
+            config = (testRunnerConfig directory "unused" 5) { runnerMaxConcurrency = 1, runnerSlotWaitHook = Just hook }
+        runner <- newRunner config store
+        acquireRunnerSlot runner
+        let waitBlocked thread = do
+              status <- threadStatus thread
+              case status of
+                ThreadBlocked BlockedOnMVar -> pure ()
+                _ -> threadDelay 10000 >> waitBlocked thread
+        waiter <- newEmptyMVar
+        waiterDone <- newEmptyMVar
+        waiterThread <- forkFinally (acquireRunnerSlot runner >> putMVar waiter ()) (\_ -> putMVar waiterDone ())
+        timeout 3000000 (takeMVar entered) `shouldReturn` Just ()
+        timeout 3000000 (waitBlocked waiterThread) `shouldReturn` Just ()
+        killThread waiterThread
+        timeout 3000000 (takeMVar waiterDone) `shouldReturn` Just ()
+        next <- newEmptyMVar
+        nextThread <- forkIO (acquireRunnerSlot runner >> putMVar next ())
+        timeout 3000000 (takeMVar nextEntered) `shouldReturn` Just ()
+        timeout 3000000 (waitBlocked nextThread) `shouldReturn` Just ()
+        tryReadMVar next `shouldReturn` Nothing
+        releaseRunnerSlot runner
+        timeout 3000000 (takeMVar next) `shouldReturn` Just ()
+        releaseRunnerSlot runner
+
+    it "preserves a pending resume attempt across shutdown" $
+      withSystemTempDirectory "inner-loop-runner-shutdown-resume" $ \directory -> do
+        let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
+        store <- newTVarIO storeValue
+        let config =
+              (testRunnerConfig directory "unused" 5)
+                { runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
+                , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
+                , runnerResumeStart = Just (\_ _ _ -> pure (Left "not_used"))
+                }
+        runner <- newRunner config store
+        cancelAllTasks runner
+        current <- readTVarIO store
+        case getTask sampleTaskId current of
+          Left err -> expectationFailure (show err)
+          Right task -> do
+            attemptState (currentAttempt task) `shouldBe` Queued
+            attemptStep (currentAttempt task) `shouldBe` Just resumeLaunchStep
+
+    it "cancels a local pending resume when helper hooks are partial" $
+      withSystemTempDirectory "inner-loop-runner-shutdown-partial" $ \directory -> do
+        let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
+            config = (testRunnerConfig directory "unused" 5) { runnerResumeStart = Just (\_ _ _ -> pure (Left "not_used")) }
+        store <- newTVarIO storeValue
+        runner <- newRunner config store
+        cancelAllTasks runner
+        current <- readTVarIO store
+        case getTask sampleTaskId current of
+          Left err -> expectationFailure (show err)
+          Right task -> attemptState (currentAttempt task) `shouldBe` Cancelled
+
     it "runs a fake Pi process to success" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
@@ -4238,6 +4303,7 @@ testRunnerConfig directory executable timeoutSeconds =
     , runnerResumeStatus = Nothing
     , runnerResumeClaim = Nothing
     , runnerResumeStart = Nothing
+    , runnerSlotWaitHook = Nothing
     }
 
 newTaskStore :: IO (TVar Store)

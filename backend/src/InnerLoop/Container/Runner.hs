@@ -64,8 +64,12 @@ nspawnStop socket _ target = do
   case mkTaskId (T.pack (runnerTargetId target)) of
     Left err -> ioError (userError (show err))
     Right tid -> do
-      _ <- sendContainerRequest socket (StopContainer tid)
-      pure ()
+      response <- sendContainerRequest socket (StopContainer tid)
+      case response of
+        Right ContainerStopped -> pure ()
+        Right (ContainerFailed code) -> ioError (userError code)
+        Left err -> ioError (userError err)
+        _ -> ioError (userError "unexpected stop response")
 
 waitFor :: FilePath -> TaskId -> IO ExitCode
 waitFor socket tid = go
