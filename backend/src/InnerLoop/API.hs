@@ -631,19 +631,24 @@ resumeNspawnPrepared env task tid aid client now status claim start = mask $ \re
           writeIORef slotOwned True
           generation <- restore (status tid) `onException` cleanup
           case generation of
-            Left code -> cleanup >> pure (Left (status409, T.pack code, "resume status unavailable"))
+            Left code -> do
+              let (status, message) = helperError code
+              cleanup >> pure (Left (status, message, "resume status unavailable"))
             Right Nothing -> cleanup >> pure (Left (status409, "resume_not_stopped", "task has no verified stopped generation"))
             Right (Just expected) -> do
               claimed <- restore (claim tid aid expected) `onException` cleanup
               case claimed of
-                Left code -> cleanup >> pure (Left (status409, T.pack code, "resume claim rejected"))
+                Left code -> do
+                  let (status, message) = helperError code
+                  cleanup >> pure (Left (status, message, "resume claim rejected"))
                 Right _ -> do
                   started <- restore (start tid aid expected) `onException` cleanup
                   case started of
                     Left code
-                      | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] ->
-                          cleanup >> pure (Left (status409, T.pack code, "resume start rejected"))
-                      | otherwise -> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
+                      | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] -> do
+                          let (status, message) = helperError code
+                          cleanup >> pure (Left (status, message, "resume start rejected"))
+                      | otherwise -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
                     Right target -> do
                       adopted <- adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = resumePromptText }) target `onException` cleanup
                       case adopted of
@@ -651,9 +656,15 @@ resumeNspawnPrepared env task tid aid client now status claim start = mask $ \re
                           writeIORef slotOwned False
                           pure (Right (ResumeTaskResponse tid aid Queued))
                         Left _ -> do
-                          runnerStop (runnerConfig (envRunner env)) 0 target
                           cleanup
                           pure (Left (status500, "internal_error", "internal server error"))
+
+helperError :: String -> (Status, Text)
+helperError code
+  | not (null code) && length code <= 64 && all valid code = (status409, T.pack code)
+  | otherwise = (status500, "internal_error")
+  where
+    valid c = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 
 resumeSpec :: Task -> FilePath -> TaskSpec
 resumeSpec task sessionFile = (taskSpec task) { taskPrompt = resumePromptText, taskSessionFile = Just sessionFile }

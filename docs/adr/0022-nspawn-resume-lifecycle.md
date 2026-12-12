@@ -179,6 +179,12 @@ and returns a launch-unknown conflict while retaining the durable launch marker
 for reconciliation; until that reconciliation proves the attempt stopped, the
 slot count no longer represents the possible running container.
 
+An asynchronous interruption during start is treated as an unknown launch when
+the container may already exist; reconciliation must use the durable marker and
+generation evidence rather than the API request outcome. Slot acquisition can
+also block an HTTP resume request indefinitely while earlier work occupies the
+slot, so adapter timeouts must account for slot waiting separately.
+
 The proposed admission order is:
 
 1. The API atomically verifies the expected current attempt and the absence of
