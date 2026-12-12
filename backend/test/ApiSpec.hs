@@ -3,7 +3,7 @@
 module Main (main) where
 
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
-import Data.IORef (atomicModifyIORef', newIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Monad (void, when)
 import Control.Exception (IOException, bracket, finally, try)
@@ -26,6 +26,7 @@ import System.Posix.Types (CPid)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API
+import InnerLoop.Container.Resume (ClaimPhase (..))
 import InnerLoop.Persistence (loadPersistedStore, openPersistence)
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner
@@ -251,6 +252,31 @@ spec = describe "HTTP API" $ do
     secondArgs `shouldSatisfy` isInfixOf expectedSession
     secondArgs `shouldSatisfy` isInfixOf "Continue the previous task from where it stopped."
     doesFileExist (sessionRoot </> T.unpack (taskIdText tid) </> "session.jsonl") `shouldReturn` True
+
+  it "resumes an nspawn task through helper hooks" $ withNspawnResumeApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    resumed <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+    simpleStatus resumed `shouldBe` accepted202
+    waitForTerminal env tid `shouldReturn` "succeeded"
+
+  it "reserves a runner slot before starting an nspawn resume" $ withNspawnResumeSlotApi $ \env starts readyPath slotWait -> do
+    first <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse firstId <- decodeBody first
+    waitForTerminal env firstId `shouldReturn` "succeeded"
+    second <- startTask env (object ["prompt" .= ("block" :: Text)])
+    StartTaskResponse secondId <- decodeBody second
+    waitForFile readyPath
+    resumed <- newEmptyMVar
+    _ <- forkIO (postPath env ("/v1/tasks/" <> taskIdText firstId <> "/resume") (object []) >>= putMVar resumed)
+    takeMVar slotWait
+    readIORef starts `shouldReturn` 0
+    _ <- postPath env ("/v1/tasks/" <> taskIdText secondId <> "/cancel") (object [])
+    response <- takeMVar resumed
+    simpleStatus response `shouldBe` accepted202
+    readIORef starts `shouldReturn` 1
+    waitForTerminal env firstId `shouldReturn` "succeeded"
 
   it "rejects resume on a runner that does not support it" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
@@ -798,6 +824,66 @@ withApiAtLogRoot action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    action env
+
+withNspawnResumeSlotApi :: (AppEnv -> IORef Int -> FilePath -> MVar () -> IO a) -> IO a
+withNspawnResumeSlotApi action =
+  withSystemTempDirectory "inner-loop-api-nspawn-slot" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+        readyPath = directory </> "ready"
+    createDirectoryIfMissing True workspace
+    writeFile piPath $ unlines
+      [ "#!/bin/sh"
+      , "case \"$*\" in"
+      , "  *block*) touch " <> readyPath <> "; while :; do sleep 1; done ;;"
+      , "esac"
+      , "exit 0"
+      ]
+    setFileMode piPath 0o755
+    starts <- newIORef (0 :: Int)
+    slotWait <- newEmptyMVar
+    store <- newTVarIO emptyStore
+    let target = RunnerTarget "container-1" (pure ExitSuccess) (ContainerProcess "container-1")
+        config =
+          (defaultRunnerConfig piPath workspace)
+            { runnerLogRoot = directory </> "logs"
+            , runnerMaxConcurrency = 1
+            , runnerStop = \grace target -> case runnerTargetBackend target of
+                ContainerProcess _ -> pure ()
+                LocalProcess _ _ -> localStop grace target
+            , runnerResumeSupported = True
+            , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
+            , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
+            , runnerResumeStart = Just (\_ _ _ -> modifyIORef' starts (+ 1) >> pure (Right target))
+            , runnerSlotWaitHook = Just (putMVar slotWait ())
+            }
+    runner <- newRunner config store
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    action env starts readyPath slotWait
+
+withNspawnResumeApi :: (AppEnv -> IO a) -> IO a
+withNspawnResumeApi action =
+  withSystemTempDirectory "inner-loop-api-nspawn-resume" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+    createDirectoryIfMissing True workspace
+    writeFile piPath "#!/bin/sh\nexit 0\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    let target = RunnerTarget "container-1" (pure ExitSuccess) (ContainerProcess "container-1")
+        config =
+          (defaultRunnerConfig piPath workspace)
+            { runnerLogRoot = directory </> "logs"
+            , runnerMaxConcurrency = 1
+            , runnerStop = \_ _ -> pure ()
+            , runnerResumeSupported = True
+            , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
+            , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
+            , runnerResumeStart = Just (\_ _ _ -> pure (Right target))
+            }
+    runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
     action env
 

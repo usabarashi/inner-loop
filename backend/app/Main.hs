@@ -4,7 +4,7 @@ module Main (main) where
 import Control.Concurrent.STM (TVar, newTVarIO, readTVarIO)
 import Control.Monad (forM_, void)
 import qualified Data.ByteString as BS
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -83,7 +83,7 @@ main = do
           , runnerDefaultTimeoutSeconds = timeoutSeconds
           , runnerLogRoot = logRoot
           , runnerSessionRoot = if localRunner then Just sessionRoot else Nothing
-          , runnerResumeSupported = localRunner
+          , runnerResumeSupported = localRunner || isJust helperSocket
           , runnerResumeStatus = nspawnResumeStatus <$> helperSocket
           , runnerResumeClaim = nspawnClaimResume <$> helperSocket
           , runnerResumeStart = nspawnStartResume <$> helperSocket

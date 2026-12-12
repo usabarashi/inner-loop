@@ -170,6 +170,15 @@ The API keeps the existing terminal-state and client checks. For nspawn it must
 delegate the final preflight and launch claim to the helper rather than reusing
 the local runner's host-path workspace and session checks.
 
+The API reserves a runner concurrency slot before asking the helper for
+status, claim, or start. Adoption transfers that slot to the worker, which
+releases it when the task finishes or is discarded, so an adopted container is
+not running outside `max_concurrency`. This reservation is strict for
+acknowledged starts. If the start outcome is unknown, the API releases the slot
+and returns a launch-unknown conflict while retaining the durable launch marker
+for reconciliation; until that reconciliation proves the attempt stopped, the
+slot count no longer represents the possible running container.
+
 The proposed admission order is:
 
 1. The API atomically verifies the expected current attempt and the absence of

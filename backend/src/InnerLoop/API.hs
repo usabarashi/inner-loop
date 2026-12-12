@@ -44,6 +44,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import InnerLoop.Container.Resume (ClaimPhase)
 import InnerLoop.Persistence
 import InnerLoop.PiSession
 import InnerLoop.Repository
@@ -565,42 +566,94 @@ resumePrepared env tid aid client now = do
           live <- runnerHasLiveTask (envRunner env) tid
           if live
             then pure (Left (status409, "task_not_resumable", "task is not resumable"))
-            else do
-              let cwd = resumeWorkspace env task
-              workspaceExists <- doesDirectoryExist cwd
-              if not workspaceExists
-                then pure (Left (status409, "resume_workspace_missing", "task workspace is missing"))
-                else do
-                  sessionFile <- resumeSessionFile env tid cwd
-                  case sessionFile of
-                    Nothing -> pure (Left (status409, "resume_session_missing", "task session is missing"))
-                    Just selectedSession -> mask $ \restore -> do
-                      owned <- newIORef False
-                      let cleanup = do
-                            isOwned <- readIORef owned
-                            unless isOwned (failResumedAttemptBestEffort env tid aid)
-                      appended <- restore (applyResumeTransition env now tid (attemptId current) aid) `onException` cleanup
-                      case appended of
-                        Left (StoreResumeNotTerminal _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
-                        Left (StoreResumeNotCurrent _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
-                        Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
-                        Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+            else case (runnerResumeStatus (runnerConfig (envRunner env)), runnerResumeClaim (runnerConfig (envRunner env)), runnerResumeStart (runnerConfig (envRunner env))) of
+              (Just status, Just claim, Just start) -> resumeNspawnPrepared env task tid aid client now status claim start
+              _ -> do
+                let cwd = resumeWorkspace env task
+                workspaceExists <- doesDirectoryExist cwd
+                if not workspaceExists
+                  then pure (Left (status409, "resume_workspace_missing", "task workspace is missing"))
+                  else do
+                    sessionFile <- resumeSessionFile env tid cwd
+                    case sessionFile of
+                      Nothing -> pure (Left (status409, "resume_session_missing", "task session is missing"))
+                      Just selectedSession -> mask $ \restore -> do
+                        owned <- newIORef False
+                        let cleanup = do
+                              isOwned <- readIORef owned
+                              unless isOwned (failResumedAttemptBestEffort env tid aid)
+                        appended <- restore (applyResumeTransition env now tid (attemptId current) aid) `onException` cleanup
+                        case appended of
+                          Left (StoreResumeNotTerminal _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
+                          Left (StoreResumeNotCurrent _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
+                          Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
+                          Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+                          Right () -> do
+                            logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
+                            case logged of
+                              Left _ -> do
+                                cleanup
+                                pure (Left (status500, "internal_error", "internal server error"))
+                              Right () -> do
+                                restore (envBeforeLaunch env tid) `onException` cleanup
+                                launched <- launchTask (envRunner env) tid aid cwd (resumeSpec task selectedSession) `onException` cleanup
+                                case launched of
+                                  Right () -> do
+                                    writeIORef owned True
+                                    pure (Right (ResumeTaskResponse tid aid Queued))
+                                  Left _ -> do
+                                    cleanup
+                                    pure (Left (status500, "internal_error", "internal server error"))
+
+resumeNspawnPrepared :: AppEnv -> Task -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> (TaskId -> IO (Either String (Maybe Integer))) -> (TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)) -> (TaskId -> AttemptId -> Integer -> IO (Either String RunnerTarget)) -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumeNspawnPrepared env task tid aid client now status claim start = mask $ \restore -> do
+  slotOwned <- newIORef False
+  let releaseSlot = do
+        owned <- readIORef slotOwned
+        when owned $ do
+          writeIORef slotOwned False
+          releaseRunnerSlot (envRunner env)
+      cleanup = releaseSlot >> failResumedAttemptBestEffort env tid aid
+      current = currentAttempt task
+  appended <- restore (applyResumeTransition env now tid (attemptId current) aid) `onException` cleanup
+  case appended of
+    Left (StoreResumeNotTerminal _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
+    Left (StoreResumeNotCurrent _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
+    Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
+    Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+    Right () -> do
+      logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
+      case logged of
+        Left _ -> cleanup >> pure (Left (status500, "internal_error", "internal server error"))
+        Right () -> do
+          restore (envBeforeLaunch env tid) `onException` cleanup
+          restore (acquireRunnerSlot (envRunner env)) `onException` cleanup
+          writeIORef slotOwned True
+          generation <- restore (status tid) `onException` cleanup
+          case generation of
+            Left code -> cleanup >> pure (Left (status409, T.pack code, "resume status unavailable"))
+            Right Nothing -> cleanup >> pure (Left (status409, "resume_not_stopped", "task has no verified stopped generation"))
+            Right (Just expected) -> do
+              claimed <- restore (claim tid aid expected) `onException` cleanup
+              case claimed of
+                Left code -> cleanup >> pure (Left (status409, T.pack code, "resume claim rejected"))
+                Right _ -> do
+                  started <- restore (start tid aid expected) `onException` cleanup
+                  case started of
+                    Left code
+                      | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] ->
+                          cleanup >> pure (Left (status409, T.pack code, "resume start rejected"))
+                      | otherwise -> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
+                    Right target -> do
+                      adopted <- restore (adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = resumePromptText }) target) `onException` cleanup
+                      case adopted of
                         Right () -> do
-                          logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
-                          case logged of
-                            Left _ -> do
-                              cleanup
-                              pure (Left (status500, "internal_error", "internal server error"))
-                            Right () -> do
-                              restore (envBeforeLaunch env tid) `onException` cleanup
-                              launched <- launchTask (envRunner env) tid aid cwd (resumeSpec task selectedSession) `onException` cleanup
-                              case launched of
-                                Right () -> do
-                                  writeIORef owned True
-                                  pure (Right (ResumeTaskResponse tid aid Queued))
-                                Left _ -> do
-                                  cleanup
-                                  pure (Left (status500, "internal_error", "internal server error"))
+                          writeIORef slotOwned False
+                          pure (Right (ResumeTaskResponse tid aid Queued))
+                        Left _ -> do
+                          runnerStop (runnerConfig (envRunner env)) 0 target
+                          cleanup
+                          pure (Left (status500, "internal_error", "internal server error"))
 
 resumeSpec :: Task -> FilePath -> TaskSpec
 resumeSpec task sessionFile = (taskSpec task) { taskPrompt = resumePromptText, taskSessionFile = Just sessionFile }

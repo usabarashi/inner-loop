@@ -4238,6 +4238,7 @@ testRunnerConfig directory executable timeoutSeconds =
     , runnerResumeStatus = Nothing
     , runnerResumeClaim = Nothing
     , runnerResumeStart = Nothing
+    , runnerSlotWaitHook = Nothing
     }
 
 newTaskStore :: IO (TVar Store)
