@@ -6,6 +6,7 @@ module InnerLoop.Container.Runner
   , nspawnResumeStatus
   , nspawnClaimResume
   , nspawnStartResume
+  , nspawnFenceResume
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -14,9 +15,10 @@ import InnerLoop.Container
 import InnerLoop.Container.Client (sendContainerRequest)
 import InnerLoop.Container.Resume (ClaimPhase (..))
 import InnerLoop.Runner (RunnerResumeClaim, RunnerResumeStart, RunnerResumeStatus, RunnerSpawn, RunnerStop, RunnerTarget (..), RunnerTargetBackend (..))
-import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
+import InnerLoop.Types (AttemptId, TaskId, mkTaskId, taskIdText)
 import System.Exit (ExitCode (..))
 import System.IO (IOMode (ReadMode), openFile)
+import System.Timeout (timeout)
 
 nspawnSpawn :: FilePath -> RunnerSpawn
 nspawnSpawn socket tid _workspace _spec = do
@@ -48,6 +50,21 @@ nspawnClaimResume socket tid aid expected = do
     Right (ContainerFailed code) -> Left code
     Left err -> Left err
     _ -> Left "unexpected resume claim response"
+
+nspawnFenceResume :: FilePath -> TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))
+nspawnFenceResume socket tid aid = do
+  response <- timeout fenceTimeoutMicros (sendContainerRequest socket (FenceResume tid aid))
+  pure $ case response of
+    Nothing -> Left "fence_timeout"
+    Just (Right ContainerFenced) -> Right Nothing
+    Just (Right ContainerResumeClaimed) -> Right (Just Claimed)
+    Just (Right ContainerResumeStarted) -> Right (Just Started)
+    Just (Right (ContainerFailed code)) -> Left code
+    Just (Left err) -> Left err
+    Just _ -> Left "unexpected fence response"
+
+fenceTimeoutMicros :: Int
+fenceTimeoutMicros = 5000000
 
 nspawnStartResume :: FilePath -> RunnerResumeStart
 nspawnStartResume socket tid aid expected = do

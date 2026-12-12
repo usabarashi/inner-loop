@@ -2,7 +2,7 @@
 module Main (main) where
 
 import Control.Concurrent.STM (TVar, newTVarIO, readTVarIO)
-import Control.Monad (forM_, void)
+import Control.Monad (forM_, void, when)
 import qualified Data.ByteString as BS
 import Data.Maybe (isNothing)
 import Data.String (fromString)
@@ -12,10 +12,10 @@ import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnvWithPersistence, 
 import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawnWithSession, localStop, newRunnerWithPersistence, piArgumentsWithSession)
-import InnerLoop.Container.Runner (nspawnClaimResume, nspawnResumeStatus, nspawnSpawn, nspawnStartResume, nspawnStop)
-import InnerLoop.Persistence (Persistence, loadPersistedStore, openPersistence, persistenceErrorText, queuedStartupAttempts, reconcilePendingResumes, reconcileStartup, recoverJournal)
-import InnerLoop.Store (Store, emptyStore, getTasks, loadTaskLogsInto, newLogWriter, storeErrorText)
-import InnerLoop.Types (attemptIdText, stateToText, taskId, taskIdText)
+import InnerLoop.Container.Runner (nspawnClaimResume, nspawnFenceResume, nspawnResumeStatus, nspawnSpawn, nspawnStartResume, nspawnStop)
+import InnerLoop.Persistence (PendingResumeDisposition (..), Persistence, loadPersistedStore, openPersistence, persistenceErrorText, reconcilePendingResumesWith, reconcileStartup, recoverJournal)
+import InnerLoop.Store (Store, emptyStore, getTasks, loadTaskLogsInto, newLogWriter, resumeLaunchStep, storeErrorText)
+import InnerLoop.Types (TaskState (Queued), attemptId, attemptIdText, attemptState, attemptStep, currentAttempt, stateToText, taskId, taskIdText)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
 import System.Directory (doesDirectoryExist, makeAbsolute)
 import System.Environment (lookupEnv)
@@ -58,17 +58,29 @@ main = do
         Right taskIds ->
           forM_ taskIds $ \tid ->
             hPutStrLn stderr ("warning: marked task " <> T.unpack (taskIdText tid) <> " as interrupted after restart")
-      pending <- reconcilePendingResumes handle store
+      pending <- reconcilePendingResumesWith handle store (nspawnFenceResume <$> helperSocket)
       case pending of
         Left (tid, err) -> do
-          hPutStrLn stderr ("cannot fail pending resume for task " <> T.unpack (taskIdText tid) <> ": " <> T.unpack (storeErrorText err))
+          hPutStrLn stderr ("cannot reconcile pending resume for task " <> T.unpack (taskIdText tid) <> ": " <> T.unpack (storeErrorText err))
           exitFailure
-        Right taskIds ->
-          forM_ taskIds $ \tid ->
-            hPutStrLn stderr ("warning: failed pending resume task " <> T.unpack (taskIdText tid) <> " after restart")
-      queued <- queuedStartupAttempts <$> readTVarIO store
-      forM_ queued $ \(tid, aid, state) ->
-        hPutStrLn stderr ("warning: queued task " <> T.unpack (taskIdText tid) <> " attempt " <> T.unpack (attemptIdText aid) <> " is " <> T.unpack (stateToText state) <> "; it will not be dispatched after restart, cancel it")
+        Right outcomes ->
+          forM_ outcomes $ \(tid, disposition) ->
+            case disposition of
+              PendingResumeFailed ->
+                hPutStrLn stderr ("warning: failed fenced pending resume task " <> T.unpack (taskIdText tid) <> " after restart")
+              PendingResumeSuperseded ->
+                hPutStrLn stderr ("warning: skipped superseded pending resume task " <> T.unpack (taskIdText tid))
+              PendingResumeClaimed ->
+                hPutStrLn stderr ("warning: retained claimed pending resume task " <> T.unpack (taskIdText tid) <> " for manual reconciliation")
+              PendingResumeStarted ->
+                hPutStrLn stderr ("warning: retained started pending resume task " <> T.unpack (taskIdText tid) <> " for manual reconciliation")
+              PendingResumeUnconfirmed code ->
+                hPutStrLn stderr ("warning: cannot confirm pending resume task " <> T.unpack (taskIdText tid) <> " (" <> code <> "); retaining it")
+      tasks <- getTasks <$> readTVarIO store
+      forM_ tasks $ \task -> do
+        let attempt = currentAttempt task
+        when (attemptState attempt == Queued && attemptStep attempt /= Just resumeLaunchStep) $
+          hPutStrLn stderr ("warning: queued task " <> T.unpack (taskIdText (taskId task)) <> " attempt " <> T.unpack (attemptIdText (attemptId attempt)) <> " is " <> T.unpack (stateToText (attemptState attempt)) <> "; it will not be dispatched after restart, cancel it")
       pure store
   forM_ persistence $ \_ -> loadStoredLogs logRoot store
   let (spawn, stop) = case helperSocket of
