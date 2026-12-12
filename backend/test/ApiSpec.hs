@@ -252,6 +252,7 @@ spec = describe "HTTP API" $ do
     secondArgs `shouldSatisfy` isInfixOf expectedSession
     secondArgs `shouldSatisfy` isInfixOf "Continue the previous task from where it stopped."
     doesFileExist (sessionRoot </> T.unpack (taskIdText tid) </> "session.jsonl") `shouldReturn` True
+    doesFileExist (envWorkspaceRoot env </> ".session-marker-seen") `shouldReturn` True
 
   it "resumes an nspawn task through helper hooks" $ withNspawnResumeApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
@@ -1032,18 +1033,25 @@ withResumeApi action =
       , "printf '%s\\n' \"$*\" >> " <> argsPath
       , "all_args=\"$*\""
       , "session=''"
+      , "session_file=''"
       , "session_id=''"
       , "while [ \"$#\" -gt 0 ]; do"
       , "  case \"$1\" in"
       , "    --session-dir) session=\"$2\"; shift 2 ;;"
+      , "    --session) session_file=\"$2\"; shift 2 ;;"
       , "    --session-id) session_id=\"$2\"; shift 2 ;;"
       , "    *) shift ;;"
       , "  esac"
       , "done"
-      , "if [ -n \"$session\" ]; then"
+      , "if [ -n \"$session_file\" ]; then"
+      , "  if [ -f \"$session_file\" ] && grep -q conversation-marker \"$session_file\"; then"
+      , "    touch .session-marker-seen"
+      , "  fi"
+      , "elif [ -n \"$session\" ]; then"
       , "  mkdir -p \"$session\""
       , "  cwd=$(pwd -P)"
       , "  printf '{\"type\":\"session\",\"version\":3,\"id\":\"%s\",\"cwd\":\"%s\"}\\n' \"$session_id\" \"$cwd\" > \"$session/session.jsonl\""
+      , "  printf '{\"type\":\"message\",\"content\":\"conversation-marker\"}\\n' >> \"$session/session.jsonl\""
       , "fi"
       , "case \"$all_args\" in"
       , "  *Continue*) touch .resume-ready; while [ ! -f " <> releasePath <> " ]; do sleep 0.05; done ;;"
