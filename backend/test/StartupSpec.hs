@@ -25,7 +25,7 @@ import qualified Network.Socket.ByteString as NSB
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
 import System.Environment (getEnvironment)
 import System.FilePath ((</>))
-import System.IO (Handle, hClose, hGetContents)
+import System.IO (IOMode (WriteMode), withFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.User (getEffectiveUserID)
 import System.Process
@@ -39,12 +39,12 @@ spec :: Spec
 spec = describe "server startup reconciliation" $ do
   it "fails an unclaimed pending resume before serving HTTP" $
     withStartupServer (Right Nothing) $ \directory started entered release -> do
-      withServerProcess directory $ \(port, handle, errorHandle) -> do
+      withServerProcess directory $ \(port, handle, errorPath) -> do
         waitForFence entered
         early <- timeout 1000000 (try (healthStatus port)) :: IO (Maybe (Either IOException BS.ByteString))
         early `shouldSatisfy` maybe True notHealthy
         putMVar release ()
-        waitForHealth handle errorHandle port
+        waitForHealth handle errorPath port
         task <- reloadTask directory
         attemptState (currentAttempt task) `shouldBe` Failed
         attemptStep (currentAttempt task) `shouldBe` Nothing
@@ -109,16 +109,12 @@ withStartupServer fenceResult action =
             , helperListeningFd = Nothing
             , helperActions = actions
             }
-    serverThread <- forkIO (serveContainerHelper config)
-    waitForFile socketPath
-    persistence <- either (error . show) pure =<< openPersistence databasePath
-    store <- newTVarIO emptyStore
-    seedPendingResume persistence store
-    closePersistence persistence
-    action directory started entered release
-      `finally` do
-        killThread serverThread
-        removeIfExists socketPath
+    bracket (forkIO (serveContainerHelper config)) (\serverThread -> killThread serverThread >> removeIfExists socketPath) $ \_ -> do
+      waitForFile socketPath
+      bracket (either (error . show) pure =<< openPersistence databasePath) closePersistence $ \persistence -> do
+        store <- newTVarIO emptyStore
+        seedPendingResume persistence store
+      action directory started entered release
 
 seedPendingResume :: Persistence -> TVar Store -> IO ()
 seedPendingResume persistence store = do
@@ -136,11 +132,12 @@ seedPendingResume persistence store = do
   appended <- withMetadata persistence store $ \current -> (, tid) <$> resumeTaskExpectedPending t2 tid aid next current
   appended `shouldBe` Right ()
 
-withServerProcess :: FilePath -> ((Int, ProcessHandle, Maybe Handle) -> IO a) -> IO a
+withServerProcess :: FilePath -> ((Int, ProcessHandle, FilePath) -> IO a) -> IO a
 withServerProcess directory action = do
   baseEnv <- getEnvironment
   port <- freePort
-  let overrides =
+  let errorPath = directory </> "server.stderr"
+      overrides =
         [ ("INNER_LOOP_WORKSPACE", directory </> "workspace")
         , ("INNER_LOOP_PORT", show port)
         , ("INNER_LOOP_HOST", "127.0.0.1")
@@ -149,21 +146,20 @@ withServerProcess directory action = do
         , ("INNER_LOOP_LOG_ROOT", directory </> "logs")
         ]
       environment = Just (filter (\(key, _) -> not ("INNER_LOOP_" `isPrefixOf` key)) baseEnv <> overrides)
-      process =
-        (proc "inner-loop-server" [])
-          { env = environment
-          , cwd = Just directory
-          , std_in = NoStream
-          , std_out = NoStream
-          , std_err = CreatePipe
-          }
-  bracket (createProcess process) cleanup $ \(_, _, errorHandle, handle) ->
-    action (port, handle, errorHandle)
-  where
-    cleanup (_, _, errorHandle, handle) = do
-      terminateProcess handle
-      void (waitForProcess handle)
-      maybe (pure ()) hClose errorHandle
+  withFile errorPath WriteMode $ \errorHandle -> do
+    let process =
+          (proc "inner-loop-server" [])
+            { env = environment
+            , cwd = Just directory
+            , std_in = NoStream
+            , std_out = NoStream
+            , std_err = UseHandle errorHandle
+            }
+        cleanup (_, _, _, handle) = do
+          terminateProcess handle
+          void (waitForProcess handle)
+    bracket (createProcess process) cleanup $ \(_, _, _, handle) ->
+      action (port, handle, errorPath)
 
 reloadTask :: FilePath -> IO Task
 reloadTask directory = do
@@ -174,8 +170,8 @@ reloadTask directory = do
   store <- either (error . show) pure loaded
   either (error . show) pure (getTask (rightOrFail (mkTaskId "startup-task")) store)
 
-waitForHealth :: ProcessHandle -> Maybe Handle -> Int -> IO ()
-waitForHealth handle errorHandle port = go (0 :: Int)
+waitForHealth :: ProcessHandle -> FilePath -> Int -> IO ()
+waitForHealth handle errorPath port = go (0 :: Int)
   where
     go attempts
       | attempts >= 100 = expectationFailure "server did not become healthy" >> fail "unreachable"
@@ -183,7 +179,7 @@ waitForHealth handle errorHandle port = go (0 :: Int)
           exited <- getProcessExitCode handle
           case exited of
             Just code -> do
-              output <- maybe (pure "") hGetContents errorHandle
+              output <- readFile errorPath
               expectationFailure ("server exited before health: " <> show code <> "\n" <> output) >> fail "unreachable"
             Nothing -> do
               healthy <- timeout 1000000 (try (healthStatus port)) :: IO (Maybe (Either IOException BS.ByteString))
