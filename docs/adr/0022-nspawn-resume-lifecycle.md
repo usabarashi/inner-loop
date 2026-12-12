@@ -246,6 +246,12 @@ cannot be confirmed, the marker and deletion block remain and no retry occurs.
 A request arriving after the lookup but before the fence is covered by this
 same ordering: the fence result decides, not the lookup.
 
+A local runner has no helper fence source. Startup therefore retains a pending
+local resume as unconfirmed rather than failing it automatically; the warning
+requires an operator to cancel it. Fenced attempts continue to block workspace
+destroy until the retention cleanup path exists, and retained `Claimed` or
+`Started` attempts have no automatic reconciliation exit yet.
+
 An API crash after appending the attempt but before the helper reply follows
 the same fence-first path. If `FenceResume(A)` returns
 `FencedUnclaimed(A)`, later claims for A are rejected. If it returns
